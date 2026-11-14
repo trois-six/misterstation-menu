@@ -1,0 +1,123 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * MiSTerStation menu core: compositor descriptor ABI, version 1.0.
+ *
+ * The descriptor table is 256 bytes at physical address MST_DESC_ADDR,
+ * little-endian 32-bit fields. The core reads it once per frame during its
+ * vertical blank and writes a 32-byte status block at MST_STAT_ADDR. See
+ * doc/compositor-abi.md for the rules (sequence lock, alignment, limits).
+ *
+ * Copyright (C) 2026 MiSTerStation contributors
+ */
+#ifndef MST_ABI_H
+#define MST_ABI_H
+
+#include <stdint.h>
+
+#define MST_DESC_ADDR      0x21800000u
+#define MST_DESC_SIZE      256u
+#define MST_STAT_ADDR      (MST_DESC_ADDR + 0x100u)
+#define MST_STAT_SIZE      32u
+
+/* Free DDR the core never touches, for MiSTerStation's buffers. */
+#define MST_BUF0_ADDR      (MST_DESC_ADDR + 0x1000u)   /* to 0x21FFFFFF */
+#define MST_BUF0_SIZE      (0x00800000u - 0x1000u)
+#define MST_BUF1_ADDR      0x237BB000u                 /* to 0x23FFFFFF */
+#define MST_BUF1_SIZE      (0x24000000u - 0x237BB000u)
+
+#define MST_MAGIC          0x4354534Du   /* "MSTC" */
+#define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
+#define MST_VERSION        0x00010000u   /* major 1, minor 0 */
+
+/* header */
+#define MST_OFF_MAGIC      0x000
+#define MST_OFF_VERSION    0x004
+#define MST_OFF_SEQ        0x008   /* sequence lock: odd while being written */
+#define MST_OFF_FLAGS      0x00C
+#define MST_OFF_BG_COLOR   0x010   /* 0x00RRGGBB */
+#define MST_OFF_LFB_GUARD  0x014   /* 0, or LFB width | height << 16 */
+
+#define MST_FLAG_ENABLE         (1u << 0)
+#define MST_FLAG_VIDEO_ABOVE_UI (1u << 1)
+
+/* RGB layers (UI, background): 64 bytes each */
+#define MST_OFF_UI         0x020
+#define MST_OFF_BG         0x060
+#define MST_L_CTRL         0x00   /* EN, FOLLOW_LFB (UI), FMT, SWAP_RB, OPACITY */
+#define MST_L_BASE         0x04
+#define MST_L_STRIDE       0x08   /* bytes, [15:0] */
+#define MST_L_SRC          0x0C   /* width | height << 16 */
+#define MST_L_DST_POS      0x10   /* x | y << 16 */
+#define MST_L_DST_SIZE     0x14   /* w | h << 16 */
+#define MST_L_STEP_X       0x18   /* u16.16 */
+#define MST_L_STEP_Y       0x1C
+#define MST_L_OFFS_X       0x20   /* s16.16 */
+#define MST_L_OFFS_Y       0x24
+
+#define MST_CTRL_EN             (1u << 0)
+#define MST_CTRL_FOLLOW_LFB     (1u << 1)
+#define MST_CTRL_FMT(f)         (((uint32_t)(f) & 7u) << 4)
+#define MST_CTRL_SWAP_RB        (1u << 8)
+#define MST_CTRL_OPACITY(o)     (((uint32_t)(o) & 0xFFu) << 16)
+
+enum mst_rgb_fmt {
+	MST_FMT_XRGB8888 = 0,   /* u32 0xXXRRGGBB, opaque */
+	MST_FMT_ARGB8888 = 1,   /* u32 0xAARRGGBB, straight alpha */
+	MST_FMT_PARGB8888 = 2,  /* u32 0xAARRGGBB, premultiplied alpha */
+	MST_FMT_RGB565 = 3,     /* u16 RRRRRGGGGGGBBBBB, opaque */
+	MST_FMT_ARGB1555 = 4    /* u16 ARRRRRGGGGGBBBBB, 1-bit alpha */
+};
+
+/* video layer: 64 bytes */
+#define MST_OFF_VIDEO      0x0A0
+#define MST_V_CTRL         0x00   /* EN, FMT (0 = I420), OPACITY */
+#define MST_V_BASE_Y       0x04
+#define MST_V_BASE_U       0x08
+#define MST_V_BASE_V       0x0C
+#define MST_V_STRIDES      0x10   /* luma [15:0] | chroma [31:16] */
+#define MST_V_SRC          0x14   /* luma width | height << 16 */
+#define MST_V_DST_POS      0x18
+#define MST_V_DST_SIZE     0x1C
+#define MST_V_STEP_X       0x20
+#define MST_V_STEP_Y       0x24
+#define MST_V_OFFS_X       0x28
+#define MST_V_OFFS_Y       0x2C
+#define MST_V_CSTEP_X      0x30
+#define MST_V_CSTEP_Y      0x34
+#define MST_V_COFFS_X      0x38
+#define MST_V_COFFS_Y      0x3C
+
+/* colour matrix: signed Q13 coefficients, y offset */
+#define MST_OFF_CSC        0x0E0
+#define MST_C_R            0x00   /* c_ry | c_ru << 16 */
+#define MST_C_RV_GY        0x04   /* c_rv | c_gy << 16 */
+#define MST_C_G            0x08   /* c_gu | c_gv << 16 */
+#define MST_C_B            0x0C   /* c_by | c_bu << 16 */
+#define MST_C_BV_YOFF      0x10   /* c_bv | y_off << 16 */
+
+/* status block, written by the core after each read */
+#define MST_S_MAGIC        0x00
+#define MST_S_VERSION      0x04
+#define MST_S_FRAME        0x08   /* frames since the core started */
+#define MST_S_SEQ          0x0C   /* sequence of the descriptor in use */
+#define MST_S_STATE        0x10
+#define MST_S_UNDERRUNS    0x14   /* lines shown before their data arrived */
+#define MST_S_OUT_SIZE     0x18   /* output width | height << 16 */
+#define MST_S_LFB_SIZE     0x1C   /* Main's framebuffer width | height << 16 */
+
+#define MST_ST_DESC_ACTIVE (1u << 0)
+#define MST_ST_FB_SHOWN    (1u << 1)
+#define MST_ST_LFB_EN      (1u << 2)
+#define MST_ST_TORN        (1u << 3)
+#define MST_ST_GUARD       (1u << 4)
+#define MST_ST_BAD_MAGIC   (1u << 5)
+#define MST_ST_DISABLED    (1u << 6)
+#define MST_ST_NOISE       (1u << 7)
+
+/* limits */
+#define MST_MAX_OUT_W      1920
+#define MST_MAX_OUT_H      1200
+#define MST_MAX_RGB_W      2040
+#define MST_MAX_VIDEO_W    2032
+
+#endif
