@@ -8,3 +8,9 @@
 set_false_path -to [get_registers {*|mst_compositor:*|lfb_meta[*]}]
 set_false_path -to [get_registers {*|mst_compositor:*|fbs_meta[0]}]
 set_false_path -to [get_registers {*|fb_v[0] *|rst_v[0] *|cfg15_v[0]}]
+
+# hps_io's video_calc measures the video in clk_vid and Main reads the
+# results in clk_sys over SPI, long after they settled. With clk_vid at
+# 150 MHz and clk_sys at 100 MHz from one PLL the two are timed as related
+# clocks (3.3 ns), which these quasi-static registers do not need.
+set_false_path -from [get_registers {*|hps_io:hps_io|video_calc:video_calc|vid_*}] -to [get_registers {*|hps_io:hps_io|video_calc:video_calc|dout[*]}]
