@@ -316,7 +316,7 @@ mst_div #(.NW(28), .DW(12)) div
 localparam K_LINE = 2'd0, K_DESC = 2'd1, K_SEQ = 2'd2;
 
 // read FIFO: one entry per burst in flight
-localparam G_OUT = 2'd0, G_Y = 2'd1, G_C = 2'd2;
+localparam G_UI = 2'd0, G_Y = 2'd1, G_C = 2'd2, G_BG = 2'd3;
 reg  [1:0] ff_kind[0:7];
 reg  [2:0] ff_dest[0:7];    // 0 UI, 1 background, 2 Y, 3 U, 4 V
 reg  [1:0] ff_grp[0:7];     // slot group counting the burst
@@ -326,26 +326,22 @@ reg  [6:0] ff_beats[0:7];
 reg  [2:0] ff_w = 0, ff_r = 0;
 reg  [3:0] ff_n = 0;
 
-// RGB layers: output line P in slot P % 4, fetched for each output line
-reg  [3:0] issued = 0;
-reg  [3:0] cnt_o[0:3];
-wire [3:0] ready;
-genvar gs;
-generate
-	for(gs = 0; gs < 4; gs = gs + 1) begin : rdy
-		assign ready[gs] = issued[gs] && (cnt_o[gs] == 0);
-	end
-endgenerate
+// every layer keeps source line n in slot n % 4 and fetches it once, even
+// when several output lines use it (upscaling): UI, background, luma,
+// chroma (U and V together)
+reg [11:0] tu[0:3], tb[0:3];   // UI / background source line held by the slot
+reg  [3:0] tu_v = 0, tb_v = 0;
+reg  [3:0] cnt_u[0:3], cnt_b[0:3];
 
-// video: luma / chroma source line n in slot n % 4, fetched once
-reg [11:0] ty[0:3], tc[0:3];   // source line held by the slot
+reg [11:0] ty[0:3], tc[0:3];   // luma / chroma source line held by the slot
 reg  [3:0] ty_v = 0, tc_v = 0;  // tag valid
 reg  [3:0] cnt_y[0:3], cnt_c[0:3];
 
 initial begin : cnt_init
 	integer i;
 	for(i = 0; i < 4; i = i + 1) begin
-		cnt_o[i] = 0;
+		cnt_u[i] = 0;
+		cnt_b[i] = 0;
 		cnt_y[i] = 0;
 		cnt_c[i] = 0;
 	end
@@ -367,9 +363,13 @@ reg [11:0] disp_done = 0;
 // display: source lines of the next line's video, lowest lines in use
 // (registered: the DDAs change at line_done, a few clocks before the line's
 // state is published)
-reg  [11:0] na, nb, nca, ncb;
-reg  [12:0] na3, nca3;
+reg  [11:0] na, nb, nca, ncb, nu, nbg;
+reg  [12:0] na3, nca3, nu3, nbg3;
 always @(posedge clk) begin
+	nu   <= nclamp(da_ui, cl_sh[0]);
+	nbg  <= nclamp(da_bg, cl_sh[1]);
+	nu3  <= {1'b0, nu}  + 13'd3;
+	nbg3 <= {1'b0, nbg} + 13'd3;
 	na   <= bclamp0(da_vy, cv_sh);
 	nb   <= bclamp1(da_vy, cv_sh);
 	nca  <= bclamp0(da_vc, cv_ch);
@@ -393,7 +393,8 @@ endfunction
 reg v_need = 0, line_rdy = 0;
 always @(posedge clk) begin
 	v_need   <= cv_en && in_rng(Ld, cv_dy, cv_dye);
-	line_rdy <= ready[Ld[1:0]] &&
+	line_rdy <= (!(cl_en[0] && in_rng(Ld, cl_dy[0], cl_dye[0])) || slot_ok(tu_v[nu[1:0]], tu[nu[1:0]], cnt_u[nu[1:0]], nu)) &&
+	            (!(cl_en[1] && in_rng(Ld, cl_dy[1], cl_dye[1])) || slot_ok(tb_v[nbg[1:0]], tb[nbg[1:0]], cnt_b[nbg[1:0]], nbg)) &&
 	            (!(cv_en && in_rng(Ld, cv_dy, cv_dye)) ||
 	             (slot_ok(ty_v[na[1:0]],  ty[na[1:0]],  cnt_y[na[1:0]],  na)
 	           && slot_ok(ty_v[nb[1:0]],  ty[nb[1:0]],  cnt_y[nb[1:0]],  nb)
@@ -425,7 +426,7 @@ reg  [2:0] pub_dly = 0;
 reg        pub_t = 0;
 reg [11:0] b_line = 12'hFFF;
 reg        b_ok = 0, b_ui = 0, b_bg = 0, b_v = 0;
-reg  [1:0] b_slot = 0, b_yst = 0, b_ysb = 0, b_cst = 0, b_csb = 0, b_pui = 0, b_pbg = 0;
+reg  [1:0] b_su = 0, b_sb = 0, b_yst = 0, b_ysb = 0, b_cst = 0, b_csb = 0, b_pui = 0, b_pbg = 0;
 reg [17:0] b_pv = 0;
 reg  [7:0] b_fy = 0, b_cfy = 0;
 
@@ -518,12 +519,16 @@ always @(*) begin
 	jp_bytes  = 0;
 	jp_maxw   = 0;
 	jp_dest   = j;
-	jp_grp    = G_OUT;
-	jp_slot   = P[1:0];
+	jp_grp    = G_UI;
+	jp_slot   = 0;
 	case(j)
 		3'd0, 3'd1: begin
-			jp_need   = j[0] ? bin_p : uin_p;
 			jp_line   = j[0] ? pl_bg : pl_ui;
+			jp_slot   = jp_line[1:0];
+			jp_need   = j[0] ? bin_p && !(tb_v[jp_slot] && tb[jp_slot] == jp_line)
+			                 : uin_p && !(tu_v[jp_slot] && tu[jp_slot] == jp_line);
+			jp_wait   = jp_need && ({1'b0, jp_line} > (j[0] ? nbg3 : nu3));
+			jp_grp    = j[0] ? G_BG : G_UI;
 			jp_base   = cl_base[j[0]];
 			jp_stride = cl_stride[j[0]];
 			jp_bytes  = cl_b32[j[0]] ? {cl_sw[j[0]], 2'b00} : {1'b0, cl_sw[j[0]], 1'b0};
@@ -637,7 +642,6 @@ always @(posedge clk) begin : ctl
 	if(line_done && Ld < H_cfg) begin
 		Ld        <= Ld + 1'd1;
 		disp_done <= disp_done + 1'd1;
-		issued[Ld[1:0]] <= 0;
 		if(in_rng(Ld, cl_dy[0], cl_dye[0])) da_ui <= da_ui + cl_sy[0];
 		if(in_rng(Ld, cl_dy[1], cl_dye[1])) da_bg <= da_bg + cl_sy[1];
 		if(in_rng(Ld, cv_dy,    cv_dye))    begin da_vy <= da_vy + cv_sy; da_vc <= da_vc + cv_csy; end
@@ -906,7 +910,8 @@ always @(posedge clk) begin : ctl
 				da_vy     <= cv_oy;
 				da_vc     <= cv_coy;
 				disp_done <= 0;
-				issued    <= 0;
+				tu_v      <= 0;
+				tb_v      <= 0;
 				ty_v      <= 0;
 				tc_v      <= 0;
 				frame_cnt <= frame_cnt + 1'd1;
@@ -1000,6 +1005,8 @@ always @(posedge clk) begin : ctl
 				default: m_v[j_slot] <= a[2:0];
 			endcase
 			// the slot's old line is not in use any more (see jp_wait)
+			if(j_dest == 3'd0) tu_v[j_slot] <= 0;
+			if(j_dest == 3'd1) tb_v[j_slot] <= 0;
 			if(j_dest == 3'd2) ty_v[j_slot] <= 0;
 			if(j_dest == 3'd3) tc_v[j_slot] <= 0;
 			st <= S_FISSUE;
@@ -1009,6 +1016,8 @@ always @(posedge clk) begin : ctl
 			if(!ddr_rd) begin
 				if(!j_left) begin
 					// all bursts counted: the line is ready once they have landed
+					if(j_dest == 3'd0) begin tu[j_slot] <= j_line; tu_v[j_slot] <= 1; end
+					if(j_dest == 3'd1) begin tb[j_slot] <= j_line; tb_v[j_slot] <= 1; end
 					if(j_dest == 3'd2) begin ty[j_slot] <= j_line; ty_v[j_slot] <= 1; end
 					if(j_dest == 3'd4) begin tc[j_slot] <= j_line; tc_v[j_slot] <= 1; end
 					st <= S_FNEXT;
@@ -1044,7 +1053,6 @@ always @(posedge clk) begin : ctl
 				st        <= S_FSEL;
 			end
 			else begin
-				issued[P[1:0]] <= 1;
 				if(in_rng(P, cl_dy[0], cl_dye[0])) fa_ui <= fa_ui + cl_sy[0];
 				if(in_rng(P, cl_dy[1], cl_dye[1])) fa_bg <= fa_bg + cl_sy[1];
 				if(in_rng(P, cv_dy,    cv_dye))    begin fa_vy <= fa_vy + cv_sy; fa_vc <= fa_vc + cv_csy; end
@@ -1071,13 +1079,14 @@ always @(posedge clk) begin : ctl
 		b_ui     <= cl_en[0] && in_rng(Ld, cl_dy[0], cl_dye[0]);
 		b_bg     <= cl_en[1] && in_rng(Ld, cl_dy[1], cl_dye[1]);
 		b_v      <= v_need;
-		b_slot   <= Ld[1:0];
+		b_su     <= nu[1:0];
+		b_sb     <= nbg[1:0];
 		b_yst    <= na[1:0];
 		b_ysb    <= nb[1:0];
 		b_cst    <= nca[1:0];
 		b_csb    <= ncb[1:0];
-		b_pui    <= m_ui[Ld[1:0]];
-		b_pbg    <= m_bg[Ld[1:0]];
+		b_pui    <= m_ui[nu[1:0]];
+		b_pbg    <= m_bg[nbg[1:0]];
 		b_pv     <= {m_v[ncb[1:0]], m_v[nca[1:0]], m_u[ncb[1:0]], m_u[nca[1:0]], m_y[nb[1:0]], m_y[na[1:0]]};
 		b_fy     <= da_vy[15:8];
 		b_cfy    <= da_vc[15:8];
@@ -1086,8 +1095,10 @@ always @(posedge clk) begin : ctl
 	//////// FIFO and slot counters
 	ff_n <= ff_n + (push ? 4'd1 : 4'd0) - (h_pop ? 4'd1 : 4'd0);
 	for(i = 0; i < 4; i = i + 1) begin
-		cnt_o[i] <= cnt_o[i] + ((push_line && push_grp == G_OUT && push_slot == i) ? 4'd1 : 4'd0)
-		                     - ((pop_line  && h_grp    == G_OUT && h_slot    == i) ? 4'd1 : 4'd0);
+		cnt_u[i] <= cnt_u[i] + ((push_line && push_grp == G_UI  && push_slot == i) ? 4'd1 : 4'd0)
+		                     - ((pop_line  && h_grp    == G_UI  && h_slot    == i) ? 4'd1 : 4'd0);
+		cnt_b[i] <= cnt_b[i] + ((push_line && push_grp == G_BG  && push_slot == i) ? 4'd1 : 4'd0)
+		                     - ((pop_line  && h_grp    == G_BG  && h_slot    == i) ? 4'd1 : 4'd0);
 		cnt_y[i] <= cnt_y[i] + ((push_line && push_grp == G_Y   && push_slot == i) ? 4'd1 : 4'd0)
 		                     - ((pop_line  && h_grp    == G_Y   && h_slot    == i) ? 4'd1 : 4'd0);
 		cnt_c[i] <= cnt_c[i] + ((push_line && push_grp == G_C   && push_slot == i) ? 4'd1 : 4'd0)
@@ -1100,12 +1111,12 @@ end
 reg  [2:0] pub_s = 0;
 reg [11:0] p_line = 12'hFFF;
 reg        p_ok = 0, p_ui = 0, p_bg = 0, p_v = 0;
-reg  [1:0] p_slot = 0, p_yst = 0, p_ysb = 0, p_cst = 0, p_csb = 0, p_pui = 0, p_pbg = 0;
+reg  [1:0] p_su = 0, p_sb = 0, p_yst = 0, p_ysb = 0, p_cst = 0, p_csb = 0, p_pui = 0, p_pbg = 0;
 reg [17:0] p_pv = 0;
 reg  [7:0] p_fy = 0, p_cfy = 0;
 
 reg        ln_ui = 0, ln_bg = 0, ln_v = 0;
-reg  [1:0] ln_slot = 0;
+reg  [1:0] ln_su = 0, ln_sb = 0;
 reg  [1:0] ln_ys_t = 0, ln_ys_b = 0, ln_cs_t = 0, ln_cs_b = 0;
 reg  [1:0] ln_pui = 0, ln_pbg = 0;
 reg  [2:0] ln_pv[0:5];
@@ -1117,7 +1128,7 @@ always @(posedge clk_px) begin : lnstate
 	if(pub_s[2] ^ pub_s[1]) begin
 		p_line <= b_line;
 		{p_ok, p_ui, p_bg, p_v} <= {b_ok, b_ui, b_bg, b_v};
-		{p_slot, p_yst, p_ysb, p_cst, p_csb, p_pui, p_pbg} <= {b_slot, b_yst, b_ysb, b_cst, b_csb, b_pui, b_pbg};
+		{p_su, p_sb, p_yst, p_ysb, p_cst, p_csb, p_pui, p_pbg} <= {b_su, b_sb, b_yst, b_ysb, b_cst, b_csb, b_pui, b_pbg};
 		p_pv  <= b_pv;
 		p_fy  <= b_fy;
 		p_cfy <= b_cfy;
@@ -1128,7 +1139,8 @@ always @(posedge clk_px) begin : lnstate
 		ln_ui    <= (p_line == yl) && p_ok && p_ui;
 		ln_bg    <= (p_line == yl) && p_ok && p_bg;
 		ln_v     <= (p_line == yl) && p_ok && p_v;
-		ln_slot  <= p_slot;
+		ln_su    <= p_su;
+		ln_sb    <= p_sb;
 		ln_ys_t  <= p_yst;
 		ln_ys_b  <= p_ysb;
 		ln_cs_t  <= p_cst;
@@ -1159,7 +1171,7 @@ mst_rgb_layer layer_ui
 	.we(wr_en && wr_dest == 3'd0), .wslot(wr_slot), .wword(wr_word), .wdata(wr_data),
 	.fmt(cl_fmt[0]), .swap(cl_swap[0]), .src_w(cl_sw[0]),
 	.dst_x(cl_dx[0]), .dst_xe(cl_dxe[0]), .offs_x(cl_ox[0]), .step_x(cl_sx[0]),
-	.line_ok(ln_ui), .slot(ln_slot), .poff(ln_pui),
+	.line_ok(ln_ui), .slot(ln_su), .poff(ln_pui),
 	.hc(hc), .hc_n(hc_n),
 	.o_r(ui_r), .o_g(ui_g), .o_b(ui_b), .o_a(ui_a)
 );
@@ -1170,7 +1182,7 @@ mst_rgb_layer layer_bg
 	.we(wr_en && wr_dest == 3'd1), .wslot(wr_slot), .wword(wr_word), .wdata(wr_data),
 	.fmt(cl_fmt[1]), .swap(cl_swap[1]), .src_w(cl_sw[1]),
 	.dst_x(cl_dx[1]), .dst_xe(cl_dxe[1]), .offs_x(cl_ox[1]), .step_x(cl_sx[1]),
-	.line_ok(ln_bg), .slot(ln_slot), .poff(ln_pbg),
+	.line_ok(ln_bg), .slot(ln_sb), .poff(ln_pbg),
 	.hc(hc), .hc_n(hc_n),
 	.o_r(bg_r), .o_g(bg_g), .o_b(bg_b), .o_a(bg_a)
 );
