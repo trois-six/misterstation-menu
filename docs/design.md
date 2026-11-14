@@ -236,7 +236,23 @@ See section 6 for the build's figures. Line memories: UI and background
 
 ## Build results
 
-(filled in from the Quartus reports)
+Quartus Prime Lite 17.0.2, `quartus_sh --flow compile menu`, fitter seed 1
+(`menu.qsf`), about 8 minutes, `output_files/menu.rbf`:
+
+| | Whole core | Compositor |
+|---|---|---|
+| ALMs | 10,381 / 41,910 (25 %) | about 3,200 |
+| M10K blocks | 170 / 553 (31 %) | 112 |
+| DSP blocks | 61 / 112 (54 %) | 28 |
+| Registers | 17,450 | |
+
+Timing, slow 1100 mV 100 C model, all clocks met: worst setup slack
++0.185 ns on the HDMI clock (148.5 MHz), +0.442 ns on `clk_mem`, hold
++0.214 ns. The path that decides between seeds is `ascal`'s polyphase
+output (framework code at the 1080p HDMI clock): seed 2 missed it by
+0.32 ns, seed 1 meets it. The compositor's own paths meet with margin
+after pipelining (blend in five stages, registered job selection and
+line events, the blend's delays kept out of RAM-based shift registers).
 
 # 7. Answers to the study's open questions
 
