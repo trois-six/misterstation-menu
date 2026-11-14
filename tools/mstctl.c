@@ -284,8 +284,38 @@ int main(int argc, char **argv)
 		d.ui.opacity = atoi(argv[3]);
 		publish(&d);
 	}
+	else if (!strcmp(argv[1], "enable") && argc >= 5) {
+		/* mstctl enable UI BG VIDEO (0 / 1 each) */
+		struct mst_desc d;
+		read_desc(&d);
+		d.ui.enable = atoi(argv[2]);
+		d.bg.enable = atoi(argv[3]);
+		d.video.enable = atoi(argv[4]);
+		publish(&d);
+	}
 	else if (!strcmp(argv[1], "verify")) return verify();
 	else if (!strcmp(argv[1], "grab") && argc >= 3) grab(argv[2]);
+	else if (!strcmp(argv[1], "check")) {
+		/* are the test layers still what setup wrote? */
+		uint8_t *y = map(V_Y, 0x40000);
+		uint8_t *bg = map(BGI, 480 * 270 * 2);
+		long bad = 0;
+		for (uint32_t j = 0; j < 270; j++)
+			for (uint32_t i = 0; i < 480; i++) {
+				uint16_t r = (uint16_t)(i * 31 / 479), g = (uint16_t)(j * 63 / 269), b = (uint16_t)(((i ^ j) >> 3) & 31);
+				uint16_t px = (uint16_t)(r << 11 | g << 5 | b);
+				if ((bg[2 * (j * 480 + i)] | bg[2 * (j * 480 + i) + 1] << 8) != px) bad++;
+			}
+		printf("background: %ld bad pixels\n", bad);
+		bad = 0;
+		for (uint32_t j = 0; j < VH; j++)
+			for (uint32_t i = 0; i < VW; i++) {
+				uint8_t Y, U, V;
+				bars(i, j, &Y, &U, &V);
+				if (y[j * VW + i] != Y) bad++;
+			}
+		printf("video luma: %ld bad pixels\n", bad);
+	}
 	else if (!strcmp(argv[1], "wipe")) {
 		uint8_t *a = map(MST_BUF0_ADDR, 0x100000), *b = map(MST_BUF1_ADDR, 0x40000);
 		memset(a, 0, 0x100000); memset(b, 0, 0x40000); dmb();

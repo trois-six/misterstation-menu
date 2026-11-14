@@ -278,6 +278,67 @@ crossings were timed as related clocks (fixed by the asynchronous clock
 groups); `ascal`'s bilinear downscaler and input burst count did not fit
 the video clock (`MISTER_DOWNSCALE_NN`, a multicycle).
 
+# 6b. Board test (2026-11-14)
+
+DE10-Nano, HDMI 1080p, MiSTerStation 0.1.0-bef0a8d at 1920x1080,
+`tools/mstctl`.
+
+What works:
+
+* `load_core` of the core from a separate path: `CORENAME` = `MENU`,
+  Main restarts as for the menu, the status block appears within 0.6 s
+  and its frame counter runs at 60 per second; output 1920x1080.
+* `MiSTer_fb`'s vsync interrupt keeps firing at 61 per second with this
+  core (question of section 7 confirmed).
+* With the OSD shown (Main's framebuffer off) the core draws the noise
+  (state `0xA0`); MiSTerStation started on it takes the screen as usual
+  (F9, `fb_cmd1`, input ungrabbed; state `0x26`, Main's framebuffer
+  composed opaque, i.e. the official menu's behaviour).
+* The table: written with the sequence lock, applied at the next frame
+  (applied seq follows; state `0x07`); layers can be switched and their
+  opacities changed live. The composed picture (`ascal`'s stored frame,
+  `mst_ref` from DDR) shows the colour bars scaled 3x, the RGB565
+  background x4 and the base colour where expected; the compositor's
+  underrun counter stays at 0; the layers' pixels in DDR stay intact.
+
+What fails: **moving horizontal lines, mostly on the right half** of
+the screen (the owner saw them on the TV), and **audio stutters**.
+`mstctl verify` finds 1.5 - 8 % of the stored frame wrong, always as the
+tail of a line holding an older frame's content (the earlier UI, the
+colour bars), varying from frame to frame. It does not depend on the
+compositor's layers or traffic: with only the video layer (about
+5 MB/s of compositor reads) and MiSTerStation paused, still 135,000
+wrong pixels.
+
+Cause: `ascal`'s input side. It packs the core's pixels into a
+double buffer of two bursts (`N_BURST` = 2048 bytes for the menu) and
+writes each burst to DDR. A 1920-pixel line at 133 MHz fills a burst
+every 5.1 us (400 MB/s during the line); when a write takes longer
+(DDR latency under the CPU's, the scaler's own reads' and the HPS
+traffic), the next burst overwrites it and the line's tail never reaches
+the frame buffer, which keeps an older frame there. `ascal` was not
+designed for a 1080p60 input; the official menu shows a 1080p
+framebuffer through `ascal`'s framebuffer mode, which only reads. The
+audio stutter fits the same DDR saturation (the scaler alone moves
+746 MB/s for a 1080p input, section 5); `sysmem`'s port weights were not
+checked.
+
+Consequence for the design: composing at the core's video and letting
+`ascal` scale it does not hold at 1080p. Options, best first:
+
+1. **Compose after `ascal`, at the HDMI output** (in `sys_top`'s HDMI
+   clock domain, before the OSD): `ascal` keeps reading Main's
+   framebuffer as today (or a small core frame) for the timing, and the
+   compositor replaces / blends its output pixels, reading its layers
+   itself. No 1080p stream into `ascal`, 746 MB/s less DDR traffic, one
+   frame less latency. The compositor's RTL (fetcher, layers, blending,
+   ABI) carries over; the timing source, the clock (HDMI pixel clock,
+   148.5 MHz at 1080p) and the `sys` change are new.
+2. Compose at 30 Hz (twice the horizontal total): halves `ascal`'s input
+   rate; probably still fragile under load.
+3. Compose at 960x540 and let `ascal` scale x2: a quarter of the input
+   rate, but not the 1080p UI this work is for.
+
 # 7. Answers to the study's open questions
 
 * **`sys_top` change**: section 3, three uses of `LFB_EN` behind one macro,
@@ -286,8 +347,8 @@ the video clock (`MISTER_DOWNSCALE_NN`, a multicycle).
   (GIC 72 on the board), which `sys_top` drives with `HDMI_TX_VS`, the
   HDMI output's vertical sync after `ascal`[^kernel-fb][^template]. It
   does not depend on the core's video or on `LFB_EN`, so it keeps firing
-  at the HDMI rate (measured 60 per second on the board with the official
-  menu; to confirm with this core). It is not aligned with the core's
+  at the HDMI rate (measured 61 per second on the board with this core,
+  section 6b). It is not aligned with the core's
   frame: tear-free updates use the table (`seq` / `applied seq`).
 * **Copy bandwidth into `/dev/mem`** (measured, `tools/devmem_bw.c`,
   4 MiB, DE10-Nano, official menu): writes **98 MB/s** (NEON) / 94 MB/s
