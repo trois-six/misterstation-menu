@@ -32,14 +32,15 @@ Status: prototype (step 2 of MiSTerStation's FPGA plan). See
 | `sys/` | the Template's framework (Menu_MiSTer's copy, `fa83dc1`), with the `MISTER_COMPOSITOR` change |
 | `model/` | bit-exact C reference model and ABI header, shared with MiSTerStation |
 | `sim/` | Verilator testbench comparing the RTL with the model |
-| `tools/` | board tools (DDR copy bandwidth) |
+| `tools/` | board tools: `mstctl` (test layers, status, check of the composed frame against the model), `devmem_bw` (DDR copy bandwidth); `make -C tools` |
 
 ## Building
 
 * Core: Quartus Prime Lite 17.0.2, `quartus_sh --flow compile menu`
   (`output_files/menu.rbf`).
 * Model checks: `make -C model test`.
-* Simulation: `make -C sim` (Debian package `verilator`).
+* Simulation: `make -C sim` (Debian package `verilator`), `make -C sim arb`
+  (`iverilog`).
 
 ## Using it
 
