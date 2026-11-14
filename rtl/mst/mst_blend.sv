@@ -14,6 +14,9 @@
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
+// Registers, not RAM-based shift registers: a RAM's input register right
+// after the sum was too slow at the 1080p HDMI clock.
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *)
 module mst_blend
 (
 	input            clk,

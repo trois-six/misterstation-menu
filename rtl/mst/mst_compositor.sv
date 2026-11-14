@@ -1,45 +1,46 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// MiSTerStation menu core: layer compositor.
+// MiSTerStation menu core: layer compositor at the HDMI output.
 //
-// Produces the core's video (one pixel per clock, HTOTAL x VTOTAL, active
-// area = the HDMI output size up to 1920x1080) by composing, bottom to top:
+// Sits between the scaler (ascal) and the OSD, in the HDMI pixel clock
+// domain: it takes ascal's output pixels and timing and composes, bottom
+// to top:
 //
-//   base       solid colour from the descriptor, or the menu's noise
+//   base       ascal's picture (the menu's noise, when Main's framebuffer
+//              is off), or a solid colour
 //   background RGB layer, nearest-neighbour scaling (layer 1)
 //   video      planar YUV 4:2:0, bilinear scaling, RGB matrix
 //   UI         RGB layer, nearest-neighbour scaling (layer 0), by default
-//              Main's Linux framebuffer (LFB_*), per-pixel alpha
+//              Main's Linux framebuffer, per-pixel alpha
 //
-// (video and UI swap places with the VIDEO_ABOVE_UI flag). Each layer has
-// an opacity. The layers are described by a 256-byte descriptor table in
-// DDR at DESC_ADDR, read once per frame during the vertical blank (with a
-// sequence-lock check), and the core writes a 32-byte status block at
-// DESC_ADDR + 0x100 after each read. See doc/compositor-abi.md.
+// (video and UI swap places with the VIDEO_ABOVE_UI flag), each with an
+// opacity, in HDMI pixels. The layers are described by a 256-byte
+// descriptor table in DDR at DESC_ADDR, read once per frame after the
+// vertical sync (sequence lock); the core writes a 32-byte status block
+// at DESC_ADDR + 0x100. See docs/compositor-abi.md.
 //
 // Without a valid, enabled descriptor (or while Main does not show the
-// Linux framebuffer) the core behaves like the official menu: Main's
-// framebuffer, opaque, in the window Main programmed, or the noise
-// background when Main's framebuffer is off.
+// Linux framebuffer) the output is the official menu's: Main's
+// framebuffer, opaque, in Main's window, or ascal's picture of the core's
+// noise when Main's framebuffer is off.
 //
-// Line fetching: four line slots per layer; line P goes to slot P % 4 and
-// is fetched up to three lines ahead of the display. One 64-bit Avalon
-// read master (the core's DDRAM port), bursts of up to 64 beats, up to 8
-// bursts in flight.
+// Two clocks: clk (memory side: descriptor, status, line fetching, one
+// 64-bit Avalon read master) and clk_px (HDMI pixel side: layers and
+// blending). Line slots are dual-clock RAMs; the pixel side reports the
+// end of each line and the vertical sync with toggles, the memory side
+// sends each line's state (slots, offsets, fractions, readiness) as a
+// bundle with a toggle; the configuration changes only in the vertical
+// blank.
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
 module mst_compositor #(
 	parameter [31:0] DESC_ADDR = 32'h21800000,
-	parameter        HTOTAL    = 2020,
-	parameter        VTOTAL    = 1100
+	parameter        INFLIGHT  = 3          // bursts in flight, at most 7
 )
 (
-	input             clk,
-
-	// HDMI output size (from sys, same clock)
-	input      [11:0] hdmi_w,
-	input      [11:0] hdmi_h,
+	input             clk,      // memory side
+	input             clk_px,   // HDMI pixel clock
 
 	// Main's Linux framebuffer registers (other clock domain, quasi-static)
 	input             lfb_en,
@@ -54,10 +55,6 @@ module mst_compositor #(
 	input      [11:0] lfb_vmax,
 	input             fb_shown,    // Main shows the Linux console (status[5]), other domain
 
-	// noise pattern: pat must be a function of (o_hc, o_vc) registered once
-	output     [11:0] o_hc,
-	output     [11:0] o_vc,
-	input       [7:0] pat,
 
 	// DDR (64-bit Avalon master, in words of 8 bytes)
 	output reg [28:0] ddr_addr = 0,
@@ -70,17 +67,19 @@ module mst_compositor #(
 	input      [63:0] ddr_dout,
 	input             ddr_dout_ready,
 
-	// video out
-	output reg  [7:0] vga_r = 0,
-	output reg  [7:0] vga_g = 0,
-	output reg  [7:0] vga_b = 0,
-	output reg        vga_hs = 0,
-	output reg        vga_vs = 0,
-	output reg        vga_de = 0,
-	output reg        vga_hbl = 0,
-	output reg        vga_vbl = 0,
-	output     [12:0] arx,
-	output     [12:0] ary,
+	// ascal's output (clk_px)
+	input      [23:0] i_rgb,
+	input             i_de,
+	input             i_hs,
+	input             i_vs,
+	input             i_brd,
+
+	// composed output (clk_px), PIPE clocks later
+	output reg [23:0] o_rgb = 0,
+	output reg        o_de = 0,
+	output reg        o_hs = 0,
+	output reg        o_vs = 0,
+	output reg        o_brd = 0,
 
 	// for LEDs / debug
 	output reg        desc_mode = 0
@@ -97,51 +96,67 @@ localparam        PIPE       = 31;                // stage of the video output
 
 assign ddr_be = 8'hFF;
 
-////////////////////////////  timing  ////////////////////////////
+////////////////////////////  pixel side: timing  ////////////////////////////
 
-reg [11:0] hc = 0, vc = 0;
-reg [11:0] W = 12'd1920, H = 12'd1080;            // current frame
-reg [11:0] W_cfg = 12'd1920, H_cfg = 12'd1080;    // frame being prepared
+// stage 0: ascal's output registered; hc is the index of the stage-0 pixel
+// in its line, hc_n the index of the next one (0 when it starts a line)
+reg [23:0] rgb0 = 0;
+reg        de0 = 0, hs0 = 0, vs0 = 0, brd0 = 0;
+reg [11:0] hc = 0;
+wire [11:0] hc_n = i_de ? (de0 ? hc + 1'd1 : 12'd0) : 12'd0;
 
-always @(posedge clk) begin
-	if(hc == HTOTAL[11:0] - 1'd1) begin
-		hc <= 0;
-		if(vc == VTOTAL[11:0] - 1'd1) begin
-			vc <= 0;
-			W  <= W_cfg;
-			H  <= H_cfg;
-		end
-		else vc <= vc + 1'd1;
+reg [11:0] yl = 0;                 // line index of the current / next line
+reg [11:0] W_px = 0, H_px = 0;     // measured active size
+reg        ld_t = 0, fr_t = 0;     // toggles: line done, vertical sync
+reg  [3:0] ld_cnt = 0;
+
+always @(posedge clk_px) begin
+	rgb0 <= i_rgb;
+	de0  <= i_de;
+	hs0  <= i_hs;
+	vs0  <= i_vs;
+	brd0 <= i_brd;
+	hc   <= hc_n;
+
+	// end of a line: report it 8 clocks later (the last pixels have read
+	// their line slots by then)
+	if(de0 && !i_de) begin
+		W_px   <= hc + 1'd1;
+		yl     <= yl + 1'd1;
+		ld_cnt <= 4'd8;
 	end
-	else hc <= hc + 1'd1;
+	if(ld_cnt) begin
+		ld_cnt <= ld_cnt - 1'd1;
+		if(ld_cnt == 1) ld_t <= ~ld_t;
+	end
+
+	// vertical sync: frame boundary
+	if(!vs0 && i_vs) begin
+		H_px <= yl;
+		yl   <= 0;
+		fr_t <= ~fr_t;
+	end
 end
 
-assign o_hc = hc;
-assign o_vc = vc;
-assign arx  = {1'b1, W};
-assign ary  = {1'b1, H};
+////////////////////////////  memory side: events  ////////////////////////////
 
-wire de0  = (hc < W) && (vc < H);
-wire hbl0 = (hc >= W);
-wire vbl0 = (vc >= H);
-wire hs0  = (hc >= W + 12'd16) && (hc < W + 12'd48);
-wire vs0  = (vc >= H + 12'd3)  && (vc < H + 12'd8);
+reg [2:0] ld_s = 0, fr_s = 0;
+reg       line_done = 0, frame_ev = 0;
+reg [11:0] W_m = 0, H_m = 0;
 
-wire [11:0] hc_n = (hc == HTOTAL[11:0] - 1'd1) ? 12'd0 : hc + 1'd1;
-
-// line events (registered): line_done at hc = HTOTAL - 16 of an active
-// line, line_prep at hc = HTOTAL - 1; nl is the next line
-reg         line_done = 0, line_prep = 0;
-reg  [11:0] nl = 0;
-reg         nl_act = 0;
-wire [11:0] nl_w = (vc == VTOTAL[11:0] - 1'd1) ? 12'd0 : vc + 1'd1;
-wire [11:0] nH_w = (vc == VTOTAL[11:0] - 1'd1) ? H_cfg : H;
 always @(posedge clk) begin
-	line_done <= (hc == HTOTAL[11:0] - 12'd17) && (vc < H);
-	line_prep <= (hc == HTOTAL[11:0] - 12'd2);
-	nl        <= nl_w;
-	nl_act    <= (nl_w < nH_w);
+	ld_s      <= {ld_s[1:0], ld_t};
+	fr_s      <= {fr_s[1:0], fr_t};
+	line_done <= ld_s[2] ^ ld_s[1];
+	frame_ev  <= fr_s[2] ^ fr_s[1];
+	// quasi-static: they change at most once per frame, long before use
+	if(fr_s[2] ^ fr_s[1]) begin
+		W_m <= W_px;
+		H_m <= H_px;
+	end
 end
+
+reg [11:0] W_cfg = 0, H_cfg = 0;   // size of the frame being drawn
 
 ////////////////////////////  synchronizers  ////////////////////////////
 
@@ -277,7 +292,7 @@ wire [63:0] desc_q;
 
 mst_ram #(.AW(5), .DW(64)) desc_ram
 (
-	.clk(clk),
+	.wclk(clk), .rclk(clk),
 	.we(desc_we), .waddr(desc_wa), .wdata(desc_wd),
 	.raddr(desc_ra), .q(desc_q)
 );
@@ -350,7 +365,8 @@ reg [31:0] da_ui, da_bg, da_vy, da_vc;
 reg [11:0] disp_done = 0;
 
 // display: source lines of the next line's video, lowest lines in use
-// (registered: the DDAs change at line_done, 15 clocks before line_prep)
+// (registered: the DDAs change at line_done, a few clocks before the line's
+// state is published)
 reg  [11:0] na, nb, nca, ncb;
 reg  [12:0] na3, nca3;
 always @(posedge clk) begin
@@ -376,9 +392,9 @@ endfunction
 // land), and the slots it uses are not taken back before it is shown
 reg v_need = 0, line_rdy = 0;
 always @(posedge clk) begin
-	v_need   <= cv_en && in_rng(nl, cv_dy, cv_dye);
-	line_rdy <= (Ld == nl) && ready[nl[1:0]] &&
-	            (!(cv_en && in_rng(nl, cv_dy, cv_dye)) ||
+	v_need   <= cv_en && in_rng(Ld, cv_dy, cv_dye);
+	line_rdy <= ready[Ld[1:0]] &&
+	            (!(cv_en && in_rng(Ld, cv_dy, cv_dye)) ||
 	             (slot_ok(ty_v[na[1:0]],  ty[na[1:0]],  cnt_y[na[1:0]],  na)
 	           && slot_ok(ty_v[nb[1:0]],  ty[nb[1:0]],  cnt_y[nb[1:0]],  nb)
 	           && slot_ok(tc_v[nca[1:0]], tc[nca[1:0]], cnt_c[nca[1:0]], nca)
@@ -400,6 +416,18 @@ reg  [7:0] st_bits = 0;
 reg [31:0] seq2 = 0;
 reg        started = 0;
 reg        und = 0;
+reg        fr_pend = 0;
+reg        pub0 = 0;
+reg [15:0] pub0_to = 0;
+reg  [2:0] pub_dly = 0;
+
+// line state bundle (memory side, read by the pixel side after pub_t)
+reg        pub_t = 0;
+reg [11:0] b_line = 12'hFFF;
+reg        b_ok = 0, b_ui = 0, b_bg = 0, b_v = 0;
+reg  [1:0] b_slot = 0, b_yst = 0, b_ysb = 0, b_cst = 0, b_csb = 0, b_pui = 0, b_pbg = 0;
+reg [17:0] b_pv = 0;
+reg  [7:0] b_fy = 0, b_cfy = 0;
 
 // state machine
 localparam S_WAITVBL = 5'd0,
@@ -555,9 +583,6 @@ wire [31:0] lo = desc_q[31:0];
 wire [31:0] hi = desc_q[63:32];
 wire        li = (k >= 6'd13);      // RGB layer being parsed: 0 UI, 1 background
 
-// output size from the HDMI size
-wire [11:0] W_new = (!hdmi_w || hdmi_w > 12'd1920) ? 12'd1920 : (hdmi_w < 12'd64) ? 12'd64 : hdmi_w;
-wire [11:0] H_new = (!hdmi_h || hdmi_h > 12'd1080) ? 12'd1080 : (hdmi_h < 12'd64) ? 12'd64 : hdmi_h;
 
 // FIFO head
 wire [1:0] h_kind  = ff_kind[ff_r];
@@ -609,22 +634,26 @@ always @(posedge clk) begin : ctl
 	end
 
 	//////// display side: per-line state
-	if(line_done) begin
+	if(line_done && Ld < H_cfg) begin
 		Ld        <= Ld + 1'd1;
 		disp_done <= disp_done + 1'd1;
-		issued[vc[1:0]] <= 0;
+		issued[Ld[1:0]] <= 0;
 		if(in_rng(Ld, cl_dy[0], cl_dye[0])) da_ui <= da_ui + cl_sy[0];
 		if(in_rng(Ld, cl_dy[1], cl_dye[1])) da_bg <= da_bg + cl_sy[1];
 		if(in_rng(Ld, cv_dy,    cv_dye))    begin da_vy <= da_vy + cv_sy; da_vc <= da_vc + cv_csy; end
 	end
 
-	und <= started && line_prep && nl_act && !line_rdy;
 	if(und) underruns <= underruns + 1'd1;
+
+	if(frame_ev) fr_pend <= 1;
 
 	//////// state machine
 	case(st)
 		S_WAITVBL:
-			if(vc >= H && !ddr_rd && !ddr_we) st <= S_DESC0;
+			if(fr_pend && !ddr_rd && !ddr_we) begin
+				fr_pend <= 0;
+				st      <= S_DESC0;
+			end
 
 		// descriptor: 32 words, then the sequence word again
 		S_DESC0:
@@ -863,10 +892,9 @@ always @(posedge clk) begin : ctl
 			end
 
 		S_APPLY:
-			if(vc < H) st <= S_WAITVBL; // too late for this frame
-			else begin
-				W_cfg     <= W_new;
-				H_cfg     <= H_new;
+			begin
+				W_cfg     <= W_m;
+				H_cfg     <= H_m;
 				P         <= 0;
 				fa_ui     <= cl_oy[0];
 				fa_bg     <= cl_oy[1];
@@ -883,6 +911,8 @@ always @(posedge clk) begin : ctl
 				tc_v      <= 0;
 				frame_cnt <= frame_cnt + 1'd1;
 				started   <= 1;
+				pub0      <= 1;
+				pub0_to   <= 0;
 				stat_i    <= 0;
 				st        <= S_STAT;
 			end
@@ -908,14 +938,23 @@ always @(posedge clk) begin : ctl
 
 		//////// line fetching
 		S_FWAIT:
-			if(P < H_cfg) begin
+			if(fr_pend) begin
+				if(!ff_n) begin
+					fr_pend <= 0;
+					st      <= S_DESC0;
+				end
+			end
+			else if(P < H_cfg) begin
 				if({1'b0, P} < {1'b0, disp_done} + 13'd4) begin
 					j         <= 0;
 					fsel_wait <= 1;
 					st        <= S_FSEL;
 				end
 			end
-			else if(disp_done >= H_cfg && vc >= H && !ff_n) st <= S_DESC0;
+			else if(fr_pend && !ff_n) begin
+				fr_pend <= 0;
+				st      <= S_DESC0;
+			end
 
 		// jr_* are the job's parameters registered: wait one clock for them
 		S_FSEL:
@@ -974,7 +1013,7 @@ always @(posedge clk) begin : ctl
 					if(j_dest == 3'd4) begin tc[j_slot] <= j_line; tc_v[j_slot] <= 1; end
 					st <= S_FNEXT;
 				end
-				else if(ff_n < 4'd7) begin
+				else if(ff_n < INFLIGHT[3:0]) begin
 					ddr_addr  <= j_addr;
 					ddr_burst <= (j_left > BURST) ? BURST[7:0] : j_left[7:0];
 					ddr_rd    <= 1;
@@ -999,7 +1038,7 @@ always @(posedge clk) begin : ctl
 			end
 
 		S_FNEXT:
-			if(j != 3'd7) begin
+			if(j != 3'd7 && !fr_pend) begin
 				j         <= j + 1'd1;
 				fsel_wait <= 1;
 				st        <= S_FSEL;
@@ -1016,6 +1055,34 @@ always @(posedge clk) begin : ctl
 		default: st <= S_WAITVBL;
 	endcase
 
+	//////// the line's state for the pixel side: line Ld once its DDAs and
+	//////// readiness have settled after line_done, line 0 once ready
+	//////// after the frame's configuration was applied (or on time-out)
+	und <= 0;
+	if(line_done && Ld < H_cfg) pub_dly <= 3'd4;
+	else if(pub_dly) pub_dly <= pub_dly - 1'd1;
+	if(pub0 && ~&pub0_to) pub0_to <= pub0_to + 1'd1;
+	if((pub_dly == 3'd1 && Ld < H_cfg) || (pub0 && pub0_to >= 16'd4 && (line_rdy || &pub0_to))) begin
+		pub0     <= 0;
+		pub_t    <= ~pub_t;
+		und      <= started && !line_rdy;
+		b_line   <= Ld;
+		b_ok     <= line_rdy;
+		b_ui     <= cl_en[0] && in_rng(Ld, cl_dy[0], cl_dye[0]);
+		b_bg     <= cl_en[1] && in_rng(Ld, cl_dy[1], cl_dye[1]);
+		b_v      <= v_need;
+		b_slot   <= Ld[1:0];
+		b_yst    <= na[1:0];
+		b_ysb    <= nb[1:0];
+		b_cst    <= nca[1:0];
+		b_csb    <= ncb[1:0];
+		b_pui    <= m_ui[Ld[1:0]];
+		b_pbg    <= m_bg[Ld[1:0]];
+		b_pv     <= {m_v[ncb[1:0]], m_v[nca[1:0]], m_u[ncb[1:0]], m_u[nca[1:0]], m_y[nb[1:0]], m_y[na[1:0]]};
+		b_fy     <= da_vy[15:8];
+		b_cfy    <= da_vc[15:8];
+	end
+
 	//////// FIFO and slot counters
 	ff_n <= ff_n + (push ? 4'd1 : 4'd0) - (h_pop ? 4'd1 : 4'd0);
 	for(i = 0; i < 4; i = i + 1) begin
@@ -1028,7 +1095,14 @@ always @(posedge clk) begin : ctl
 	end
 end
 
-////////////////////////////  display: per-line state  ////////////////////////////
+////////////////////////////  pixel side: per-line state  ////////////////////////////
+
+reg  [2:0] pub_s = 0;
+reg [11:0] p_line = 12'hFFF;
+reg        p_ok = 0, p_ui = 0, p_bg = 0, p_v = 0;
+reg  [1:0] p_slot = 0, p_yst = 0, p_ysb = 0, p_cst = 0, p_csb = 0, p_pui = 0, p_pbg = 0;
+reg [17:0] p_pv = 0;
+reg  [7:0] p_fy = 0, p_cfy = 0;
 
 reg        ln_ui = 0, ln_bg = 0, ln_v = 0;
 reg  [1:0] ln_slot = 0;
@@ -1037,26 +1111,38 @@ reg  [1:0] ln_pui = 0, ln_pbg = 0;
 reg  [2:0] ln_pv[0:5];
 reg  [7:0] ln_fy = 0, ln_cfy = 0;
 
-always @(posedge clk) begin : lnstate
-	if(line_prep) begin
-		ln_slot  <= nl[1:0];
-		ln_ui    <= nl_act && line_rdy && cl_en[0] && in_rng(nl, cl_dy[0], cl_dye[0]);
-		ln_bg    <= nl_act && line_rdy && cl_en[1] && in_rng(nl, cl_dy[1], cl_dye[1]);
-		ln_v     <= nl_act && line_rdy && v_need;
-		ln_ys_t  <= na[1:0];
-		ln_ys_b  <= nb[1:0];
-		ln_cs_t  <= nca[1:0];
-		ln_cs_b  <= ncb[1:0];
-		ln_pui   <= m_ui[nl[1:0]];
-		ln_pbg   <= m_bg[nl[1:0]];
-		ln_pv[0] <= m_y[na[1:0]];
-		ln_pv[1] <= m_y[nb[1:0]];
-		ln_pv[2] <= m_u[nca[1:0]];
-		ln_pv[3] <= m_u[ncb[1:0]];
-		ln_pv[4] <= m_v[nca[1:0]];
-		ln_pv[5] <= m_v[ncb[1:0]];
-		ln_fy    <= da_vy[15:8];
-		ln_cfy   <= da_vc[15:8];
+always @(posedge clk_px) begin : lnstate
+	// the bundle is stable when its toggle arrives
+	pub_s <= {pub_s[1:0], pub_t};
+	if(pub_s[2] ^ pub_s[1]) begin
+		p_line <= b_line;
+		{p_ok, p_ui, p_bg, p_v} <= {b_ok, b_ui, b_bg, b_v};
+		{p_slot, p_yst, p_ysb, p_cst, p_csb, p_pui, p_pbg} <= {b_slot, b_yst, b_ysb, b_cst, b_csb, b_pui, b_pbg};
+		p_pv  <= b_pv;
+		p_fy  <= b_fy;
+		p_cfy <= b_cfy;
+	end
+
+	// a line starts: its pixel reaches stage 0 next clock
+	if(i_de && !de0) begin
+		ln_ui    <= (p_line == yl) && p_ok && p_ui;
+		ln_bg    <= (p_line == yl) && p_ok && p_bg;
+		ln_v     <= (p_line == yl) && p_ok && p_v;
+		ln_slot  <= p_slot;
+		ln_ys_t  <= p_yst;
+		ln_ys_b  <= p_ysb;
+		ln_cs_t  <= p_cst;
+		ln_cs_b  <= p_csb;
+		ln_pui   <= p_pui;
+		ln_pbg   <= p_pbg;
+		ln_pv[0] <= p_pv[2:0];
+		ln_pv[1] <= p_pv[5:3];
+		ln_pv[2] <= p_pv[8:6];
+		ln_pv[3] <= p_pv[11:9];
+		ln_pv[4] <= p_pv[14:12];
+		ln_pv[5] <= p_pv[17:15];
+		ln_fy    <= p_fy;
+		ln_cfy   <= p_cfy;
 	end
 end
 
@@ -1069,7 +1155,7 @@ wire       v_in;
 
 mst_rgb_layer layer_ui
 (
-	.clk(clk),
+	.clk(clk_px), .wclk(clk),
 	.we(wr_en && wr_dest == 3'd0), .wslot(wr_slot), .wword(wr_word), .wdata(wr_data),
 	.fmt(cl_fmt[0]), .swap(cl_swap[0]), .src_w(cl_sw[0]),
 	.dst_x(cl_dx[0]), .dst_xe(cl_dxe[0]), .offs_x(cl_ox[0]), .step_x(cl_sx[0]),
@@ -1080,7 +1166,7 @@ mst_rgb_layer layer_ui
 
 mst_rgb_layer layer_bg
 (
-	.clk(clk),
+	.clk(clk_px), .wclk(clk),
 	.we(wr_en && wr_dest == 3'd1), .wslot(wr_slot), .wword(wr_word), .wdata(wr_data),
 	.fmt(cl_fmt[1]), .swap(cl_swap[1]), .src_w(cl_sw[1]),
 	.dst_x(cl_dx[1]), .dst_xe(cl_dxe[1]), .offs_x(cl_ox[1]), .step_x(cl_sx[1]),
@@ -1094,7 +1180,7 @@ wire [1:0] v_wdest = v_wd[1:0];
 
 mst_yuv_layer layer_v
 (
-	.clk(clk),
+	.clk(clk_px), .wclk(clk),
 	.wdest(v_wdest), .we(wr_en && wr_dest >= 3'd2), .wslot(wr_slot), .wword(wr_word[7:0]), .wdata(wr_data),
 	.src_w(cv_sw), .src_cw(cv_cw),
 	.dst_x(cv_dx), .dst_xe(cv_dxe),
@@ -1113,14 +1199,14 @@ mst_yuv_layer layer_v
 
 ////////////////////////////  blending  ////////////////////////////
 
-// align: RGB layers come out at stage 6, the video at stage 15, the
-// pattern at stage 1; blending starts at stage 15 (5 stages per blend).
+// align: RGB layers come out at stage 6, the video at stage 15, ascal's
+// pixel is at stage 0; blending starts at stage 15 (5 stages per blend).
 reg [31:0] ui_d[0:18];  // ui_d[i] = stage 7 + i
 reg [31:0] bg_d[0:8];   // bg_d[i] = stage 7 + i
 reg [24:0] v_d[0:9];    // v_d[i]  = stage 16 + i
-reg  [7:0] pat_d[0:13]; // pat_d[i] = stage 2 + i
+reg [23:0] rgb_d[0:14]; // rgb_d[i] = stage 1 + i
 
-always @(posedge clk) begin : align
+always @(posedge clk_px) begin : align
 	integer i;
 	ui_d[0] <= {ui_a, ui_r, ui_g, ui_b};
 	for(i = 1; i < 19; i = i + 1) ui_d[i] <= ui_d[i-1];
@@ -1128,19 +1214,18 @@ always @(posedge clk) begin : align
 	for(i = 1; i < 9; i = i + 1) bg_d[i] <= bg_d[i-1];
 	v_d[0] <= {v_in, v_r, v_g, v_b};
 	for(i = 1; i < 10; i = i + 1) v_d[i] <= v_d[i-1];
-	pat_d[0] <= pat;
-	for(i = 1; i < 14; i = i + 1) pat_d[i] <= pat_d[i-1];
+	rgb_d[0] <= rgb0;
+	for(i = 1; i < 15; i = i + 1) rgb_d[i] <= rgb_d[i-1];
 end
 
 // stage 15 inputs
 wire [31:0] bg14  = bg_d[8];
-wire [7:0]  pat14 = pat_d[13];
-wire [23:0] base14 = cf_noise ? {pat14, pat14, pat14} : cf_bg;
+wire [23:0] base14 = cf_noise ? rgb_d[14] : cf_bg;   // stage 15
 
 wire [7:0] m1_r, m1_g, m1_b;   // stage 20
 mst_blend blend_bg
 (
-	.clk(clk),
+	.clk(clk_px),
 	.s_r(bg14[23:16]), .s_g(bg14[15:8]), .s_b(bg14[7:0]), .s_a(bg14[31:24]),
 	.op(cl_op[1]), .premul(cl_fmt[1] == 3'd2),
 	.d_r(base14[23:16]), .d_g(base14[15:8]), .d_b(base14[7:0]),
@@ -1157,7 +1242,7 @@ wire        lo17_pm = cf_vabove && cl_fmt[0] == 3'd2;
 wire [7:0] m2_r, m2_g, m2_b;   // stage 25
 mst_blend blend_lo
 (
-	.clk(clk),
+	.clk(clk_px),
 	.s_r(lo17[23:16]), .s_g(lo17[15:8]), .s_b(lo17[7:0]), .s_a(lo17[31:24]),
 	.op(lo17_op), .premul(lo17_pm),
 	.d_r(m1_r), .d_g(m1_g), .d_b(m1_b),
@@ -1174,7 +1259,7 @@ wire        up20_pm = !cf_vabove && cl_fmt[0] == 3'd2;
 wire [7:0] m3_r, m3_g, m3_b;   // stage 30
 mst_blend blend_up
 (
-	.clk(clk),
+	.clk(clk_px),
 	.s_r(up20[23:16]), .s_g(up20[15:8]), .s_b(up20[7:0]), .s_a(up20[31:24]),
 	.op(up20_op), .premul(up20_pm),
 	.d_r(m2_r), .d_g(m2_g), .d_b(m2_b),
@@ -1182,20 +1267,18 @@ mst_blend blend_up
 );
 
 // sync: stage 0 -> stage 31
-reg [4:0] sync_d[0:PIPE-1];
-always @(posedge clk) begin : syncd
+reg [3:0] sync_d[0:PIPE-1];
+always @(posedge clk_px) begin : syncd
 	integer i;
-	sync_d[0] <= {de0, hs0, vs0, hbl0, vbl0};
+	sync_d[0] <= {de0, hs0, vs0, brd0};
 	for(i = 1; i < PIPE; i = i + 1) sync_d[i] <= sync_d[i-1];
 end
 
-wire [4:0] sync23 = sync_d[PIPE-2];   // stage PIPE - 1
+wire [3:0] sync30 = sync_d[PIPE-2];   // stage PIPE - 1
 
-always @(posedge clk) begin
-	{vga_de, vga_hs, vga_vs, vga_hbl, vga_vbl} <= sync23;
-	vga_r <= sync23[4] ? m3_r : 8'd0;
-	vga_g <= sync23[4] ? m3_g : 8'd0;
-	vga_b <= sync23[4] ? m3_b : 8'd0;
+always @(posedge clk_px) begin
+	{o_de, o_hs, o_vs, o_brd} <= sync30;
+	o_rgb <= {m3_r, m3_g, m3_b};
 end
 
 endmodule

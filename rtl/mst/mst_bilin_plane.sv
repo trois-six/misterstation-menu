@@ -25,9 +25,10 @@ module mst_bilin_plane #(
 	parameter WW = 8   // bits of the word index within a line (Y: 8, chroma: 7)
 )
 (
-	input              clk,
+	input              clk,        // pixel clock
+	input              wclk,       // memory side clock
 
-	// write port: one 64-bit word into slot/word
+	// write port (wclk): one 64-bit word into slot/word
 	input              we,
 	input        [1:0] wslot,
 	input     [WW-1:0] wword,
@@ -83,10 +84,10 @@ end
 
 wire [63:0] q_te, q_to, q_be, q_bo;
 
-mst_ram #(.AW(AW), .DW(64)) ram_te(.clk(clk), .we(we & ~wword[0]), .waddr({wslot, wword[WW-1:1]}), .wdata(wdata), .raddr(ra_te), .q(q_te));
-mst_ram #(.AW(AW), .DW(64)) ram_to(.clk(clk), .we(we &  wword[0]), .waddr({wslot, wword[WW-1:1]}), .wdata(wdata), .raddr(ra_to), .q(q_to));
-mst_ram #(.AW(AW), .DW(64)) ram_be(.clk(clk), .we(we & ~wword[0]), .waddr({wslot, wword[WW-1:1]}), .wdata(wdata), .raddr(ra_be), .q(q_be));
-mst_ram #(.AW(AW), .DW(64)) ram_bo(.clk(clk), .we(we &  wword[0]), .waddr({wslot, wword[WW-1:1]}), .wdata(wdata), .raddr(ra_bo), .q(q_bo));
+mst_ram #(.AW(AW), .DW(64)) ram_te(.wclk(wclk), .rclk(clk), .we(we & ~wword[0]), .waddr({wslot, wword[WW-1:1]}), .wdata(wdata), .raddr(ra_te), .q(q_te));
+mst_ram #(.AW(AW), .DW(64)) ram_to(.wclk(wclk), .rclk(clk), .we(we &  wword[0]), .waddr({wslot, wword[WW-1:1]}), .wdata(wdata), .raddr(ra_to), .q(q_to));
+mst_ram #(.AW(AW), .DW(64)) ram_be(.wclk(wclk), .rclk(clk), .we(we & ~wword[0]), .waddr({wslot, wword[WW-1:1]}), .wdata(wdata), .raddr(ra_be), .q(q_be));
+mst_ram #(.AW(AW), .DW(64)) ram_bo(.wclk(wclk), .rclk(clk), .we(we &  wword[0]), .waddr({wslot, wword[WW-1:1]}), .wdata(wdata), .raddr(ra_bo), .q(q_bo));
 
 // stage 3: q valid
 reg [3:0] sa_t3, sb_t3, sa_b3, sb_b3;

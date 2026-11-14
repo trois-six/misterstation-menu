@@ -17,9 +17,10 @@
 
 module mst_yuv_layer
 (
-	input             clk,
+	input             clk,        // pixel clock
+	input             wclk,       // memory side clock
 
-	// line memory write port (from the fetcher)
+	// line memory write port (from the fetcher, wclk)
 	input       [1:0] wdest,      // 0 Y, 1 U, 2 V
 	input             we,
 	input       [1:0] wslot,
@@ -111,7 +112,7 @@ wire [7:0] y10, u10, v10;
 
 mst_bilin_plane #(.WW(8)) plane_y
 (
-	.clk(clk),
+	.clk(clk), .wclk(wclk),
 	.we(we && wdest == 2'd0),
 	.wslot(wslot), .wword(wword), .wdata(wdata),
 	.slot_top(ys_top), .slot_bot(ys_bot), .off_top(off_yt), .off_bot(off_yb), .fy(fy),
@@ -121,7 +122,7 @@ mst_bilin_plane #(.WW(8)) plane_y
 
 mst_bilin_plane #(.WW(7)) plane_u
 (
-	.clk(clk),
+	.clk(clk), .wclk(wclk),
 	.we(we && wdest == 2'd1),
 	.wslot(wslot), .wword(wword[6:0]), .wdata(wdata),
 	.slot_top(cs_top), .slot_bot(cs_bot), .off_top(off_ut), .off_bot(off_ub), .fy(cfy),
@@ -131,7 +132,7 @@ mst_bilin_plane #(.WW(7)) plane_u
 
 mst_bilin_plane #(.WW(7)) plane_v
 (
-	.clk(clk),
+	.clk(clk), .wclk(wclk),
 	.we(we && wdest == 2'd2),
 	.wslot(wslot), .wword(wword[6:0]), .wdata(wdata),
 	.slot_top(cs_top), .slot_bot(cs_bot), .off_top(off_vt), .off_bot(off_vb), .fy(cfy),

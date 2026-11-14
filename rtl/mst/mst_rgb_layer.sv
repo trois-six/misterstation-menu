@@ -20,9 +20,10 @@
 
 module mst_rgb_layer
 (
-	input             clk,
+	input             clk,        // pixel clock
+	input             wclk,       // memory side clock
 
-	// line memory write port (from the fetcher)
+	// line memory write port (from the fetcher, wclk)
 	input             we,
 	input       [1:0] wslot,
 	input       [9:0] wword,
@@ -101,7 +102,7 @@ end
 wire [63:0] q;
 mst_ram #(.AW(12), .DW(64)) ram
 (
-	.clk(clk),
+	.wclk(wclk), .rclk(clk),
 	.we(we),
 	.waddr({wslot, wword}),
 	.wdata(wdata),
