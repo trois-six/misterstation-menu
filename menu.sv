@@ -3,6 +3,10 @@
 //  Menu for MiSTer.
 //  Copyright (C) 2017-2020 Sorgelig
 //
+//  MiSTerStation menu: the layer compositor in place of the background
+//  generator and of the console output.
+//  Copyright (C) 2026 MiSTerStation contributors
+//
 //
 //  This program is free software; you can redistribute it and/or modify it
 //  under the terms of the GNU General Public License as published by the Free
@@ -29,13 +33,11 @@ assign ADC_BUS  = 'Z;
 assign {UART_RTS, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 
-assign DDRAM_CLK = clk_sys;
-assign CE_PIXEL  = ce_pix;
+assign DDRAM_CLK = clk_vid;
+assign CE_PIXEL  = 1'b1;
 
 assign VGA_SL = 0;
 assign VGA_F1 = 0;
-assign VIDEO_ARX = 0;
-assign VIDEO_ARY = 0;
 assign VGA_SCALER= 0;
 assign VGA_DISABLE = 0;
 
@@ -49,18 +51,18 @@ assign LED_POWER[1]= 1;
 assign BUTTONS = 0;
 
 reg  [26:0] act_cnt;
-always @(posedge clk_sys) act_cnt <= act_cnt + 1'd1; 
+always @(posedge clk_sys) act_cnt <= act_cnt + 1'd1;
 assign LED_USER    = FB ? led[0] : act_cnt[26]  ? act_cnt[25:18]  > act_cnt[7:0]  : act_cnt[25:18]  <= act_cnt[7:0];
 
 wire [26:0] act_cnt2 = {~act_cnt[26],act_cnt[25:0]};
 assign LED_POWER[0]= FB ? led[2] : act_cnt2[26] ? act_cnt2[25:18] > act_cnt2[7:0] : act_cnt2[25:18] <= act_cnt2[7:0];
 
 
-`include "build_id.v" 
+`include "build_id.v"
 localparam CONF_STR = {
 	"MENU;UART31250,MIDI;",
 	"-  ;",
-	"V,v",`BUILD_DATE 
+	"V,v",`BUILD_DATE
 };
 
 wire forced_scandoubler;
@@ -76,16 +78,19 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 );
 
 ////////////////////   CLOCKS   ///////////////////
-wire locked, clk_sys;
+// clk_sys 100 MHz, clk_vid 150 MHz: the compositor's pixel clock and its
+// DDR port. 2000 x 1250 pixels per frame at 150 MHz = 60.000 Hz.
+wire locked, clk_sys, clk_vid;
 pll pll
 (
 	.refclk(CLK_50M),
 	.rst(0),
 	.outclk_0(clk_sys),
-	.outclk_1(CLK_VIDEO),
+	.outclk_1(clk_vid),
 	.locked(locked)
 );
 
+assign CLK_VIDEO = clk_vid;
 
 /////////////////////   SDRAM   ///////////////////
 //
@@ -193,56 +198,91 @@ always @(posedge clk_sys) begin
 	end
 end
 
-reg         fb_own = 0;
-wire        ddr_pause = FB | fb_own;
-wire [28:0] clr_addr, fb_addr;
-wire  [7:0] clr_burst, clr_be, fb_burst;
-wire        clr_rd, clr_we, fb_rd, fb_idle;
-
-ddram ddr
-(
-	.*,
-	.reset(RESET),
-	.DDRAM_BURSTCNT(clr_burst),
-	.DDRAM_ADDR(clr_addr),
-	.DDRAM_RD(clr_rd),
-	.DDRAM_BE(clr_be),
-	.DDRAM_WE(clr_we),
-	.we(we & ~ddr_pause),
-   .dout(),
-   .din(0),
-   .rd(0),
-   .ready()
-);
-
+// SDRAM clearing (clk_sys), paused while Main shows the Linux framebuffer
 reg        we;
 reg [28:0] addr = 0;
 
 always @(posedge clk_sys) begin
 	reg [4:0] cnt = 9;
 
-	if(~RESET & cfg[15] & ~ddr_pause) begin
+	if(~RESET & cfg[15] & ~FB) begin
 		cnt <= cnt + 1'b1;
 		we <= &cnt;
 		if(cnt == 8) addr <= addr + 1'd1;
 	end
 end
 
-always @(posedge clk_sys) begin
-	reg fb_req;
+/////////////////////   DDR3   ///////////////////
+//
+// The DDR3 clearing (0x24000000 - 0x3FFFFFFF, as in the official menu) runs
+// at clk_vid and shares the DDRAM port with the compositor, which has
+// priority. It is paused while Main shows the Linux framebuffer.
 
-	fb_req <= FB;
-	if(fb_req & ~clr_we) fb_own <= 1;
-	else if(~fb_req & fb_idle) fb_own <= 0;
+reg  [2:0] fb_v = 0, rst_v = 0, cfg15_v = 0;
+always @(posedge clk_vid) begin
+	fb_v    <= {fb_v[1:0], FB};
+	rst_v   <= {rst_v[1:0], RESET};
+	cfg15_v <= {cfg15_v[1:0], cfg[15]};
 end
 
-assign DDRAM_ADDR     = fb_own ? fb_addr  : clr_addr;
-assign DDRAM_BURSTCNT = fb_own ? fb_burst : clr_burst;
-assign DDRAM_RD       = fb_own ? fb_rd    : clr_rd;
-assign DDRAM_WE       = fb_own ? 1'b0     : clr_we;
-assign DDRAM_BE       = fb_own ? 8'hFF    : clr_be;
+wire ddr_pause = fb_v[2];
 
-////////////////////////////  MT32pi  ////////////////////////////////// 
+reg        dwe;
+reg [28:0] daddr = 0;
+
+always @(posedge clk_vid) begin
+	reg [4:0] cnt = 9;
+
+	if(~rst_v[2] & cfg15_v[2] & ~ddr_pause) begin
+		cnt <= cnt + 1'b1;
+		dwe <= &cnt;
+		if(cnt == 8) daddr <= daddr + 1'd1;
+	end
+end
+
+wire [28:0] clr_addr;
+wire  [7:0] clr_burst, clr_be;
+wire [63:0] clr_din;
+wire        clr_rd, clr_we, clr_busy;
+
+ddram ddr
+(
+	.reset(rst_v[2]),
+	.DDRAM_CLK(clk_vid),
+	.DDRAM_BUSY(clr_busy),
+	.DDRAM_BURSTCNT(clr_burst),
+	.DDRAM_ADDR(clr_addr),
+	.DDRAM_DOUT(DDRAM_DOUT),
+	.DDRAM_DOUT_READY(1'b0),
+	.DDRAM_RD(clr_rd),
+	.DDRAM_DIN(clr_din),
+	.DDRAM_BE(clr_be),
+	.DDRAM_WE(clr_we),
+	.addr(daddr),
+	.we(dwe & ~ddr_pause),
+	.dout(),
+	.din(8'd0),
+	.rd(1'b0),
+	.ready()
+);
+
+wire [28:0] cmp_addr;
+wire  [7:0] cmp_burst, cmp_be;
+wire [63:0] cmp_din;
+wire        cmp_rd, cmp_we, cmp_busy;
+
+mst_ddr_arb ddr_arb
+(
+	.clk(clk_vid),
+
+	.a_addr(cmp_addr), .a_burst(cmp_burst), .a_rd(cmp_rd), .a_we(cmp_we), .a_din(cmp_din), .a_be(cmp_be), .a_busy(cmp_busy),
+	.b_addr(clr_addr), .b_burst(clr_burst), .b_rd(1'b0),   .b_we(clr_we), .b_din(clr_din), .b_be(clr_be), .b_busy(clr_busy),
+
+	.ddr_addr(DDRAM_ADDR), .ddr_burst(DDRAM_BURSTCNT), .ddr_rd(DDRAM_RD), .ddr_we(DDRAM_WE),
+	.ddr_din(DDRAM_DIN), .ddr_be(DDRAM_BE), .ddr_busy(DDRAM_BUSY)
+);
+
+////////////////////////////  MT32pi  //////////////////////////////////
 
 //
 // Pin | USB Name | Signal
@@ -339,7 +379,7 @@ always @(posedge CLK_AUDIO) begin : i2s_proc
 		if (i2s_ws) mt32_i2s_l <= i2s_buf;
 		else        mt32_i2s_r <= i2s_buf;
 	end
-	
+
 	if (RESET) begin
 		i2s_buf    <= 0;
 		mt32_i2s_l <= 0;
@@ -351,13 +391,15 @@ end
 
 localparam lfsr_n = 63;
 
-wire PAL = status[4];
 wire FB  = status[5];
 wire [2:0] led = status[8:6];
 
-reg   [9:0] hc;
-reg   [9:0] vc;
+// The official menu's noise background, drawn on a 640-pixel grid (one
+// noise sample every three pixels) and a quarter of the lines.
+
+wire [11:0] hc, vc;
 reg   [9:0] vvc;
+reg   [1:0] nc3;
 
 reg  [lfsr_n:0] rnd_reg;
 wire [lfsr_n:0] rnd;
@@ -366,106 +408,64 @@ wire  [5:0] rnd_c = {rnd_reg[0],rnd_reg[1],rnd_reg[2],rnd_reg[2],rnd_reg[2],rnd_
 
 lfsr #(lfsr_n) random(rnd);
 
-reg [2:0] ce_cnt;
-
-always @(posedge CLK_VIDEO) begin
-	ce_cnt <= ce_cnt + 1'd1;
-	ce_pix <= forced_scandoubler ? ~|ce_cnt[1:0] : ~|ce_cnt;
-
-	if(ce_pix) begin
-		if(hc == (PAL ? 799 : 793)) begin
-			hc <= 0;
-			if(vc == (PAL ? (forced_scandoubler ? 623 : 311) : (forced_scandoubler ? 523 : 261))) begin 
-				vc <= 0;
-				vvc <= vvc + 9'd6;
-			end else begin
-				vc <= vc + 1'd1;
-			end
-		end else begin
-			hc <= hc + 1'd1;
-		end
-
-		rnd_reg <= rnd;
-	end
-end
-
-reg HBlank;
-reg HSync;
-reg VBlank;
-reg VSync;
-
-reg ce_pix;
-always @(posedge CLK_VIDEO) begin
-	if (hc == 640) HBlank <= 1;
-		else if (hc == 0) HBlank <= 0;
-
-	if (hc == 672) begin
-		HSync <= 1;
-
-		if(PAL) begin
-			if(vc == (forced_scandoubler ? 582 : 291)) VSync <= 1;
-				else if (vc == (forced_scandoubler ? 588 : 294)) VSync <= 0;
-
-			if(vc == (forced_scandoubler ? 576 : 288)) VBlank <= 1;
-				else if (vc == 0) VBlank <= 0;
-		end
-		else begin
-			if(vc == (forced_scandoubler ? 486 : 243)) VSync <= 1;
-				else if (vc == (forced_scandoubler ? 492 : 246)) VSync <= 0;
-
-			if(vc == (forced_scandoubler ? 480 : 240)) VBlank <= 1;
-				else if (vc == 0) VBlank <= 0;
-		end
-	end
-	
-	if (hc == 736) HSync <= 0;
+always @(posedge clk_vid) begin
+	nc3 <= (!hc || nc3 == 2) ? 2'd0 : nc3 + 1'd1;
+	if(!nc3) rnd_reg <= rnd;
+	if(!hc && !vc) vvc <= vvc + 9'd6;
 end
 
 reg  [7:0] cos_out;
 wire [5:0] cos_g = cos_out[7:3]+6'd32;
-cos cos(vvc + {vc>>forced_scandoubler, 2'b00}, cos_out);
+cos cos(vvc + {vc[9:2], 2'b00}, cos_out);
 
-wire [7:0] comp_v = (cos_g >= rnd_c) ? {cos_g - rnd_c, 2'b00} : 8'd0;
+reg  [7:0] comp_v;
+always @(posedge clk_vid) comp_v <= (cos_g >= rnd_c) ? {cos_g - rnd_c, 2'b00} : 8'd0;
 
-wire [23:0] fb_rgb;
-wire        fb_active;
-
-console_out console_out
+mst_compositor compositor
 (
-	.clk_sys(clk_sys),
-	.ddr_grant(fb_own),
-	.ddr_addr(fb_addr),
-	.ddr_burst(fb_burst),
-	.ddr_rd(fb_rd),
-	.ddr_busy(DDRAM_BUSY),
+	.clk(clk_vid),
+
+	.hdmi_w(HDMI_WIDTH),
+	.hdmi_h(HDMI_HEIGHT),
+
+	.lfb_en(LFB_EN),
+	.lfb_fmt(LFB_FMT),
+	.lfb_base(LFB_BASE),
+	.lfb_w(LFB_WIDTH),
+	.lfb_h(LFB_HEIGHT),
+	.lfb_stride(LFB_STRIDE),
+	.lfb_hmin(LFB_HMIN),
+	.lfb_hmax(LFB_HMAX),
+	.lfb_vmin(LFB_VMIN),
+	.lfb_vmax(LFB_VMAX),
+	.fb_shown(FB),
+
+	.o_hc(hc),
+	.o_vc(vc),
+	.pat(comp_v),
+
+	.ddr_addr(cmp_addr),
+	.ddr_burst(cmp_burst),
+	.ddr_rd(cmp_rd),
+	.ddr_we(cmp_we),
+	.ddr_din(cmp_din),
+	.ddr_be(cmp_be),
+	.ddr_busy(cmp_busy),
 	.ddr_dout(DDRAM_DOUT),
 	.ddr_dout_ready(DDRAM_DOUT_READY),
-	.ddr_idle(fb_idle),
 
-	.fb_fmt(LFB_FMT),
-	.fb_base(LFB_BASE),
-	.fb_width(LFB_WIDTH),
-	.fb_height(LFB_HEIGHT),
-	.fb_stride(LFB_STRIDE),
+	.vga_r(VGA_R),
+	.vga_g(VGA_G),
+	.vga_b(VGA_B),
+	.vga_hs(VGA_HS),
+	.vga_vs(VGA_VS),
+	.vga_de(VGA_DE),
+	.vga_hbl(),
+	.vga_vbl(),
+	.arx(VIDEO_ARX),
+	.ary(VIDEO_ARY),
 
-	.clk_vid(CLK_VIDEO),
-	.ce_pix(ce_pix),
-	.show(FB),
-	.hc(hc),
-	.vc(vc),
-	.height(PAL ? (forced_scandoubler ? 10'd576 : 10'd288) : (forced_scandoubler ? 10'd480 : 10'd240)),
-	.rgb(fb_rgb),
-	.active(fb_active)
+	.desc_mode()
 );
-
-reg [2:0] sync;
-always @(posedge CLK_VIDEO) sync <= {~(HBlank | VBlank), HSync, VSync};
-
-assign VGA_DE  = sync[2];
-assign VGA_HS  = sync[1];
-assign VGA_VS  = sync[0];
-assign VGA_R   = fb_active ? fb_rgb[23:16] : comp_v;
-assign VGA_G   = fb_active ? fb_rgb[15:8]  : comp_v;
-assign VGA_B   = fb_active ? fb_rgb[7:0]   : comp_v;
 
 endmodule
