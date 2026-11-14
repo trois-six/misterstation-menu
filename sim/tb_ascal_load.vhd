@@ -17,7 +17,7 @@ ENTITY tb_ascal_load IS
 	GENERIC (
 		FB_W   : natural := 1920;
 		FB_H   : natural := 1080;
-		NFRAMES : natural := 3
+		NFRAMES : natural := 3   -- blocks of 64 output lines
 	);
 END ENTITY;
 
@@ -41,6 +41,7 @@ ARCHITECTURE sim OF tb_ascal_load IS
 	SIGNAL avl_byteenable    : std_logic_vector(15 DOWNTO 0);
 
 	SIGNAL done : boolean := false;
+	SIGNAL beats_total : natural := 0;
 BEGIN
 	o_clk   <= NOT o_clk   AFTER 3367 ps WHEN NOT done;
 	avl_clk <= NOT avl_clk AFTER 5000 ps WHEN NOT done;
@@ -109,30 +110,39 @@ BEGIN
 		END IF;
 	END PROCESS;
 
-	-- per output frame (between rising edges of o_vs): bytes read
-	count : PROCESS (avl_clk)
-		VARIABLE beats  : natural := 0;
-		VARIABLE frames : natural := 0;
-		VARIABLE old_vs : std_logic := '0';
+	-- bytes read per block of 64 output lines (a whole frame takes about
+	-- half an hour of GHDL time): the per-frame load is 1080 / 64 times that
+	count : PROCESS (o_clk)
+		VARIABLE lines  : natural := 0;
+		VARIABLE blocks : natural := 0;
+		VARIABLE old_de : std_logic := '0';
+		VARIABLE mark   : natural := 0;
+	BEGIN
+		IF rising_edge(o_clk) THEN
+			IF old_de = '1' AND o_de = '0' THEN
+				lines := lines + 1;
+				IF lines MOD 64 = 0 THEN
+					REPORT "fb " & integer'image(FB_W) & "x" & integer'image(FB_H) &
+					       ": output lines " & integer'image(lines - 64) & "-" & integer'image(lines - 1) & ": " &
+					       integer'image((beats_total - mark) * 16) & " bytes read, " &
+					       integer'image((beats_total - mark) * 16 / 64 * 1080 * 60 / 1000000) & " MB/s at 1080p60";
+					mark := beats_total;
+					blocks := blocks + 1;
+					IF blocks >= NFRAMES THEN
+						done <= true;
+					END IF;
+				END IF;
+			END IF;
+			old_de := o_de;
+		END IF;
+	END PROCESS;
+
+	beats_cnt : PROCESS (avl_clk)
 	BEGIN
 		IF rising_edge(avl_clk) THEN
 			IF avl_readdatavalid = '1' THEN
-				beats := beats + 1;
+				beats_total <= beats_total + 1;
 			END IF;
-			IF old_vs = '0' AND o_vs = '1' THEN
-				IF frames > 0 THEN
-					REPORT "fb " & integer'image(FB_W) & "x" & integer'image(FB_H) &
-					       ": frame " & integer'image(frames) & ", " &
-					       integer'image(beats * 16) & " bytes read, " &
-					       integer'image(beats * 16 * 60 / 1000000) & " MB/s at 60 Hz";
-				END IF;
-				frames := frames + 1;
-				beats := 0;
-				IF frames > NFRAMES THEN
-					done <= true;
-				END IF;
-			END IF;
-			old_vs := o_vs;
 		END IF;
 	END PROCESS;
 END ARCHITECTURE;
