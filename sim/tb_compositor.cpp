@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// MiSTerStation menu core: Verilator testbench of mst_compositor.
+//
+// A DDR model (Avalon slave with random waitrequest, latency and gaps in
+// the read data) holds Main's framebuffer, the descriptor table and the
+// layers' pixels. Each scenario writes memory and the LFB registers, runs
+// frames, and compares every output pixel of the last frame with the
+// reference model (model/mst_ref.c), which must match exactly. It also
+// checks the status block the core writes back.
+//
+// Copyright (C) 2026 MiSTerStation contributors
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
+#include <deque>
+#include <vector>
+#include <string>
+#include <memory>
+
+#include "Vmst_compositor.h"
+#include "verilated.h"
+
+extern "C" {
+#include "mst_ref.h"
+}
+
+static const uint32_t MEM_BASE = 0x20000000u;
+static const uint32_t MEM_SIZE = 0x04000000u;   // 0x20000000 - 0x23FFFFFF
+
+#ifndef HTOTAL
+#define HTOTAL 2000
+#endif
+#ifndef VTOTAL
+#define VTOTAL 1250
+#endif
+
+// ---------------------------------------------------------------- memory
+
+struct Mem {
+	std::vector<uint8_t> b;
+	Mem() : b(MEM_SIZE, 0) {}
+	uint8_t rd(uint32_t a) const { return (a >= MEM_BASE && a - MEM_BASE < MEM_SIZE) ? b[a - MEM_BASE] : 0; }
+	void wr(uint32_t a, uint8_t v) { if (a >= MEM_BASE && a - MEM_BASE < MEM_SIZE) b[a - MEM_BASE] = v; }
+	void wr32(uint32_t a, uint32_t v) { for (int i = 0; i < 4; i++) wr(a + i, (uint8_t)(v >> (8 * i))); }
+	uint32_t rd32(uint32_t a) const { return rd(a) | rd(a + 1) << 8 | rd(a + 2) << 16 | (uint32_t)rd(a + 3) << 24; }
+	uint64_t rd64(uint32_t a) const { return rd32(a) | (uint64_t)rd32(a + 4) << 32; }
+};
+
+static Mem mem;
+
+static uint32_t rng_state = 12345;
+static uint32_t rnd() { rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5; return rng_state; }
+
+static uint8_t model_rd(void *, uint32_t a) { return mem.rd(a); }
+static uint8_t pattern(uint32_t x, uint32_t y) { return (uint8_t)(x * 3 + y * 5); }
+static uint8_t model_pat(void *, uint32_t x, uint32_t y) { return pattern(x, y); }
+
+// ---------------------------------------------------------------- DUT + DDR
+
+struct Read { uint32_t addr; int beats; uint64_t ready_at; };
+
+struct Bench {
+	std::unique_ptr<Vmst_compositor> dut;
+	uint64_t cyc = 0;
+	std::deque<Read> reads;
+	int busy_pct = 25, gap_pct = 15, lat_min = 10, lat_max = 60;
+	uint8_t pat_next = 0;
+
+	// capture
+	std::vector<uint8_t> frame;
+	uint32_t cap_x = 0, cap_y = 0, out_w = 0, out_h = 0;
+	bool in_frame = false, prev_de = false, prev_vbl = true;
+	int frames_done = 0;
+	uint32_t last_w = 0, last_h = 0;
+
+	Bench() : dut(new Vmst_compositor) {
+		dut->clk = 0;
+		dut->ddr_busy = 1;
+		dut->ddr_dout_ready = 0;
+		dut->pat = 0;
+		dut->eval();
+	}
+
+	void set_lfb(const mst_lfb &l, int fb_shown) {
+		dut->lfb_en = l.en;
+		dut->lfb_fmt = l.fmt;
+		dut->lfb_base = l.base;
+		dut->lfb_w = l.width;
+		dut->lfb_h = l.height;
+		dut->lfb_stride = l.stride;
+		dut->lfb_hmin = l.hmin;
+		dut->lfb_hmax = l.hmax;
+		dut->lfb_vmin = l.vmin;
+		dut->lfb_vmax = l.vmax;
+		dut->fb_shown = fb_shown;
+	}
+
+	void tick() {
+		// slave outputs for this cycle
+		bool busy = (int)(rnd() % 100) < busy_pct;
+		dut->ddr_busy = busy;
+		dut->ddr_dout_ready = 0;
+		if (!reads.empty() && reads.front().ready_at <= cyc && (int)(rnd() % 100) >= gap_pct) {
+			Read &r = reads.front();
+			dut->ddr_dout = mem.rd64(r.addr);
+			dut->ddr_dout_ready = 1;
+			r.addr += 8;
+			if (--r.beats == 0) reads.pop_front();
+		}
+		dut->pat = pat_next;
+		dut->clk = 0;
+		dut->eval();
+
+		// commands accepted in this cycle
+		if (!busy && dut->ddr_rd) {
+			if (dut->ddr_burst == 0) { printf("ERROR: read burst 0\n"); exit(2); }
+			uint64_t lat = lat_min + rnd() % (lat_max - lat_min + 1);
+			uint64_t t = cyc + lat;
+			if (!reads.empty() && reads.back().ready_at > t) t = reads.back().ready_at;
+			reads.push_back({ (uint32_t)dut->ddr_addr << 3, dut->ddr_burst, t });
+		}
+		if (!busy && dut->ddr_we) {
+			if (dut->ddr_burst != 1) { printf("ERROR: write burst %d\n", dut->ddr_burst); exit(2); }
+			uint32_t a = (uint32_t)dut->ddr_addr << 3;
+			for (int i = 0; i < 8; i++)
+				if ((dut->ddr_be >> i) & 1) mem.wr(a + i, (uint8_t)(dut->ddr_din >> (8 * i)));
+		}
+		if (dut->ddr_rd && dut->ddr_we) { printf("ERROR: read and write at once\n"); exit(2); }
+
+		// pattern: a function of (o_hc, o_vc), registered once
+		pat_next = pattern(dut->o_hc, dut->o_vc);
+
+		dut->clk = 1;
+		dut->eval();
+		cyc++;
+
+		capture();
+	}
+
+	void capture() {
+		bool de = dut->vga_de, vbl = dut->vga_vbl;
+		if (prev_vbl && !vbl) {           // first active line
+			in_frame = true;
+			cap_x = cap_y = 0;
+			out_w = 0;
+			frame.assign(MST_MAX_OUT_W * MST_MAX_OUT_H * 3, 0);
+		}
+		if (in_frame && de) {
+			if (cap_x < MST_MAX_OUT_W && cap_y < MST_MAX_OUT_H) {
+				uint8_t *p = &frame[3 * (cap_y * MST_MAX_OUT_W + cap_x)];
+				p[0] = dut->vga_r; p[1] = dut->vga_g; p[2] = dut->vga_b;
+			}
+			cap_x++;
+		}
+		if (in_frame && prev_de && !de) {  // end of a line
+			if (!out_w) out_w = cap_x;
+			else if (cap_x != out_w) { printf("ERROR: line %u has %u pixels, not %u\n", cap_y, cap_x, out_w); exit(2); }
+			cap_x = 0;
+			cap_y++;
+		}
+		if (in_frame && !prev_vbl && vbl) { // end of the frame
+			in_frame = false;
+			last_w = out_w;
+			last_h = cap_y;
+			frames_done++;
+		}
+		prev_de = de;
+		prev_vbl = vbl;
+	}
+
+	// run until n more frames have been captured
+	void frames(int n) {
+		int target = frames_done + n;
+		while (frames_done < target) tick();
+	}
+
+	// run into the active part of a frame: memory and registers changed now
+	// are read by the core at the next vertical blank, and the frame after
+	// that is the first one drawn entirely from them
+	void safe_point() {
+		while (dut->o_vc != 200) tick();
+	}
+};
+
+// ---------------------------------------------------------------- scenarios
+
+static int total_fail = 0;
+
+static void fill_random(uint32_t a, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++) mem.wr(a + i, (uint8_t)rnd());
+}
+
+static void write_desc(const mst_desc &d)
+{
+	uint8_t raw[MST_DESC_SIZE];
+	mst_desc_pack(&d, raw);
+	for (uint32_t i = 0; i < MST_DESC_SIZE; i++) mem.wr(MST_DESC_ADDR + i, raw[i]);
+}
+
+static void clear_desc()
+{
+	for (uint32_t i = 0; i < MST_DESC_SIZE; i++) mem.wr(MST_DESC_ADDR + i, 0);
+}
+
+// compare the last captured frame with the model; returns the config used
+static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_shown,
+                        uint32_t hdmi_w, uint32_t hdmi_h, const mst_config *prev)
+{
+	mst_frame f;
+	memset(&f, 0, sizeof(f));
+	mst_out_size(hdmi_w, hdmi_h, &f.out_w, &f.out_h);
+	f.lfb = lfb;
+	f.fb_shown = fb_shown;
+	f.rd = model_rd;
+	f.pat = model_pat;
+
+	mst_config cfg;
+	mst_ref_config(&f, prev, &cfg);
+	std::vector<uint8_t> ref(f.out_w * f.out_h * 3);
+	mst_ref_compose(&f, &cfg, ref.data());
+
+	int bad = 0;
+	if (b.last_w != f.out_w || b.last_h != f.out_h) {
+		printf("[%s] FAIL output size %ux%u, expected %ux%u\n", name, b.last_w, b.last_h, f.out_w, f.out_h);
+		bad++;
+	}
+	for (uint32_t y = 0; y < f.out_h && y < b.last_h; y++)
+		for (uint32_t x = 0; x < f.out_w && x < b.last_w; x++) {
+			const uint8_t *e = &ref[3 * (y * f.out_w + x)];
+			const uint8_t *g = &b.frame[3 * (y * MST_MAX_OUT_W + x)];
+			if (memcmp(e, g, 3)) {
+				if (bad < 10)
+					printf("[%s] pixel %u,%u: got %02x%02x%02x expected %02x%02x%02x\n",
+					       name, x, y, g[0], g[1], g[2], e[0], e[1], e[2]);
+				bad++;
+			}
+		}
+
+	// status block
+	uint32_t st = MST_STAT_ADDR;
+	if (mem.rd32(st + MST_S_MAGIC) != MST_STAT_MAGIC || mem.rd32(st + MST_S_VERSION) != MST_VERSION) {
+		printf("[%s] FAIL status magic/version\n", name);
+		bad++;
+	}
+	if ((mem.rd32(st + MST_S_STATE) & 0xFF) != cfg.state) {
+		printf("[%s] FAIL status state %02x, expected %02x\n", name, mem.rd32(st + MST_S_STATE) & 0xFF, cfg.state);
+		bad++;
+	}
+	if (mem.rd32(st + MST_S_OUT_SIZE) != (f.out_w | f.out_h << 16)) {
+		printf("[%s] FAIL status output size %08x\n", name, mem.rd32(st + MST_S_OUT_SIZE));
+		bad++;
+	}
+	printf("[%s] %s: %ux%u, %d mismatches, frame %u, underruns %u, state %02x\n", name, bad ? "FAIL" : "ok",
+	       f.out_w, f.out_h, bad, mem.rd32(st + MST_S_FRAME), mem.rd32(st + MST_S_UNDERRUNS),
+	       mem.rd32(st + MST_S_STATE) & 0xFF);
+	total_fail += bad ? 1 : 0;
+	return cfg;
+}
+
+int main(int argc, char **argv)
+{
+	Verilated::commandArgs(argc, argv);
+	Bench b;
+
+	const uint32_t LFB = 0x22001000u;
+	const uint32_t BUF0 = MST_BUF0_ADDR, BUF1 = MST_BUF1_ADDR;
+
+	uint32_t hw = 1920, hh = 1080;
+	b.dut->hdmi_w = hw;
+	b.dut->hdmi_h = hh;
+
+	// Main's console framebuffer: 640x360, 32 bpp RGB order (0x16), x3
+	mst_lfb lfb;
+	memset(&lfb, 0, sizeof(lfb));
+	lfb.en = 1; lfb.fmt = 0x16; lfb.base = LFB; lfb.width = 640; lfb.height = 360; lfb.stride = 640 * 4;
+	lfb.hmin = 0; lfb.hmax = 1919; lfb.vmin = 0; lfb.vmax = 1079;
+	fill_random(LFB, 640 * 360 * 4);
+	clear_desc();
+	b.set_lfb(lfb, 1);
+
+	// 1. no descriptor: Main's framebuffer, opaque, x3
+	b.frames(3);
+	mst_config prev = check(b, "default x3", lfb, 1, hw, hh, nullptr);
+
+	// 2. Main's framebuffer off: the noise background
+	b.safe_point();
+	lfb.en = 0;
+	b.set_lfb(lfb, 0);
+	b.frames(2);
+	prev = check(b, "noise", lfb, 0, hw, hh, nullptr);
+
+	// 3. descriptor: UI over video over background over a colour
+	b.safe_point();
+	lfb.en = 1;
+	b.set_lfb(lfb, 1);
+	{
+		mst_desc d;
+		memset(&d, 0, sizeof(d));
+		d.seq = 2;
+		d.flags = MST_FLAG_ENABLE;
+		d.bg_color = 0x102030;
+		d.lfb_guard = 640 | 360u << 16;
+		d.ui.enable = 1; d.ui.follow_lfb = 1; d.ui.fmt = MST_FMT_ARGB8888; d.ui.opacity = 200;
+		// background: RGB565 480x270, x4
+		d.bg.enable = 1; d.bg.fmt = MST_FMT_RGB565; d.bg.opacity = 255;
+		d.bg.base = BUF1; d.bg.stride = 480 * 2; d.bg.src_w = 480; d.bg.src_h = 270;
+		d.bg.dst_x = 0; d.bg.dst_y = 0; d.bg.dst_w = 1920; d.bg.dst_h = 1080;
+		mst_scale_nearest(480, 1920, &d.bg.step_x, &d.bg.offs_x);
+		mst_scale_nearest(270, 1080, &d.bg.step_y, &d.bg.offs_y);
+		fill_random(BUF1, 480 * 270 * 2);
+		// video: I420 160x120 -> 400x300 at (100, 50), chroma centre-sited
+		mst_video_layer &v = d.video;
+		v.enable = 1; v.opacity = 255;
+		v.src_w = 160; v.src_h = 120; v.stride_y = 160; v.stride_c = 80;
+		v.base_y = BUF0; v.base_u = BUF0 + 0x10000; v.base_v = BUF0 + 0x20000;
+		v.dst_x = 100; v.dst_y = 50; v.dst_w = 400; v.dst_h = 300;
+		mst_scale_centered(160, 400, &v.step_x, &v.offs_x);
+		mst_scale_centered(120, 300, &v.step_y, &v.offs_y);
+		v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2 - 16384;
+		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
+		v.csc = mst_csc_bt601_limited;
+		fill_random(BUF0, 160 * 120);
+		fill_random(BUF0 + 0x10000, 80 * 60);
+		fill_random(BUF0 + 0x20000, 80 * 60);
+		write_desc(d);
+		b.frames(2);
+		prev = check(b, "layers", lfb, 1, hw, hh, nullptr);
+
+		// 4. video above a premultiplied UI, odd strides and offsets,
+		//    video downscaled 1.5x, background ARGB1555 with R/B swapped
+		b.safe_point();
+		d.seq = 4;
+		d.flags = MST_FLAG_ENABLE | MST_FLAG_VIDEO_ABOVE_UI;
+		d.ui.fmt = MST_FMT_PARGB8888; d.ui.opacity = 255;
+		// premultiplied content: colour <= alpha
+		for (uint32_t i = 0; i < 640 * 360; i++) {
+			uint32_t a = LFB + 4 * i;
+			uint8_t al = mem.rd(a + 3);
+			for (int c = 0; c < 3; c++) mem.wr(a + c, (uint8_t)(mem.rd(a + c) % (al + 1)));
+		}
+		d.bg.fmt = MST_FMT_ARGB1555; d.bg.swap_rb = 1; d.bg.opacity = 160;
+		d.bg.base = BUF1 + 2; d.bg.stride = 482 * 2;
+		d.bg.dst_x = 37; d.bg.dst_y = 11; d.bg.dst_w = 1500; d.bg.dst_h = 1000;
+		d.bg.step_x = 20000; d.bg.offs_x = -70000; d.bg.step_y = 17000; d.bg.offs_y = 5000;
+		v.src_w = 301; v.src_h = 203; v.stride_y = 307; v.stride_c = 157;
+		v.base_y = BUF0 + 3; v.base_u = BUF0 + 0x10000 + 5; v.base_v = BUF0 + 0x20000 + 1;
+		v.dst_x = 900; v.dst_y = 400; v.dst_w = 200; v.dst_h = 135; v.opacity = 180;
+		mst_scale_centered(301, 200, &v.step_x, &v.offs_x);
+		mst_scale_centered(203, 135, &v.step_y, &v.offs_y);
+		v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2;            // left-sited
+		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
+		v.csc = mst_csc_bt709_limited;
+		fill_random(BUF0, 0x30000);
+		write_desc(d);
+		b.frames(2);
+		prev = check(b, "premul, video above, odd strides", lfb, 1, hw, hh, &prev);
+
+		// 5. torn descriptor (odd sequence): the previous configuration stays
+		b.safe_point();
+		mst_desc t = d;
+		t.seq = 5;
+		t.bg_color = 0xFF00FF;
+		t.video.dst_x = 10;
+		write_desc(t);
+		b.frames(2);
+		// the model sees the torn table too and keeps prev
+		prev = check(b, "torn", lfb, 1, hw, hh, &prev);
+
+		// 6. guard mismatch: back to Main's framebuffer alone
+		b.safe_point();
+		d.seq = 6;
+		d.lfb_guard = 1280 | 720u << 16;
+		write_desc(d);
+		b.frames(2);
+		prev = check(b, "guard", lfb, 1, hw, hh, &prev);
+
+		// 7. 720p output, Main's 1280x720 RGB565 framebuffer 1:1, UI follows
+		//    Main's window, video 640x360 upscaled 2x full screen under it
+		b.safe_point();
+		hw = 1280; hh = 720;
+		b.dut->hdmi_w = hw;
+		b.dut->hdmi_h = hh;
+		lfb.fmt = 0x14; lfb.width = 1280; lfb.height = 720; lfb.stride = 1280 * 2;
+		lfb.hmin = 0; lfb.hmax = 1279; lfb.vmin = 0; lfb.vmax = 719;
+		b.set_lfb(lfb, 1);
+		d.seq = 8;
+		d.flags = MST_FLAG_ENABLE;
+		d.lfb_guard = 0;
+		d.ui.dst_w = d.ui.dst_h = 0;   // Main's window
+		d.ui.fmt = MST_FMT_ARGB8888;   // ignored for a 16 bpp LFB
+		d.bg.enable = 0;
+		v.src_w = 640; v.src_h = 360; v.stride_y = 640; v.stride_c = 320;
+		v.base_y = BUF0; v.base_u = BUF0 + 0x40000; v.base_v = BUF0 + 0x80000;
+		v.dst_x = 0; v.dst_y = 0; v.dst_w = 1280; v.dst_h = 720; v.opacity = 255;
+		mst_scale_centered(640, 1280, &v.step_x, &v.offs_x);
+		mst_scale_centered(360, 720, &v.step_y, &v.offs_y);
+		v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2 - 16384;
+		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
+		fill_random(BUF0, 0xC0000);
+		fill_random(LFB, 1280 * 720 * 2);
+		write_desc(d);
+		b.frames(2);
+		prev = check(b, "720p rgb565 ui", lfb, 1, hw, hh, &prev);
+
+		// 8. full HD, 1:1 ARGB UI and a 1280x720 video: the bandwidth case
+		b.safe_point();
+		hw = 1920; hh = 1080;
+		b.dut->hdmi_w = hw;
+		b.dut->hdmi_h = hh;
+		lfb.fmt = 0x16; lfb.width = 1920; lfb.height = 1080; lfb.stride = 1920 * 4;
+		lfb.hmin = 0; lfb.hmax = 1919; lfb.vmin = 0; lfb.vmax = 1079;
+		b.set_lfb(lfb, 1);
+		fill_random(LFB, 1920 * 1080 * 4);
+		d.seq = 10;
+		d.ui.fmt = MST_FMT_ARGB8888; d.ui.opacity = 255;
+		v.src_w = 1280; v.src_h = 720; v.stride_y = 1280; v.stride_c = 640;
+		v.base_y = BUF0; v.base_u = BUF0 + 0xE1000; v.base_v = BUF0 + 0x119400;
+		v.dst_x = 0; v.dst_y = 0; v.dst_w = 1920; v.dst_h = 1080;
+		mst_scale_centered(1280, 1920, &v.step_x, &v.offs_x);
+		mst_scale_centered(720, 1080, &v.step_y, &v.offs_y);
+		v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2 - 16384;
+		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
+		fill_random(BUF0, 0x160000);
+		write_desc(d);
+		b.busy_pct = 10; b.gap_pct = 5; b.lat_min = 20; b.lat_max = 80;
+		b.frames(2);
+		uint32_t u0 = mem.rd32(MST_STAT_ADDR + MST_S_UNDERRUNS);
+		b.frames(2);
+		prev = check(b, "1080p argb ui + 720p video", lfb, 1, hw, hh, &prev);
+		uint32_t u1 = mem.rd32(MST_STAT_ADDR + MST_S_UNDERRUNS);
+		if (u1 != u0) {
+			printf("[1080p] FAIL %u underrun lines\n", u1 - u0);
+			total_fail++;
+		}
+	}
+
+	printf("%s: %d failing scenario(s), %llu cycles\n", total_fail ? "FAILED" : "PASSED", total_fail,
+	       (unsigned long long)b.cyc);
+	return total_fail ? 1 : 0;
+}
