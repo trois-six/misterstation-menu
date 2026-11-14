@@ -1,0 +1,1132 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// MiSTerStation menu core: layer compositor.
+//
+// Produces the core's video (one pixel per clock, HTOTAL x VTOTAL, active
+// area = the HDMI output size up to 1920x1200) by composing, bottom to top:
+//
+//   base       solid colour from the descriptor, or the menu's noise
+//   background RGB layer, nearest-neighbour scaling (layer 1)
+//   video      planar YUV 4:2:0, bilinear scaling, RGB matrix
+//   UI         RGB layer, nearest-neighbour scaling (layer 0), by default
+//              Main's Linux framebuffer (LFB_*), per-pixel alpha
+//
+// (video and UI swap places with the VIDEO_ABOVE_UI flag). Each layer has
+// an opacity. The layers are described by a 256-byte descriptor table in
+// DDR at DESC_ADDR, read once per frame during the vertical blank (with a
+// sequence-lock check), and the core writes a 32-byte status block at
+// DESC_ADDR + 0x100 after each read. See doc/compositor-abi.md.
+//
+// Without a valid, enabled descriptor (or while Main does not show the
+// Linux framebuffer) the core behaves like the official menu: Main's
+// framebuffer, opaque, in the window Main programmed, or the noise
+// background when Main's framebuffer is off.
+//
+// Line fetching: four line slots per layer; line P goes to slot P % 4 and
+// is fetched up to three lines ahead of the display. One 64-bit Avalon
+// read master (the core's DDRAM port), bursts of up to 64 beats, up to 8
+// bursts in flight.
+//
+// Copyright (C) 2026 MiSTerStation contributors
+
+module mst_compositor #(
+	parameter [31:0] DESC_ADDR = 32'h21800000,
+	parameter        HTOTAL    = 2000,
+	parameter        VTOTAL    = 1250
+)
+(
+	input             clk,
+
+	// HDMI output size (from sys, same clock)
+	input      [11:0] hdmi_w,
+	input      [11:0] hdmi_h,
+
+	// Main's Linux framebuffer registers (other clock domain, quasi-static)
+	input             lfb_en,
+	input       [5:0] lfb_fmt,
+	input      [31:0] lfb_base,
+	input      [11:0] lfb_w,
+	input      [11:0] lfb_h,
+	input      [13:0] lfb_stride,
+	input      [11:0] lfb_hmin,
+	input      [11:0] lfb_hmax,
+	input      [11:0] lfb_vmin,
+	input      [11:0] lfb_vmax,
+	input             fb_shown,    // Main shows the Linux console (status[5]), other domain
+
+	// noise pattern: pat must be a function of (o_hc, o_vc) registered once
+	output     [11:0] o_hc,
+	output     [11:0] o_vc,
+	input       [7:0] pat,
+
+	// DDR (64-bit Avalon master, in words of 8 bytes)
+	output reg [28:0] ddr_addr = 0,
+	output reg  [7:0] ddr_burst = 0,
+	output reg        ddr_rd = 0,
+	output reg        ddr_we = 0,
+	output reg [63:0] ddr_din = 0,
+	output      [7:0] ddr_be,
+	input             ddr_busy,
+	input      [63:0] ddr_dout,
+	input             ddr_dout_ready,
+
+	// video out
+	output reg  [7:0] vga_r = 0,
+	output reg  [7:0] vga_g = 0,
+	output reg  [7:0] vga_b = 0,
+	output reg        vga_hs = 0,
+	output reg        vga_vs = 0,
+	output reg        vga_de = 0,
+	output reg        vga_hbl = 0,
+	output reg        vga_vbl = 0,
+	output     [12:0] arx,
+	output     [12:0] ary,
+
+	// for LEDs / debug
+	output reg        desc_mode = 0
+);
+
+localparam [31:0] MAGIC      = 32'h4354534D; // "MSTC"
+localparam [31:0] ST_MAGIC   = 32'h5354534D; // "MSTS"
+localparam [15:0] VER_MAJOR  = 16'd1;
+localparam [31:0] VERSION    = 32'h00010000;
+localparam [28:0] DESC_W     = DESC_ADDR[31:3];
+localparam [28:0] STAT_W     = DESC_W + 29'd32;   // DESC_ADDR + 0x100
+localparam        BURST      = 64;
+localparam        PIPE       = 24;                // stage of the video output
+
+assign ddr_be = 8'hFF;
+
+////////////////////////////  timing  ////////////////////////////
+
+reg [11:0] hc = 0, vc = 0;
+reg [11:0] W = 12'd1920, H = 12'd1080;            // current frame
+reg [11:0] W_cfg = 12'd1920, H_cfg = 12'd1080;    // frame being prepared
+
+always @(posedge clk) begin
+	if(hc == HTOTAL[11:0] - 1'd1) begin
+		hc <= 0;
+		if(vc == VTOTAL[11:0] - 1'd1) begin
+			vc <= 0;
+			W  <= W_cfg;
+			H  <= H_cfg;
+		end
+		else vc <= vc + 1'd1;
+	end
+	else hc <= hc + 1'd1;
+end
+
+assign o_hc = hc;
+assign o_vc = vc;
+assign arx  = {1'b1, W};
+assign ary  = {1'b1, H};
+
+wire de0  = (hc < W) && (vc < H);
+wire hbl0 = (hc >= W);
+wire vbl0 = (vc >= H);
+wire hs0  = (hc >= W + 12'd16) && (hc < W + 12'd48);
+wire vs0  = (vc >= H + 12'd3)  && (vc < H + 12'd8);
+
+wire        line_done = (hc == HTOTAL[11:0] - 12'd16) && (vc < H);
+wire        line_prep = (hc == HTOTAL[11:0] - 1'd1);
+wire [11:0] nl        = (vc == VTOTAL[11:0] - 1'd1) ? 12'd0 : vc + 1'd1;
+wire [11:0] nH        = (vc == VTOTAL[11:0] - 1'd1) ? H_cfg : H;
+wire        nl_act    = (nl < nH);
+
+////////////////////////////  synchronizers  ////////////////////////////
+
+localparam LFBW = 1 + 6 + 32 + 12 + 12 + 14 + 12*4;
+
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg [1:0] fbs_meta = 0;
+reg [LFBW-1:0] lfb_meta, lfb_a, lfb_b;
+reg [LFBW-1:0] lfb_s = 0;
+
+always @(posedge clk) begin
+	fbs_meta <= {fbs_meta[0], fb_shown};
+	lfb_meta <= {lfb_en, lfb_fmt, lfb_base, lfb_w, lfb_h, lfb_stride, lfb_hmin, lfb_hmax, lfb_vmin, lfb_vmax};
+end
+
+wire        s_en     = lfb_s[124];
+wire  [5:0] s_fmt    = lfb_s[123:118];
+wire [31:0] s_base   = lfb_s[117:86];
+wire [11:0] s_w      = lfb_s[85:74];
+wire [11:0] s_h      = lfb_s[73:62];
+wire [13:0] s_stride = lfb_s[61:48];
+wire [11:0] s_hmin   = lfb_s[47:36];
+wire [11:0] s_hmax   = lfb_s[35:24];
+wire [11:0] s_vmin   = lfb_s[23:12];
+wire [11:0] s_vmax   = lfb_s[11:0];
+
+// LFB_FMT: [2:0] 110 = 32 bpp, 100 = 16 bpp ([3] 1555), [4] 1 = 0xRRGGBB order
+wire        s_fmt32  = (s_fmt[2:0] == 3'b110);
+wire        s_fmt16  = (s_fmt[2:0] == 3'b100);
+wire        s_fmt_ok = s_en && (s_fmt32 || s_fmt16) && s_w && s_h;
+
+////////////////////////////  configuration  ////////////////////////////
+
+// global
+reg        cf_noise  = 1;
+reg [23:0] cf_bg     = 0;
+reg        cf_vabove = 0;
+
+// RGB layers: 0 = UI, 1 = background
+reg        cl_en[0:1];
+reg  [2:0] cl_fmt[0:1];
+reg        cl_swap[0:1];
+reg        cl_follow[0:1];
+reg  [7:0] cl_op[0:1];
+reg [31:0] cl_base[0:1];
+reg [15:0] cl_stride[0:1];
+reg [11:0] cl_sw[0:1], cl_sh[0:1], cl_dx[0:1], cl_dy[0:1], cl_dw[0:1], cl_dh[0:1];
+reg [31:0] cl_sx[0:1], cl_sy[0:1], cl_ox[0:1], cl_oy[0:1];
+
+// video layer
+reg        cv_en = 0;
+reg  [7:0] cv_op;
+reg [31:0] cv_by, cv_bu, cv_bv;
+reg [15:0] cv_sty, cv_stc;
+reg [11:0] cv_sw, cv_sh, cv_dx, cv_dy, cv_dw, cv_dh;
+reg [31:0] cv_sx, cv_sy, cv_ox, cv_oy, cv_csx, cv_csy, cv_cox, cv_coy;
+reg [15:0] cv_c[0:8];
+reg  [7:0] cv_yoff;
+
+initial begin
+	cl_en[0] = 0;
+	cl_en[1] = 0;
+end
+
+// derived (registered, static during a frame)
+reg [12:0] cl_dxe[0:1], cl_dye[0:1];
+reg [12:0] cv_dxe, cv_dye;
+reg [11:0] cv_cw, cv_ch;
+reg        cl_b32[0:1];
+
+always @(posedge clk) begin : derive
+	integer i;
+	for(i = 0; i < 2; i = i + 1) begin
+		cl_dxe[i] <= {1'b0, cl_dx[i]} + {1'b0, cl_dw[i]};
+		cl_dye[i] <= {1'b0, cl_dy[i]} + {1'b0, cl_dh[i]};
+		cl_b32[i] <= (cl_fmt[i] <= 3'd2);
+	end
+	cv_dxe <= {1'b0, cv_dx} + {1'b0, cv_dw};
+	cv_dye <= {1'b0, cv_dy} + {1'b0, cv_dh};
+	cv_cw  <= (cv_sw + 1'd1) >> 1;
+	cv_ch  <= (cv_sh + 1'd1) >> 1;
+end
+
+////////////////////////////  helpers  ////////////////////////////
+
+// nearest: clamp(acc >> 16, 0, n - 1)
+function [11:0] nclamp;
+	input [31:0] acc;
+	input [11:0] n;
+	begin
+		if(acc[31])                     nclamp = 12'd0;
+		else if(acc[31:16] >= {4'd0, n}) nclamp = n - 1'd1;
+		else                            nclamp = acc[27:16];
+	end
+endfunction
+
+// bilinear: first and second source line
+function [11:0] bclamp0;
+	input [31:0] acc;
+	input [11:0] n;
+	begin
+		if(acc[31])                                bclamp0 = 12'd0;
+		else if(acc[31:16] >= {4'd0, n - 1'd1})    bclamp0 = n - 1'd1;
+		else                                       bclamp0 = acc[27:16];
+	end
+endfunction
+
+function [11:0] bclamp1;
+	input [31:0] acc;
+	input [11:0] n;
+	begin
+		if(acc[31])                                bclamp1 = 12'd0;
+		else if(acc[31:16] >= {4'd0, n - 1'd1})    bclamp1 = n - 1'd1;
+		else                                       bclamp1 = acc[27:16] + 1'd1;
+	end
+endfunction
+
+function in_rng;
+	input [11:0] y;
+	input [11:0] y0;
+	input [12:0] y1;
+	begin
+		in_rng = ({1'b0, y} >= {1'b0, y0}) && ({1'b0, y} < y1);
+	end
+endfunction
+
+////////////////////////////  descriptor memory  ////////////////////////////
+
+reg         desc_we = 0;
+reg   [4:0] desc_wa;
+reg  [63:0] desc_wd;
+reg   [4:0] desc_ra;
+wire [63:0] desc_q;
+
+mst_ram #(.AW(5), .DW(64)) desc_ram
+(
+	.clk(clk),
+	.we(desc_we), .waddr(desc_wa), .wdata(desc_wd),
+	.raddr(desc_ra), .q(desc_q)
+);
+
+////////////////////////////  divider  ////////////////////////////
+
+reg         div_start = 0;
+reg  [27:0] div_num;
+reg  [11:0] div_den;
+wire        div_busy;
+wire [27:0] div_q;
+
+mst_div #(.NW(28), .DW(12)) div
+(
+	.clk(clk), .start(div_start), .num(div_num), .den(div_den),
+	.busy(div_busy), .quot(div_q)
+);
+
+////////////////////////////  fetcher / control  ////////////////////////////
+
+localparam K_LINE = 2'd0, K_DESC = 2'd1, K_SEQ = 2'd2;
+
+// read FIFO: one entry per burst in flight
+localparam G_OUT = 2'd0, G_Y = 2'd1, G_C = 2'd2;
+reg  [1:0] ff_kind[0:7];
+reg  [2:0] ff_dest[0:7];    // 0 UI, 1 background, 2 Y, 3 U, 4 V
+reg  [1:0] ff_grp[0:7];     // slot group counting the burst
+reg  [1:0] ff_slot[0:7];
+reg  [9:0] ff_word[0:7];
+reg  [6:0] ff_beats[0:7];
+reg  [2:0] ff_w = 0, ff_r = 0;
+reg  [3:0] ff_n = 0;
+
+// RGB layers: output line P in slot P % 4, fetched for each output line
+reg  [3:0] issued = 0;
+reg  [3:0] cnt_o[0:3];
+wire [3:0] ready;
+genvar gs;
+generate
+	for(gs = 0; gs < 4; gs = gs + 1) begin : rdy
+		assign ready[gs] = issued[gs] && (cnt_o[gs] == 0);
+	end
+endgenerate
+
+// video: luma / chroma source line n in slot n % 4, fetched once
+reg [11:0] ty[0:3], tc[0:3];   // source line held by the slot
+reg  [3:0] ty_v = 0, tc_v = 0;  // tag valid
+reg  [3:0] cnt_y[0:3], cnt_c[0:3];
+
+initial begin : cnt_init
+	integer i;
+	for(i = 0; i < 4; i = i + 1) begin
+		cnt_o[i] = 0;
+		cnt_y[i] = 0;
+		cnt_c[i] = 0;
+	end
+end
+
+// per-slot offsets of the line start in its first word
+reg  [1:0] m_ui[0:3], m_bg[0:3];
+reg  [2:0] m_y[0:3], m_u[0:3], m_v[0:3];
+
+// fetch side: line P and its vertical DDAs
+reg [11:0] P = 0;
+reg [31:0] fa_ui, fa_bg, fa_vy, fa_vc;
+
+// display side: line Ld and its vertical DDAs
+reg [11:0] Ld = 12'hFFF;
+reg [31:0] da_ui, da_bg, da_vy, da_vc;
+reg [11:0] disp_done = 0;
+
+// display: source lines of the next line's video, lowest lines in use
+wire [11:0] na  = bclamp0(da_vy, cv_sh);
+wire [11:0] nb  = bclamp1(da_vy, cv_sh);
+wire [11:0] nca = bclamp0(da_vc, cv_ch);
+wire [11:0] ncb = bclamp1(da_vc, cv_ch);
+
+function slot_ok;
+	input        tv;
+	input [11:0] tag;
+	input  [3:0] n;
+	input [11:0] line;
+	begin
+		slot_ok = tv && tag == line && n == 0;
+	end
+endfunction
+
+wire v_need = cv_en && in_rng(nl, cv_dy, cv_dye);
+wire v_rdy  = slot_ok(ty_v[na[1:0]],  ty[na[1:0]],  cnt_y[na[1:0]],  na)
+           && slot_ok(ty_v[nb[1:0]],  ty[nb[1:0]],  cnt_y[nb[1:0]],  nb)
+           && slot_ok(tc_v[nca[1:0]], tc[nca[1:0]], cnt_c[nca[1:0]], nca)
+           && slot_ok(tc_v[ncb[1:0]], tc[ncb[1:0]], cnt_c[ncb[1:0]], ncb);
+wire line_rdy = (Ld == nl) && ready[nl[1:0]] && (!v_need || v_rdy);
+
+// line memory writes
+reg        wr_en = 0;
+reg  [2:0] wr_dest;
+reg  [1:0] wr_slot;
+reg  [9:0] wr_word;
+reg [63:0] wr_data;
+
+// status
+reg [31:0] frame_cnt = 0;
+reg [31:0] applied_seq = 0;
+reg [31:0] underruns = 0;
+reg  [7:0] st_bits = 0;
+reg [31:0] seq2 = 0;
+reg        started = 0;
+
+// state machine
+localparam S_WAITVBL = 5'd0,
+           S_DESC0   = 5'd1,
+           S_DESC1   = 5'd2,
+           S_DESC2   = 5'd3,
+           S_SNAP    = 5'd4,
+           S_PARSE   = 5'd5,
+           S_FOLLOW  = 5'd6,
+           S_DIV0    = 5'd7,
+           S_DIV1    = 5'd8,
+           S_DIV2    = 5'd9,
+           S_DIV3    = 5'd10,
+           S_APPLY   = 5'd11,
+           S_STAT    = 5'd12,
+           S_FWAIT   = 5'd13,
+           S_FSEL    = 5'd14,
+           S_FMUL    = 5'd15,
+           S_FADDR   = 5'd16,
+           S_FISSUE  = 5'd17,
+           S_FNEXT   = 5'd18,
+           S_DEFAULT = 5'd19;
+
+reg  [4:0] st = S_WAITVBL;
+reg  [5:0] k;
+reg [63:0] w0, w1;
+reg        need_div;
+reg  [1:0] stat_i;
+
+// current job
+reg  [2:0] j;
+reg [11:0] j_line;
+reg  [2:0] j_dest;
+reg  [1:0] j_grp;
+reg  [1:0] j_slot;
+reg        c_fetch;
+reg [31:0] j_base;
+reg [15:0] j_stride;
+reg [13:0] j_bytes;
+reg [10:0] j_maxw;
+reg [27:0] j_prod;
+reg [28:0] j_addr;
+reg [10:0] j_left;
+reg  [9:0] j_word;
+
+// job parameters for job j of line P:
+//   0 UI line, 1 background line, 2 / 3 luma top / bottom line,
+//   4 / 5 U / V top chroma line, 6 / 7 U / V bottom chroma line.
+// A video line already in its slot (or on its way) is not fetched again;
+// a new one waits until its slot is free (no more than 3 lines above the
+// lowest line the display uses).
+reg        jp_need;
+reg        jp_wait;
+reg [11:0] jp_line;
+reg [31:0] jp_base;
+reg [15:0] jp_stride;
+reg [13:0] jp_bytes;
+reg [10:0] jp_maxw;
+reg  [2:0] jp_dest;
+reg  [1:0] jp_grp;
+reg  [1:0] jp_slot;
+
+wire       vin_p = cv_en && in_rng(P, cv_dy, cv_dye);
+wire [11:0] pa  = bclamp0(fa_vy, cv_sh);
+wire [11:0] pb  = bclamp1(fa_vy, cv_sh);
+wire [11:0] pca = bclamp0(fa_vc, cv_ch);
+wire [11:0] pcb = bclamp1(fa_vc, cv_ch);
+
+always @(*) begin
+	jp_need   = 0;
+	jp_wait   = 0;
+	jp_line   = 0;
+	jp_base   = 0;
+	jp_stride = 0;
+	jp_bytes  = 0;
+	jp_maxw   = 0;
+	jp_dest   = j;
+	jp_grp    = G_OUT;
+	jp_slot   = P[1:0];
+	case(j)
+		3'd0, 3'd1: begin
+			jp_need   = cl_en[j[0]] && in_rng(P, cl_dy[j[0]], cl_dye[j[0]]);
+			jp_line   = nclamp(j[0] ? fa_bg : fa_ui, cl_sh[j[0]]);
+			jp_base   = cl_base[j[0]];
+			jp_stride = cl_stride[j[0]];
+			jp_bytes  = cl_b32[j[0]] ? {cl_sw[j[0]], 2'b00} : {1'b0, cl_sw[j[0]], 1'b0};
+			jp_maxw   = 11'd1024;
+		end
+		3'd2, 3'd3: begin
+			jp_line   = j[0] ? pb : pa;
+			jp_slot   = jp_line[1:0];
+			jp_need   = vin_p && !(ty_v[jp_slot] && ty[jp_slot] == jp_line);
+			jp_wait   = jp_need && ({1'b0, jp_line} > {1'b0, na} + 13'd3);
+			jp_base   = cv_by;
+			jp_stride = cv_sty;
+			jp_bytes  = {2'b00, cv_sw};
+			jp_maxw   = 11'd256;
+			jp_dest   = 3'd2;
+			jp_grp    = G_Y;
+		end
+		default: begin
+			jp_line   = j[1] ? pcb : pca;
+			jp_slot   = jp_line[1:0];
+			jp_need   = j[0] ? c_fetch : vin_p && !(tc_v[jp_slot] && tc[jp_slot] == jp_line);
+			jp_wait   = !j[0] && jp_need && ({1'b0, jp_line} > {1'b0, nca} + 13'd3);
+			jp_base   = j[0] ? cv_bv : cv_bu;
+			jp_stride = cv_stc;
+			jp_bytes  = {2'b00, cv_cw};
+			jp_maxw   = 11'd128;
+			jp_dest   = j[0] ? 3'd4 : 3'd3;
+			jp_grp    = G_C;
+		end
+	endcase
+end
+
+// one 32-bit field of the descriptor word being parsed
+wire [31:0] lo = desc_q[31:0];
+wire [31:0] hi = desc_q[63:32];
+wire        li = (k >= 6'd13);      // RGB layer being parsed: 0 UI, 1 background
+
+// output size from the HDMI size
+wire [11:0] W_new = (!hdmi_w || hdmi_w > 12'd1920) ? 12'd1920 : (hdmi_w < 12'd64) ? 12'd64 : hdmi_w;
+wire [11:0] H_new = (!hdmi_h || hdmi_h > 12'd1200) ? 12'd1080 : (hdmi_h < 12'd64) ? 12'd64 : hdmi_h;
+
+// FIFO head
+wire [1:0] h_kind  = ff_kind[ff_r];
+wire [1:0] h_grp   = ff_grp[ff_r];
+wire [1:0] h_slot  = ff_slot[ff_r];
+wire       h_pop   = ddr_dout_ready && (ff_beats[ff_r] == 7'd1);
+
+always @(posedge clk) begin : ctl
+	reg       push;
+	reg       push_line;
+	reg [1:0] push_grp;
+	reg [1:0] push_slot;
+	reg       pop_line;
+	integer   i;
+
+	push      = 0;
+	push_line = 0;
+	push_grp  = 0;
+	push_slot = 0;
+	pop_line  = 0;
+
+	desc_we   <= 0;
+	wr_en     <= 0;
+	div_start <= 0;
+
+	//////// data path: read data into line slots / descriptor
+	if(ddr_dout_ready) begin
+		case(h_kind)
+			K_LINE: begin
+				wr_en   <= 1;
+				wr_dest <= ff_dest[ff_r];
+				wr_slot <= ff_slot[ff_r];
+				wr_word <= ff_word[ff_r];
+				wr_data <= ddr_dout;
+			end
+			K_DESC: begin
+				desc_we <= 1;
+				desc_wa <= ff_word[ff_r][4:0];
+				desc_wd <= ddr_dout;
+			end
+			default: seq2 <= ddr_dout[31:0];
+		endcase
+		ff_word[ff_r]  <= ff_word[ff_r] + 1'd1;
+		ff_beats[ff_r] <= ff_beats[ff_r] - 1'd1;
+		if(h_pop) begin
+			ff_r <= ff_r + 1'd1;
+			if(h_kind == K_LINE) pop_line = 1;
+		end
+	end
+
+	//////// display side: per-line state
+	if(line_done) begin
+		Ld        <= Ld + 1'd1;
+		disp_done <= disp_done + 1'd1;
+		issued[vc[1:0]] <= 0;
+		if(in_rng(Ld, cl_dy[0], cl_dye[0])) da_ui <= da_ui + cl_sy[0];
+		if(in_rng(Ld, cl_dy[1], cl_dye[1])) da_bg <= da_bg + cl_sy[1];
+		if(in_rng(Ld, cv_dy,    cv_dye))    begin da_vy <= da_vy + cv_sy; da_vc <= da_vc + cv_csy; end
+	end
+
+	if(started && line_prep && nl_act && !line_rdy) underruns <= underruns + 1'd1;
+
+	//////// state machine
+	case(st)
+		S_WAITVBL:
+			if(vc >= H && !ddr_rd && !ddr_we) st <= S_DESC0;
+
+		// descriptor: 32 words, then the sequence word again
+		S_DESC0:
+			if(!ddr_rd) begin
+				lfb_a     <= lfb_meta;
+				ddr_addr  <= DESC_W;
+				ddr_burst <= 8'd32;
+				ddr_rd    <= 1;
+			end
+			else if(!ddr_busy) begin
+				ddr_rd <= 0;
+				ff_kind[ff_w] <= K_DESC; ff_dest[ff_w] <= 0; ff_grp[ff_w] <= 0; ff_slot[ff_w] <= 0; ff_word[ff_w] <= 0; ff_beats[ff_w] <= 7'd32;
+				ff_w <= ff_w + 1'd1;
+				push = 1;
+				st <= S_DESC1;
+			end
+
+		S_DESC1:
+			if(!ddr_rd) begin
+				ddr_addr  <= DESC_W + 29'd1;
+				ddr_burst <= 8'd1;
+				ddr_rd    <= 1;
+			end
+			else if(!ddr_busy) begin
+				ddr_rd <= 0;
+				ff_kind[ff_w] <= K_SEQ; ff_dest[ff_w] <= 0; ff_grp[ff_w] <= 0; ff_slot[ff_w] <= 0; ff_word[ff_w] <= 0; ff_beats[ff_w] <= 7'd1;
+				ff_w <= ff_w + 1'd1;
+				push = 1;
+				st <= S_DESC2;
+			end
+
+		S_DESC2:
+			if(!ff_n && !push) begin
+				lfb_b <= lfb_meta;
+				st    <= S_SNAP;
+			end
+
+		S_SNAP: begin
+			if(lfb_a == lfb_b) lfb_s <= lfb_b;
+			k       <= 0;
+			desc_ra <= 0;
+			st      <= S_PARSE;
+		end
+
+		// parse: desc_q holds word k - 1
+		S_PARSE: begin
+			k       <= k + 1'd1;
+			desc_ra <= k[4:0] + 1'd1;
+			case(k)
+				6'd0: ;
+				6'd1: w0 <= desc_q;
+				6'd2: w1 <= desc_q;
+				6'd3: begin
+					// w0 = {version, magic}, w1 = {flags, seq}, desc_q = {lfb_guard, bg_color}
+					st_bits <= 0;
+					st_bits[1] <= fbs_meta[1];
+					st_bits[2] <= s_en;
+					if(w0[31:0] != MAGIC || w0[63:48] != VER_MAJOR) begin
+						st_bits[5] <= 1;
+						st <= S_DEFAULT;
+					end
+					else if(w1[0] || w1[31:0] != seq2) begin
+						// torn read: keep the current configuration
+						st_bits[3] <= 1;
+						st_bits[0] <= desc_mode;
+						st <= desc_mode ? S_APPLY : S_DEFAULT;
+					end
+					else if(!w1[32]) begin
+						st_bits[6] <= 1;
+						st <= S_DEFAULT;
+					end
+					else if(!fbs_meta[1] || !s_en) begin
+						st <= S_DEFAULT;
+					end
+					else if(hi && (hi[11:0] != s_w || hi[27:16] != s_h)) begin
+						st_bits[4] <= 1;
+						st <= S_DEFAULT;
+					end
+					else begin
+						st_bits[0]  <= 1;
+						desc_mode   <= 1;
+						applied_seq <= w1[31:0];
+						cf_vabove   <= w1[33];
+						cf_bg       <= lo[23:0];
+						cf_noise    <= 0;
+					end
+				end
+
+				// RGB layers: UI at word 4, background at word 12
+				6'd5, 6'd13: begin
+					cl_en[li]     <= lo[0];
+					cl_follow[li] <= lo[1] & ~li;
+					cl_fmt[li]    <= lo[6:4];
+					cl_swap[li]   <= lo[8];
+					cl_op[li]     <= lo[23:16];
+					cl_base[li]   <= hi;
+				end
+				6'd6, 6'd14: begin
+					cl_stride[li] <= lo[15:0];
+					cl_sw[li]     <= hi[11:0];
+					cl_sh[li]     <= hi[27:16];
+				end
+				6'd7, 6'd15: begin
+					cl_dx[li]     <= lo[11:0];
+					cl_dy[li]     <= lo[27:16];
+					cl_dw[li]     <= hi[11:0];
+					cl_dh[li]     <= hi[27:16];
+				end
+				6'd8, 6'd16: begin
+					cl_sx[li]     <= lo;
+					cl_sy[li]     <= hi;
+				end
+				6'd9, 6'd17: begin
+					cl_ox[li]     <= lo;
+					cl_oy[li]     <= hi;
+				end
+
+				// video layer at word 20
+				6'd21: begin
+					cv_en  <= lo[0] && (lo[6:4] == 3'd0);
+					cv_op  <= lo[23:16];
+					cv_by  <= hi;
+				end
+				6'd22: begin
+					cv_bu  <= lo;
+					cv_bv  <= hi;
+				end
+				6'd23: begin
+					cv_sty <= lo[15:0];
+					cv_stc <= lo[31:16];
+					cv_sw  <= hi[11:0];
+					cv_sh  <= hi[27:16];
+				end
+				6'd24: begin
+					cv_dx  <= lo[11:0];
+					cv_dy  <= lo[27:16];
+					cv_dw  <= hi[11:0];
+					cv_dh  <= hi[27:16];
+				end
+				6'd25: begin cv_sx  <= lo; cv_sy  <= hi; end
+				6'd26: begin cv_ox  <= lo; cv_oy  <= hi; end
+				6'd27: begin cv_csx <= lo; cv_csy <= hi; end
+				6'd28: begin cv_cox <= lo; cv_coy <= hi; end
+
+				// colour matrix at word 28
+				6'd29: begin
+					cv_c[0] <= lo[15:0];  cv_c[1] <= lo[31:16];
+					cv_c[2] <= hi[15:0];  cv_c[3] <= hi[31:16];
+				end
+				6'd30: begin
+					cv_c[4] <= lo[15:0];  cv_c[5] <= lo[31:16];
+					cv_c[6] <= hi[15:0];  cv_c[7] <= hi[31:16];
+				end
+				6'd31: begin
+					cv_c[8] <= lo[15:0];
+					cv_yoff <= lo[23:16];
+					st <= S_FOLLOW;
+				end
+				default: ;
+			endcase
+		end
+
+		// UI layer following Main's framebuffer
+		S_FOLLOW: begin
+			need_div <= 0;
+			if(cl_follow[0]) begin
+				cl_base[0]   <= s_base;
+				cl_stride[0] <= {2'b00, s_stride};
+				cl_sw[0]     <= s_w;
+				cl_sh[0]     <= s_h;
+				cl_swap[0]   <= ~s_fmt[4];
+				cl_fmt[0]    <= s_fmt16 ? (s_fmt[3] ? 3'd4 : 3'd3) : (cl_fmt[0] > 3'd2 ? 3'd0 : cl_fmt[0]);
+				if(!s_fmt_ok) cl_en[0] <= 0;
+				if(!cl_dw[0] || !cl_dh[0]) begin
+					cl_dx[0] <= s_hmin;
+					cl_dy[0] <= s_vmin;
+					cl_dw[0] <= s_hmax - s_hmin + 1'd1;
+					cl_dh[0] <= s_vmax - s_vmin + 1'd1;
+					need_div <= 1;
+				end
+			end
+			st <= S_DIV0;
+		end
+
+		// default: the official menu's behaviour
+		S_DEFAULT: begin
+			desc_mode    <= 0;
+			cf_noise     <= ~s_en;
+			cf_bg        <= 0;
+			cf_vabove    <= 0;
+			cv_en        <= 0;
+			cl_en[1]     <= 0;
+			cl_en[0]     <= s_fmt_ok;
+			cl_follow[0] <= 1;
+			cl_op[0]     <= 8'd255;
+			cl_base[0]   <= s_base;
+			cl_stride[0] <= {2'b00, s_stride};
+			cl_sw[0]     <= s_w;
+			cl_sh[0]     <= s_h;
+			cl_swap[0]   <= ~s_fmt[4];
+			cl_fmt[0]    <= s_fmt16 ? (s_fmt[3] ? 3'd4 : 3'd3) : 3'd0;
+			cl_dx[0]     <= s_hmin;
+			cl_dy[0]     <= s_vmin;
+			cl_dw[0]     <= s_hmax - s_hmin + 1'd1;
+			cl_dh[0]     <= s_vmax - s_vmin + 1'd1;
+			need_div     <= 1;
+			st_bits[7]   <= ~s_en;
+			st <= S_DIV0;
+		end
+
+		// default steps: step = (src << 16) / dst, offs = step / 2
+		S_DIV0:
+			if(!need_div) st <= S_APPLY;
+			else begin
+				div_num   <= {cl_sw[0], 16'd0};
+				div_den   <= cl_dw[0];
+				div_start <= 1;
+				st <= S_DIV1;
+			end
+
+		S_DIV1:
+			if(!div_start && !div_busy) begin
+				cl_sx[0]  <= {4'd0, div_q};
+				cl_ox[0]  <= {5'd0, div_q[27:1]};
+				div_num   <= {cl_sh[0], 16'd0};
+				div_den   <= cl_dh[0];
+				div_start <= 1;
+				st <= S_DIV2;
+			end
+
+		S_DIV2:
+			if(!div_start && !div_busy) begin
+				cl_sy[0]  <= {4'd0, div_q};
+				cl_oy[0]  <= {5'd0, div_q[27:1]};
+				st <= S_APPLY;
+			end
+
+		S_APPLY:
+			if(vc < H) st <= S_WAITVBL; // too late for this frame
+			else begin
+				W_cfg     <= W_new;
+				H_cfg     <= H_new;
+				P         <= 0;
+				fa_ui     <= cl_oy[0];
+				fa_bg     <= cl_oy[1];
+				fa_vy     <= cv_oy;
+				fa_vc     <= cv_coy;
+				Ld        <= 0;
+				da_ui     <= cl_oy[0];
+				da_bg     <= cl_oy[1];
+				da_vy     <= cv_oy;
+				da_vc     <= cv_coy;
+				disp_done <= 0;
+				issued    <= 0;
+				ty_v      <= 0;
+				tc_v      <= 0;
+				frame_cnt <= frame_cnt + 1'd1;
+				started   <= 1;
+				stat_i    <= 0;
+				st        <= S_STAT;
+			end
+
+		// status block: four single-beat writes
+		S_STAT:
+			if(!ddr_we) begin
+				ddr_addr  <= STAT_W + stat_i;
+				ddr_burst <= 8'd1;
+				ddr_we    <= 1;
+				case(stat_i)
+					2'd0: ddr_din <= {VERSION, ST_MAGIC};
+					2'd1: ddr_din <= {applied_seq, frame_cnt};
+					2'd2: ddr_din <= {underruns, 24'd0, st_bits};
+					2'd3: ddr_din <= {4'd0, s_h, 4'd0, s_w, 4'd0, H_cfg, 4'd0, W_cfg};
+				endcase
+			end
+			else if(!ddr_busy) begin
+				ddr_we <= 0;
+				stat_i <= stat_i + 1'd1;
+				if(stat_i == 2'd3) st <= S_FWAIT;
+			end
+
+		//////// line fetching
+		S_FWAIT:
+			if(P < H_cfg) begin
+				if({1'b0, P} < {1'b0, disp_done} + 13'd4) begin
+					j  <= 0;
+					st <= S_FSEL;
+				end
+			end
+			else if(disp_done >= H_cfg && vc >= H && !ff_n) st <= S_DESC0;
+
+		S_FSEL:
+			if(!jp_wait) begin
+				j_line   <= jp_line;
+				j_base   <= jp_base;
+				j_stride <= jp_stride;
+				j_bytes  <= jp_bytes;
+				j_maxw   <= jp_maxw;
+				j_dest   <= jp_dest;
+				j_grp    <= jp_grp;
+				j_slot   <= jp_slot;
+				if(j == 3'd4 || j == 3'd6) c_fetch <= jp_need;
+				st       <= jp_need ? S_FMUL : S_FNEXT;
+			end
+
+		S_FMUL: begin
+			j_prod <= j_line * j_stride;
+			st     <= S_FADDR;
+		end
+
+		S_FADDR: begin : faddr
+			reg [31:0] a;
+			reg [14:0] nb;
+			reg [11:0] nw;
+			a  = j_base + {4'd0, j_prod};
+			nb = {1'b0, j_bytes} + {12'd0, a[2:0]} + 15'd7;
+			nw = nb[14:3];
+			j_addr <= a[31:3];
+			j_left <= (nw > {1'b0, j_maxw}) ? j_maxw : nw[10:0];
+			j_word <= 0;
+			case(j_dest)
+				3'd0: m_ui[j_slot] <= cl_b32[0] ? {1'b0, a[2]} : a[2:1];
+				3'd1: m_bg[j_slot] <= cl_b32[1] ? {1'b0, a[2]} : a[2:1];
+				3'd2: m_y[j_slot] <= a[2:0];
+				3'd3: m_u[j_slot] <= a[2:0];
+				default: m_v[j_slot] <= a[2:0];
+			endcase
+			// the slot's old line is not in use any more (see jp_wait)
+			if(j_dest == 3'd2) ty_v[j_slot] <= 0;
+			if(j_dest == 3'd3) tc_v[j_slot] <= 0;
+			st <= S_FISSUE;
+		end
+
+		S_FISSUE:
+			if(!ddr_rd) begin
+				if(!j_left) begin
+					// all bursts counted: the line is ready once they have landed
+					if(j_dest == 3'd2) begin ty[j_slot] <= j_line; ty_v[j_slot] <= 1; end
+					if(j_dest == 3'd4) begin tc[j_slot] <= j_line; tc_v[j_slot] <= 1; end
+					st <= S_FNEXT;
+				end
+				else if(ff_n < 4'd7) begin
+					ddr_addr  <= j_addr;
+					ddr_burst <= (j_left > BURST) ? BURST[7:0] : j_left[7:0];
+					ddr_rd    <= 1;
+				end
+			end
+			else if(!ddr_busy) begin
+				ddr_rd <= 0;
+				ff_kind[ff_w]  <= K_LINE;
+				ff_dest[ff_w]  <= j_dest;
+				ff_grp[ff_w]   <= j_grp;
+				ff_slot[ff_w]  <= j_slot;
+				ff_word[ff_w]  <= j_word;
+				ff_beats[ff_w] <= ddr_burst[6:0];
+				ff_w <= ff_w + 1'd1;
+				push      = 1;
+				push_line = 1;
+				push_grp  = j_grp;
+				push_slot = j_slot;
+				j_addr <= j_addr + ddr_burst;
+				j_word <= j_word + ddr_burst;
+				j_left <= j_left - ddr_burst;
+			end
+
+		S_FNEXT:
+			if(j != 3'd7) begin
+				j  <= j + 1'd1;
+				st <= S_FSEL;
+			end
+			else begin
+				issued[P[1:0]] <= 1;
+				if(in_rng(P, cl_dy[0], cl_dye[0])) fa_ui <= fa_ui + cl_sy[0];
+				if(in_rng(P, cl_dy[1], cl_dye[1])) fa_bg <= fa_bg + cl_sy[1];
+				if(in_rng(P, cv_dy,    cv_dye))    begin fa_vy <= fa_vy + cv_sy; fa_vc <= fa_vc + cv_csy; end
+				P  <= P + 1'd1;
+				st <= S_FWAIT;
+			end
+
+		default: st <= S_WAITVBL;
+	endcase
+
+	//////// FIFO and slot counters
+	ff_n <= ff_n + (push ? 4'd1 : 4'd0) - (h_pop ? 4'd1 : 4'd0);
+	for(i = 0; i < 4; i = i + 1) begin
+		cnt_o[i] <= cnt_o[i] + ((push_line && push_grp == G_OUT && push_slot == i) ? 4'd1 : 4'd0)
+		                     - ((pop_line  && h_grp    == G_OUT && h_slot    == i) ? 4'd1 : 4'd0);
+		cnt_y[i] <= cnt_y[i] + ((push_line && push_grp == G_Y   && push_slot == i) ? 4'd1 : 4'd0)
+		                     - ((pop_line  && h_grp    == G_Y   && h_slot    == i) ? 4'd1 : 4'd0);
+		cnt_c[i] <= cnt_c[i] + ((push_line && push_grp == G_C   && push_slot == i) ? 4'd1 : 4'd0)
+		                     - ((pop_line  && h_grp    == G_C   && h_slot    == i) ? 4'd1 : 4'd0);
+	end
+end
+
+////////////////////////////  display: per-line state  ////////////////////////////
+
+reg        ln_ui = 0, ln_bg = 0, ln_v = 0;
+reg  [1:0] ln_slot = 0;
+reg  [1:0] ln_ys_t = 0, ln_ys_b = 0, ln_cs_t = 0, ln_cs_b = 0;
+reg  [1:0] ln_pui = 0, ln_pbg = 0;
+reg  [2:0] ln_pv[0:5];
+reg  [7:0] ln_fy = 0, ln_cfy = 0;
+
+always @(posedge clk) begin : lnstate
+	if(line_prep) begin
+		ln_slot  <= nl[1:0];
+		ln_ui    <= nl_act && line_rdy && cl_en[0] && in_rng(nl, cl_dy[0], cl_dye[0]);
+		ln_bg    <= nl_act && line_rdy && cl_en[1] && in_rng(nl, cl_dy[1], cl_dye[1]);
+		ln_v     <= nl_act && line_rdy && v_need;
+		ln_ys_t  <= na[1:0];
+		ln_ys_b  <= nb[1:0];
+		ln_cs_t  <= nca[1:0];
+		ln_cs_b  <= ncb[1:0];
+		ln_pui   <= m_ui[nl[1:0]];
+		ln_pbg   <= m_bg[nl[1:0]];
+		ln_pv[0] <= m_y[na[1:0]];
+		ln_pv[1] <= m_y[nb[1:0]];
+		ln_pv[2] <= m_u[nca[1:0]];
+		ln_pv[3] <= m_u[ncb[1:0]];
+		ln_pv[4] <= m_v[nca[1:0]];
+		ln_pv[5] <= m_v[ncb[1:0]];
+		ln_fy    <= da_vy[15:8];
+		ln_cfy   <= da_vc[15:8];
+	end
+end
+
+////////////////////////////  layers  ////////////////////////////
+
+wire [7:0] ui_r, ui_g, ui_b, ui_a;
+wire [7:0] bg_r, bg_g, bg_b, bg_a;
+wire [7:0] v_r, v_g, v_b;
+wire       v_in;
+
+mst_rgb_layer layer_ui
+(
+	.clk(clk),
+	.we(wr_en && wr_dest == 3'd0), .wslot(wr_slot), .wword(wr_word), .wdata(wr_data),
+	.fmt(cl_fmt[0]), .swap(cl_swap[0]), .src_w(cl_sw[0]),
+	.dst_x(cl_dx[0]), .dst_xe(cl_dxe[0]), .offs_x(cl_ox[0]), .step_x(cl_sx[0]),
+	.line_ok(ln_ui), .slot(ln_slot), .poff(ln_pui),
+	.hc(hc),
+	.o_r(ui_r), .o_g(ui_g), .o_b(ui_b), .o_a(ui_a)
+);
+
+mst_rgb_layer layer_bg
+(
+	.clk(clk),
+	.we(wr_en && wr_dest == 3'd1), .wslot(wr_slot), .wword(wr_word), .wdata(wr_data),
+	.fmt(cl_fmt[1]), .swap(cl_swap[1]), .src_w(cl_sw[1]),
+	.dst_x(cl_dx[1]), .dst_xe(cl_dxe[1]), .offs_x(cl_ox[1]), .step_x(cl_sx[1]),
+	.line_ok(ln_bg), .slot(ln_slot), .poff(ln_pbg),
+	.hc(hc),
+	.o_r(bg_r), .o_g(bg_g), .o_b(bg_b), .o_a(bg_a)
+);
+
+wire [2:0] v_wd = wr_dest - 3'd2;
+wire [1:0] v_wdest = v_wd[1:0];
+
+mst_yuv_layer layer_v
+(
+	.clk(clk),
+	.wdest(v_wdest), .we(wr_en && wr_dest >= 3'd2), .wslot(wr_slot), .wword(wr_word[7:0]), .wdata(wr_data),
+	.src_w(cv_sw), .src_cw(cv_cw),
+	.dst_x(cv_dx), .dst_xe(cv_dxe),
+	.offs_x(cv_ox), .step_x(cv_sx), .coffs_x(cv_cox), .cstep_x(cv_csx),
+	.c_ry(cv_c[0]), .c_ru(cv_c[1]), .c_rv(cv_c[2]),
+	.c_gy(cv_c[3]), .c_gu(cv_c[4]), .c_gv(cv_c[5]),
+	.c_by(cv_c[6]), .c_bu(cv_c[7]), .c_bv(cv_c[8]),
+	.y_off(cv_yoff),
+	.line_ok(ln_v),
+	.ys_top(ln_ys_t), .ys_bot(ln_ys_b), .cs_top(ln_cs_t), .cs_bot(ln_cs_b),
+	.off_yt(ln_pv[0]), .off_yb(ln_pv[1]), .off_ut(ln_pv[2]), .off_ub(ln_pv[3]), .off_vt(ln_pv[4]), .off_vb(ln_pv[5]),
+	.fy(ln_fy), .cfy(ln_cfy),
+	.hc(hc),
+	.o_r(v_r), .o_g(v_g), .o_b(v_b), .o_in(v_in)
+);
+
+////////////////////////////  blending  ////////////////////////////
+
+// align: RGB layers come out at stage 5, the video at stage 14, the
+// pattern at stage 1; blending starts at stage 14.
+reg [31:0] ui_d[0:14];  // ui_d[i] = stage 6 + i
+reg [31:0] bg_d[0:8];   // bg_d[i] = stage 6 + i
+reg [24:0] v_d[0:5];    // v_d[i]  = stage 15 + i
+reg  [7:0] pat_d[0:12]; // pat_d[i] = stage 2 + i
+
+always @(posedge clk) begin : align
+	integer i;
+	ui_d[0] <= {ui_a, ui_r, ui_g, ui_b};
+	for(i = 1; i < 15; i = i + 1) ui_d[i] <= ui_d[i-1];
+	bg_d[0] <= {bg_a, bg_r, bg_g, bg_b};
+	for(i = 1; i < 9; i = i + 1) bg_d[i] <= bg_d[i-1];
+	v_d[0] <= {v_in, v_r, v_g, v_b};
+	for(i = 1; i < 6; i = i + 1) v_d[i] <= v_d[i-1];
+	pat_d[0] <= pat;
+	for(i = 1; i < 13; i = i + 1) pat_d[i] <= pat_d[i-1];
+end
+
+// stage 14 inputs
+wire [31:0] bg14  = bg_d[8];
+wire [7:0]  pat14 = pat_d[12];
+wire [23:0] base14 = cf_noise ? {pat14, pat14, pat14} : cf_bg;
+
+wire [7:0] m1_r, m1_g, m1_b;   // stage 17
+mst_blend blend_bg
+(
+	.clk(clk),
+	.s_r(bg14[23:16]), .s_g(bg14[15:8]), .s_b(bg14[7:0]), .s_a(bg14[31:24]),
+	.op(cl_op[1]), .premul(cl_fmt[1] == 3'd2),
+	.d_r(base14[23:16]), .d_g(base14[15:8]), .d_b(base14[7:0]),
+	.o_r(m1_r), .o_g(m1_g), .o_b(m1_b)
+);
+
+// stage 17: lower of video / UI
+wire [31:0] ui17 = ui_d[11];
+wire [24:0] v17  = v_d[2];
+wire [31:0] lo17 = cf_vabove ? ui17 : {{8{v17[24]}}, v17[23:0]};
+wire  [7:0] lo17_op = cf_vabove ? cl_op[0] : cv_op;
+wire        lo17_pm = cf_vabove && cl_fmt[0] == 3'd2;
+
+wire [7:0] m2_r, m2_g, m2_b;   // stage 20
+mst_blend blend_lo
+(
+	.clk(clk),
+	.s_r(lo17[23:16]), .s_g(lo17[15:8]), .s_b(lo17[7:0]), .s_a(lo17[31:24]),
+	.op(lo17_op), .premul(lo17_pm),
+	.d_r(m1_r), .d_g(m1_g), .d_b(m1_b),
+	.o_r(m2_r), .o_g(m2_g), .o_b(m2_b)
+);
+
+// stage 20: upper of video / UI
+wire [31:0] ui20 = ui_d[14];
+wire [24:0] v20  = v_d[5];
+wire [31:0] up20 = cf_vabove ? {{8{v20[24]}}, v20[23:0]} : ui20;
+wire  [7:0] up20_op = cf_vabove ? cv_op : cl_op[0];
+wire        up20_pm = !cf_vabove && cl_fmt[0] == 3'd2;
+
+wire [7:0] m3_r, m3_g, m3_b;   // stage 23
+mst_blend blend_up
+(
+	.clk(clk),
+	.s_r(up20[23:16]), .s_g(up20[15:8]), .s_b(up20[7:0]), .s_a(up20[31:24]),
+	.op(up20_op), .premul(up20_pm),
+	.d_r(m2_r), .d_g(m2_g), .d_b(m2_b),
+	.o_r(m3_r), .o_g(m3_g), .o_b(m3_b)
+);
+
+// sync: stage 0 -> stage 24
+reg [4:0] sync_d[0:PIPE-1];
+always @(posedge clk) begin : syncd
+	integer i;
+	sync_d[0] <= {de0, hs0, vs0, hbl0, vbl0};
+	for(i = 1; i < PIPE; i = i + 1) sync_d[i] <= sync_d[i-1];
+end
+
+wire [4:0] sync23 = sync_d[PIPE-2];
+
+always @(posedge clk) begin
+	{vga_de, vga_hs, vga_vs, vga_hbl, vga_vbl} <= sync23;
+	vga_r <= sync23[4] ? m3_r : 8'd0;
+	vga_g <= sync23[4] ? m3_g : 8'd0;
+	vga_b <= sync23[4] ? m3_b : 8'd0;
+end
+
+endmodule
