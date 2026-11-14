@@ -2,8 +2,9 @@
 #
 #   make -C sim          build and run the testbench
 #   make -C sim lint     Verilator lint of the RTL only
+#   make -C sim arb      DDR port arbiter testbench (Icarus Verilog)
 #
-# Needs the Debian package verilator.
+# Needs the Debian packages verilator and iverilog.
 
 VERILATOR ?= verilator
 BUILD     ?= ../build/sim
@@ -19,7 +20,7 @@ VFLAGS := --cc --exe --build -O3 --x-assign fast --x-initial fast \
           --top-module mst_compositor -Mdir $(BUILD) \
           -CFLAGS "-O2 -I$(abspath $(MODEL))"
 
-.PHONY: run lint clean check-tool
+.PHONY: run lint arb clean check-tool
 
 run: $(BUILD)/Vmst_compositor
 	$(BUILD)/Vmst_compositor
@@ -35,6 +36,12 @@ lint: | check-tool
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 		-Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-PROCASSINIT --top-module mst_compositor $(SRCS)
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_ddr_arb $(RTL)/mst_ddr_arb.sv
+
+arb:
+	@command -v iverilog >/dev/null || { echo "iverilog is not installed (Debian package: iverilog)"; exit 1; }
+	@mkdir -p $(BUILD)
+	iverilog -g2012 -o $(BUILD)/tb_ddr_arb tb_ddr_arb.v $(RTL)/mst_ddr_arb.sv
+	vvp -n $(BUILD)/tb_ddr_arb | grep -v finish
 
 clean:
 	rm -rf $(BUILD)
