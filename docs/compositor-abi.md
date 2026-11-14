@@ -1,0 +1,236 @@
+---
+type: Reference
+title: Compositor descriptor ABI
+description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.0), the status block the core writes back, and the exact pixel formulas of every layer."
+tags: [abi, compositor, descriptor, mister, fpga, video, yuv]
+status: draft
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-14T14:00:00Z }
+sources:
+  - { id: rtl, resource: ../rtl/mst/mst_compositor.sv, title: "Compositor RTL (descriptor parsing, fetcher, blending)" }
+  - { id: model, resource: ../model/mst_ref.c, title: "Bit-exact reference model" }
+  - { id: abi-h, resource: ../model/mst_abi.h, title: "ABI constants (C header)" }
+  - { id: main, resource: "https://github.com/MiSTer-devel/Main_MiSTer/blob/7912f7693a2328ef5b53ac83be74d5c99b932a47/video.cpp", title: "Main_MiSTer video.cpp (FB_ADDR, video_fb_enable, fb_cmd)" }
+---
+
+# Compositor descriptor ABI (version 1.0)
+
+The menu core composes up to three layers into its video: a background
+image, a video (planar YUV 4:2:0) and the UI (by default Main's Linux
+framebuffer). MiSTerStation describes them in a 256-byte table in DDR,
+which the core reads once per frame during its vertical blank; after each
+read the core writes a 32-byte status block[^rtl]. The constants are in
+`model/mst_abi.h`[^abi-h]; the formulas below are the reference model's
+(`model/mst_ref.c`), which the RTL matches bit for bit[^model].
+
+## Addresses
+
+| What | Physical address | Size |
+|---|---|---|
+| Descriptor table | `0x21800000` | 256 bytes |
+| Status block (written by the core) | `0x21800100` | 32 bytes |
+| Free for MiSTerStation's buffers | `0x21801000` - `0x21FFFFFF` | 8 MiB - 4 KiB |
+| Free for MiSTerStation's buffers | `0x237BB000` - `0x23FFFFFF` | 8.27 MiB |
+
+The scaler (`ascal`) uses `0x20000000` - `0x217FFFFF` (three 8 MiB
+buffers), Main's three framebuffers `0x22000000` - `0x237BAFFF`
+(`FB_ADDR`, three times 1920x1080x4 bytes)[^main], and the menu's DDR
+clearing `0x24000000` - `0x3FFFFFFF`. The two free regions are touched by
+nobody else while the menu core runs. They are reached through
+`/dev/mem` (`mmap` of the physical address; the mapping is uncached,
+`O_SYNC` changes nothing for addresses outside Linux's RAM).
+
+## Rules
+
+* Little-endian 32-bit fields. Unknown or reserved bits and fields are
+  written as zero.
+* **Sequence lock.** `seq` is odd while the table is being written:
+  write `seq + 1` (odd), then the fields, then `seq + 2` (even), with a
+  memory barrier (`dmb`) between the three steps. The core reads the table,
+  then `seq` again, and uses the table only when both reads of `seq` are
+  equal and even. A torn read keeps the previous frame's configuration.
+* The core uses the table only while `MAGIC`, version major 1 and
+  `ENABLE` are set, **and** Main shows the Linux framebuffer (the menu's
+  status bit 5, set by `video_fb_enable`), **and** `LFB_GUARD` is zero or
+  matches Main's framebuffer size. Otherwise it behaves as the official
+  menu: Main's framebuffer, opaque, in Main's window, or the menu's noise
+  when Main's framebuffer is off.
+* A new table applies to a whole frame: the first frame that starts after
+  the core read it. The status block tells which `seq` is in use; a buffer
+  referenced by an older `seq` can be reused once `applied seq` moved past
+  it (page flipping, video frame queues).
+* Coordinates and sizes are 12-bit (0 - 4095). The output is
+  `W` x `H` = the HDMI size, at most 1920x1200 (larger or unknown sizes
+  give 1920x1080, scaled by `ascal`). Destination rectangles are in
+  output pixels and may extend past the output; a layer cannot start left
+  of or above the output (clip with `offs_x` / `offs_y` instead).
+* Bases and strides: RGB layers, multiples of the pixel size; video
+  planes, any byte. Limits: RGB layer source width 2040 pixels; video
+  luma width 2032 (chroma 1016). Wider lines are cut.
+
+## Table layout
+
+### Header (0x000)
+
+| Offset | Field | |
+|---|---|---|
+| 0x000 | `MAGIC` | `0x4354534D` ("MSTC") |
+| 0x004 | `VERSION` | `0x00010000` (major 1 in the high half) |
+| 0x008 | `seq` | sequence lock, see above |
+| 0x00C | `flags` | bit 0 `ENABLE`, bit 1 `VIDEO_ABOVE_UI` |
+| 0x010 | `bg_color` | `0x00RRGGBB`, under every layer |
+| 0x014 | `lfb_guard` | 0, or Main's framebuffer `width \| height << 16` |
+| 0x018 | reserved | |
+| 0x01C | reserved | |
+
+### RGB layers: UI (0x020) and background (0x060), 64 bytes each
+
+| Offset | Field | |
+|---|---|---|
+| +0x00 | `ctrl` | bit 0 `EN`; bit 1 `FOLLOW_LFB` (UI only); bits 6:4 `FMT`; bit 8 `SWAP_RB`; bits 23:16 `OPACITY` |
+| +0x04 | `base` | physical byte address |
+| +0x08 | `stride` | bytes, bits 15:0 |
+| +0x0C | `src` | `width \| height << 16` |
+| +0x10 | `dst_pos` | `x \| y << 16` |
+| +0x14 | `dst_size` | `w \| h << 16` |
+| +0x18 | `step_x` | unsigned 16.16, source pixels per output pixel |
+| +0x1C | `step_y` | |
+| +0x20 | `offs_x` | signed 16.16, source position of the first output pixel |
+| +0x24 | `offs_y` | |
+| +0x28 | reserved | 24 bytes |
+
+`FMT`: 0 XRGB8888 (opaque), 1 ARGB8888 (straight alpha), 2 ARGB8888
+premultiplied, 3 RGB565 (opaque), 4 ARGB1555 (1-bit alpha). Pixels are
+little-endian `u32 0xAARRGGBB` / `u16 RRRRRGGGGGGBBBBB` /
+`u16 ARRRRRGGGGGBBBBB`; `SWAP_RB` exchanges red and blue.
+
+`FOLLOW_LFB` (UI): base, stride, size and pixel layout come from Main's
+framebuffer registers (`LFB_*`, what Main programmed with `fb_cmd` or for
+the console); for a 32 bpp framebuffer `FMT` 0 - 2 still chooses how the
+top byte is used (MiSTerStation writes alpha there); a 16 bpp framebuffer
+is RGB565 or ARGB1555 as Main set it. With `dst_size` = 0 the UI goes in
+Main's window (`LFB_HMIN..HMAX`, `LFB_VMIN..VMAX`) with
+`step = (src << 16) / dst` and `offs = step / 2`, the core's default.
+
+### Video layer (0x0A0), 64 bytes
+
+| Offset | Field | |
+|---|---|---|
+| +0x00 | `ctrl` | bit 0 `EN`; bits 6:4 `FMT` (0 = I420, others disable the layer); bits 23:16 `OPACITY` |
+| +0x04 | `base_y` | |
+| +0x08 | `base_u` | |
+| +0x0C | `base_v` | |
+| +0x10 | `strides` | luma bits 15:0, chroma bits 31:16 |
+| +0x14 | `src` | luma `width \| height << 16`; chroma is `(w + 1) / 2` x `(h + 1) / 2` |
+| +0x18 | `dst_pos` | |
+| +0x1C | `dst_size` | |
+| +0x20 | `step_x` | luma, unsigned 16.16 |
+| +0x24 | `step_y` | |
+| +0x28 | `offs_x` | luma, signed 16.16, pixel centres at integers |
+| +0x2C | `offs_y` | |
+| +0x30 | `cstep_x` | chroma |
+| +0x34 | `cstep_y` | |
+| +0x38 | `coffs_x` | |
+| +0x3C | `coffs_y` | |
+
+Chroma has its own steps and offsets so that MiSTerStation chooses the
+siting. For a centred scale of `sw` to `dw` (`mst_scale_centered`):
+`step = (sw << 16) / dw`, `offs = step / 2 - 0x8000`; chroma
+`cstep = step / 2` and `coffs = offs / 2` (MPEG-2 / H.264, left-sited) or
+`offs / 2 - 0x4000` (JPEG / MPEG-1, centred) horizontally,
+`offs / 2 - 0x4000` vertically.
+
+### Colour matrix (0x0E0), 32 bytes
+
+| Offset | Field |
+|---|---|
+| 0x0E0 | `c_ry \| c_ru << 16` |
+| 0x0E4 | `c_rv \| c_gy << 16` |
+| 0x0E8 | `c_gu \| c_gv << 16` |
+| 0x0EC | `c_by \| c_bu << 16` |
+| 0x0F0 | `c_bv \| y_off << 16` (`y_off` bits 23:16) |
+| 0x0F4 | reserved, 12 bytes |
+
+Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
+
+| Matrix | `y` | `rv` | `gu` | `gv` | `bu` | `y_off` |
+|---|---|---|---|---|---|---|
+| BT.601 limited | 9539 | 13075 | -3209 | -6660 | 16525 | 16 |
+| BT.709 limited | 9539 | 14686 | -1747 | -4366 | 17305 | 16 |
+| BT.601 full (JPEG) | 8192 | 11485 | -2819 | -5850 | 14516 | 0 |
+
+(`c_ry = c_gy = c_by = y`, `c_ru = c_bv = 0`.)
+
+## Status block (0x100, written by the core)
+
+| Offset | Field | |
+|---|---|---|
+| 0x100 | magic | `0x5354534D` ("MSTS") |
+| 0x104 | version | `0x00010000` |
+| 0x108 | frame | frames since the core started |
+| 0x10C | applied seq | `seq` of the table in use |
+| 0x110 | state | bit 0 table in use, 1 Main shows the framebuffer, 2 `LFB_EN`, 3 last read torn, 4 guard mismatch, 5 bad magic or version, 6 `ENABLE` clear, 7 noise background |
+| 0x114 | underruns | output lines shown before their data had arrived (black) |
+| 0x118 | output size | `W \| H << 16` |
+| 0x11C | Main's framebuffer size | `width \| height << 16` |
+
+The block is written once per frame, after the table is read, about
+0.1 ms into the vertical blank.
+
+## Pixel formulas
+
+All integer; `>>` is an arithmetic shift (floor).
+
+**Order**, bottom to top: `bg_color` (or the noise), background layer,
+video, UI (`VIDEO_ABOVE_UI` swaps the last two).
+
+**Positions.** For a layer, output pixel `(x, y)` inside its destination
+rectangle has `n = x - dst_x`, `m = y - dst_y`,
+`ax = offs_x + n * step_x`, `ay = offs_y + m * step_y` (32-bit,
+wrapping).
+
+* Nearest (RGB layers): `i = clamp(ax >> 16, 0, w - 1)`, 0 when
+  `ax < 0`; the same for lines.
+* Bilinear (video): `i0 = clamp(ax >> 16, 0, w - 1)`,
+  `i1 = i0 + 1`, except `i1 = i0` when `ax < 0` or `i0 = w - 1`;
+  `f = (ax >> 8) & 255`.
+
+**Bilinear sample** of a plane (A, B: top line at `i0`, `i1`; C, D:
+bottom line):
+
+```
+ht  = A * 256 + (B - A) * fx
+hb  = C * 256 + (D - C) * fx
+out = (ht * 256 + (hb - ht) * fy + 32768) >> 16
+```
+
+**YUV to RGB:**
+
+```
+y' = Y - y_off;  u' = U - 128;  v' = V - 128
+R  = clamp((c_ry * y' + c_ru * u' + c_rv * v' + 4096) >> 13, 0, 255)
+G, B likewise
+```
+
+**Pixel decoding:** 5-bit `v` becomes `v << 3 | v >> 2`, 6-bit
+`v << 2 | v >> 4`; XRGB8888 and RGB565 have alpha 255, ARGB1555 255 or 0.
+The video's alpha is 255.
+
+**Blending**, per channel, source `s` with alpha `a` over destination
+`d`, layer opacity `op`:
+
+```
+op9   = op + (op >> 7)                 0..256
+a_eff = (a * op9 + 128) >> 8           0..255
+a9    = a_eff + (a_eff >> 7)           0..256
+ws    = premultiplied ? op9 : a9
+wd    = 256 - a9
+out   = min(255, (s * ws + d * wd + 128) >> 8)
+```
+
+`a = 255` with `op = 255` gives `s`, `a = 0` gives `d` exactly
+(premultiplied pixels with `a = 0` must have `s = 0`).
+
+[^rtl]: Compositor RTL
+[^model]: Bit-exact reference model
+[^abi-h]: ABI constants
+[^main]: Main_MiSTer video.cpp
