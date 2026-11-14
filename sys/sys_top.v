@@ -709,9 +709,9 @@ wire         freeze;
 wire         bob_deint;
 
 // MISTER_COMPOSITOR: the core reads Main's Linux framebuffer itself and
-// composes it into its own video; the scaler keeps scaling the core's video
-// when Main enables the framebuffer (LFB_EN), so Main's state (and its
-// input ungrab) is unchanged while the picture stays the core's.
+// composes it at the scaler's output; the scaler keeps scaling the core's
+// (small) video when Main enables the framebuffer (LFB_EN), so Main's state
+// (and its input ungrab) is unchanged.
 `ifdef MISTER_COMPOSITOR
 	wire lfb_scaler = 1'b0;
 `else
@@ -1160,6 +1160,20 @@ cyclonev_hps_interface_peripheral_i2c hdmi_i2c
 	wire dis_output = 0;
 	`endif
 
+	// MISTER_COMPOSITOR: the core composes its layers into the scaler's
+	// output (emu's HDMI_O_*, from HDMI_I_* = the scaler's output, in
+	// clk_hdmi), before the shadow mask and the OSD.
+`ifdef MISTER_COMPOSITOR
+	wire [23:0] hdmi_data_c;
+	wire        hdmi_de_c, hdmi_hs_c, hdmi_vs_c, hdmi_brd_c;
+`else
+	wire [23:0] hdmi_data_c = hdmi_data;
+	wire        hdmi_de_c   = hdmi_de;
+	wire        hdmi_hs_c   = hdmi_hs;
+	wire        hdmi_vs_c   = hdmi_vs;
+	wire        hdmi_brd_c  = hdmi_brd;
+`endif
+
 	wire [23:0] hdmi_data_mask;
 	wire        hdmi_de_mask, hdmi_vs_mask, hdmi_hs_mask;
 
@@ -1174,11 +1188,11 @@ cyclonev_hps_interface_peripheral_i2c hdmi_i2c
 		.cmd_wr(shadowmask_wr),
 		.cmd_in(shadowmask_data),
 
-		.din(dis_output ? 24'd0 : hdmi_data),
-		.hs_in(hdmi_hs),
-		.vs_in(hdmi_vs),
-		.de_in(hdmi_de),
-		.brd_in(hdmi_brd),
+		.din(dis_output ? 24'd0 : hdmi_data_c),
+		.hs_in(hdmi_hs_c),
+		.vs_in(hdmi_vs_c),
+		.de_in(hdmi_de_c),
+		.brd_in(hdmi_brd_c),
 		.enable(~LFB_EN),
 
 		.dout(hdmi_data_mask),
@@ -1802,6 +1816,17 @@ emu emu
 	.LFB_HMAX(LFB_HMAX),
 	.LFB_VMIN(LFB_VMIN),
 	.LFB_VMAX(LFB_VMAX),
+	.HDMI_CLK(clk_hdmi),
+	.HDMI_I_DATA(hdmi_data),
+	.HDMI_I_DE(hdmi_de),
+	.HDMI_I_HS(hdmi_hs),
+	.HDMI_I_VS(hdmi_vs),
+	.HDMI_I_BRD(hdmi_brd),
+	.HDMI_O_DATA(hdmi_data_c),
+	.HDMI_O_DE(hdmi_de_c),
+	.HDMI_O_HS(hdmi_hs_c),
+	.HDMI_O_VS(hdmi_vs_c),
+	.HDMI_O_BRD(hdmi_brd_c),
 `endif
 
 	.CLK_VIDEO(clk_vid),

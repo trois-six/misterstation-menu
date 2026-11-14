@@ -51,6 +51,20 @@ input  [11:0] LFB_HMIN,
 input  [11:0] LFB_HMAX,
 input  [11:0] LFB_VMIN,
 input  [11:0] LFB_VMAX,
+
+// The scaler's output (HDMI pixel clock) and the picture the core composes
+// into it, which goes on to the shadow mask and the OSD.
+input         HDMI_CLK,
+input  [23:0] HDMI_I_DATA,
+input         HDMI_I_DE,
+input         HDMI_I_HS,
+input         HDMI_I_VS,
+input         HDMI_I_BRD,
+output [23:0] HDMI_O_DATA,
+output        HDMI_O_DE,
+output        HDMI_O_HS,
+output        HDMI_O_VS,
+output        HDMI_O_BRD,
 `endif
 
 `ifdef MISTER_FB
