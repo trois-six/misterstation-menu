@@ -708,6 +708,16 @@ wire         hdmi_vs, hdmi_hs, hdmi_de, hdmi_vbl, hdmi_brd;
 wire         freeze;
 wire         bob_deint;
 
+// MISTER_COMPOSITOR: the core reads Main's Linux framebuffer itself and
+// composes it into its own video; the scaler keeps scaling the core's video
+// when Main enables the framebuffer (LFB_EN), so Main's state (and its
+// input ungrab) is unchanged while the picture stays the core's.
+`ifdef MISTER_COMPOSITOR
+	wire lfb_scaler = 1'b0;
+`else
+	wire lfb_scaler = LFB_EN;
+`endif
+
 `ifndef MISTER_DEBUG_NOHDMI
 	wire clk_hdmi  = hdmi_clk_out;
 
@@ -788,7 +798,7 @@ wire         bob_deint;
 		.vrrmax   (HEIGHT + VBP + VS[11:0] + 12'd1),
 		.swblack  (hdmi_blackout),
 
-		.mode     ({~lowlat,LFB_EN ? LFB_FLT : |scaler_flt,2'b00}),
+		.mode     ({~lowlat,lfb_scaler ? LFB_FLT : |scaler_flt,2'b00}),
 		.poly_clk (clk_sys),
 		.poly_a   (coef_addr),
 		.poly_dw  (coef_data),
@@ -850,8 +860,8 @@ reg [31:0] FB_BASE   = 0;
 reg [13:0] FB_STRIDE = 0;
 
 always @(posedge clk_sys) begin
-	FB_EN <= LFB_EN | fb_en;
-	if(LFB_EN) begin
+	FB_EN <= lfb_scaler | fb_en;
+	if(lfb_scaler) begin
 		FB_FMT    <= LFB_FMT;
 		FB_WIDTH  <= LFB_WIDTH;
 		FB_HEIGHT <= LFB_HEIGHT;
@@ -935,7 +945,7 @@ always @(posedge clk_vid) begin
 	ar_md_start <= 0;
 	state <= state + 1'd1;
 	case(state)
-		0: if(LFB_EN) begin
+		0: if(lfb_scaler) begin
 				hmini <= LFB_HMIN;
 				vmini <= LFB_VMIN;
 				hmaxi <= LFB_HMAX;
@@ -1786,6 +1796,13 @@ emu emu
 	.LFB_WIDTH(LFB_WIDTH),
 	.LFB_HEIGHT(LFB_HEIGHT),
 	.LFB_STRIDE(LFB_STRIDE),
+`ifdef MISTER_COMPOSITOR
+	.LFB_EN(LFB_EN),
+	.LFB_HMIN(LFB_HMIN),
+	.LFB_HMAX(LFB_HMAX),
+	.LFB_VMIN(LFB_VMIN),
+	.LFB_VMAX(LFB_VMAX),
+`endif
 
 	.CLK_VIDEO(clk_vid),
 	.CE_PIXEL(ce_pix),

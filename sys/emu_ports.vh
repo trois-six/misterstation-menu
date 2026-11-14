@@ -43,6 +43,16 @@ input  [11:0] LFB_WIDTH,
 input  [11:0] LFB_HEIGHT,
 input  [13:0] LFB_STRIDE,
 
+`ifdef MISTER_COMPOSITOR
+// Main's framebuffer enable and its output window (scaled left, right,
+// top, bottom), for a core composing the framebuffer itself.
+input         LFB_EN,
+input  [11:0] LFB_HMIN,
+input  [11:0] LFB_HMAX,
+input  [11:0] LFB_VMIN,
+input  [11:0] LFB_VMAX,
+`endif
+
 `ifdef MISTER_FB
 // Use framebuffer in DDRAM
 // FB_FORMAT:
