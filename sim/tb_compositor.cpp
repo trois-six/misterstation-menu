@@ -427,6 +427,10 @@ int main(int argc, char **argv)
 		fill_random(BUF0, 0x160000);
 		write_desc(d);
 		b.busy_pct = 10; b.gap_pct = 5; b.lat_min = 20; b.lat_max = 80;
+		// stress: MST_BUSY / MST_GAP (percent) and MST_LAT (max latency in clocks)
+		if (getenv("MST_BUSY")) b.busy_pct = atoi(getenv("MST_BUSY"));
+		if (getenv("MST_GAP")) b.gap_pct = atoi(getenv("MST_GAP"));
+		if (getenv("MST_LAT")) b.lat_max = atoi(getenv("MST_LAT"));
 		b.frames(2);
 		uint32_t u0 = mem.rd32(MST_STAT_ADDR + MST_S_UNDERRUNS);
 		b.frames(2);
