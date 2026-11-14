@@ -75,6 +75,7 @@ struct Bench {
 	std::deque<Read> reads;
 	int busy_pct = 25, gap_pct = 15, lat_min = 10, lat_max = 60;
 	int inflight = 0, max_inflight = 0;   // read beats in flight (port load)
+	uint64_t beats = 0, frame_beats = 0;  // read beats delivered, in the last frame
 	Mode mode = M1080;
 	uint32_t hx = 0, vy = 0;
 
@@ -119,6 +120,7 @@ struct Bench {
 			dut->ddr_dout_ready = 1;
 			r.addr += 8;
 			inflight--;
+			beats++;
 			if (--r.beats == 0) reads.pop_front();
 		}
 		dut->eval();
@@ -174,7 +176,9 @@ struct Bench {
 				last_h = cap_y;
 				last.swap(frame);
 				frames_done++;
+				frame_beats = beats;
 			}
+			beats = 0;
 			in_frame = true;
 			cap_x = cap_y = 0;
 			out_w = 0;
@@ -287,9 +291,9 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		printf("[%s] FAIL status output size %08x\n", name, mem.rd32(st + MST_S_OUT_SIZE));
 		bad++;
 	}
-	printf("[%s] %s: %ux%u, %d mismatches, frame %u, underruns %u, state %02x\n", name, bad ? "FAIL" : "ok",
-	       f.out_w, f.out_h, bad, mem.rd32(st + MST_S_FRAME), mem.rd32(st + MST_S_UNDERRUNS),
-	       mem.rd32(st + MST_S_STATE) & 0xFF);
+	printf("[%s] %s: %ux%u, %d mismatches, frame %u, underruns %u, state %02x, DDR reads %.0f MB/s at 60 Hz\n",
+	       name, bad ? "FAIL" : "ok", f.out_w, f.out_h, bad, mem.rd32(st + MST_S_FRAME),
+	       mem.rd32(st + MST_S_UNDERRUNS), mem.rd32(st + MST_S_STATE) & 0xFF, b.frame_beats * 8 * 60 / 1e6);
 	total_fail += bad ? 1 : 0;
 	return cfg;
 }
@@ -467,6 +471,25 @@ int main(int argc, char **argv)
 			printf("[1080p] FAIL %u underrun lines\n", u1 - u0);
 			total_fail++;
 		}
+
+		// 9. MiSTerStation's default: a 960x540 ARGB UI x2 over a 640x360
+		//    video window, at 1080p
+		b.safe_point();
+		lfb.width = 960; lfb.height = 540; lfb.stride = 960 * 4;
+		b.set_lfb(lfb, 1);
+		fill_random(LFB, 960 * 540 * 4);
+		d.seq = 12;
+		d.lfb_guard = 960 | 540u << 16;
+		v.src_w = 640; v.src_h = 360; v.stride_y = 640; v.stride_c = 320;
+		v.base_y = BUF0; v.base_u = BUF0 + 0x40000; v.base_v = BUF0 + 0x80000;
+		v.dst_x = 640; v.dst_y = 360; v.dst_w = 960; v.dst_h = 540;
+		mst_scale_centered(640, 960, &v.step_x, &v.offs_x);
+		mst_scale_centered(360, 540, &v.step_y, &v.offs_y);
+		v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2 - 16384;
+		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
+		write_desc(d);
+		b.frames(2);
+		prev = check(b, "1080p, 960x540 ui x2 + 640x360 video", lfb, 1, hw, hh, &prev);
 	}
 
 	printf("%s: %d failing scenario(s), %llu memory and %llu pixel clocks, at most %d read beats in flight\n",
