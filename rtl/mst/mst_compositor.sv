@@ -877,11 +877,11 @@ always @(posedge clk) begin : ctl
 
 		S_FADDR: begin : faddr
 			reg [31:0] a;
-			reg [14:0] nb;
+			reg [14:0] lb;
 			reg [11:0] nw;
 			a  = j_base + {4'd0, j_prod};
-			nb = {1'b0, j_bytes} + {12'd0, a[2:0]} + 15'd7;
-			nw = nb[14:3];
+			lb = {1'b0, j_bytes} + {12'd0, a[2:0]} + 15'd7;
+			nw = lb[14:3];
 			j_addr <= a[31:3];
 			j_left <= (nw > {1'b0, j_maxw}) ? j_maxw : nw[10:0];
 			j_word <= 0;
