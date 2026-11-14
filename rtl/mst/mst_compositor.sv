@@ -421,7 +421,8 @@ localparam S_WAITVBL = 5'd0,
            S_FADDR   = 5'd16,
            S_FISSUE  = 5'd17,
            S_FNEXT   = 5'd18,
-           S_DEFAULT = 5'd19;
+           S_DEFAULT = 5'd19,
+           S_FADDR2  = 5'd20;
 
 reg  [4:0] st = S_WAITVBL;
 reg        fsel_wait;
@@ -442,6 +443,7 @@ reg [15:0] j_stride;
 reg [13:0] j_bytes;
 reg [10:0] j_maxw;
 reg [27:0] j_prod;
+reg [31:0] j_a;
 reg [28:0] j_addr;
 reg [10:0] j_left;
 reg  [9:0] j_word;
@@ -936,11 +938,16 @@ always @(posedge clk) begin : ctl
 			st     <= S_FADDR;
 		end
 
-		S_FADDR: begin : faddr
+		S_FADDR: begin
+			j_a <= j_base + {4'd0, j_prod};
+			st  <= S_FADDR2;
+		end
+
+		S_FADDR2: begin : faddr
 			reg [31:0] a;
 			reg [14:0] lb;
 			reg [11:0] nw;
-			a  = j_base + {4'd0, j_prod};
+			a  = j_a;
 			lb = {1'b0, j_bytes} + {12'd0, a[2:0]} + 15'd7;
 			nw = lb[14:3];
 			j_addr <= a[31:3];
