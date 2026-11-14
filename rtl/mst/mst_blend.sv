@@ -10,7 +10,7 @@
 //   out   = min(255, (src * ws + dst * wd + 128) >> 8)    per channel
 //
 // a = 255 and op = 255 give src exactly, a = 0 gives dst exactly (with
-// src = 0 for premultiplied sources). Latency: 3 clocks.
+// src = 0 for premultiplied sources). Latency: 4 clocks.
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
@@ -26,17 +26,17 @@ module mst_blend
 	output reg [7:0] o_r, o_g, o_b
 );
 
-// stage 1: effective alpha
-reg [8:0] op9_1;
-reg [7:0] ae_1, sr1, sg1, sb1, dr1, dg1, db1;
-reg       pm1;
+// stage 1: alpha times opacity
+reg [16:0] ap1;
+reg  [8:0] op9_1;
+reg  [7:0] sr1, sg1, sb1, dr1, dg1, db1;
+reg        pm1;
 
-wire [8:0]  op9 = {1'b0, op} + {8'd0, op[7]};
-wire [16:0] ap  = s_a * op9 + 17'd128;
+wire [8:0] op9 = {1'b0, op} + {8'd0, op[7]};
 
 always @(posedge clk) begin
+	ap1   <= s_a * op9;
 	op9_1 <= op9;
-	ae_1  <= ap[15:8];
 	pm1   <= premul;
 	{sr1, sg1, sb1} <= {s_r, s_g, s_b};
 	{dr1, dg1, db1} <= {d_r, d_g, d_b};
@@ -46,7 +46,9 @@ end
 reg [8:0] ws2, wd2;
 reg [7:0] sr2, sg2, sb2, dr2, dg2, db2;
 
-wire [8:0] a9 = {1'b0, ae_1} + {8'd0, ae_1[7]};
+wire [16:0] ap = ap1 + 17'd128;
+wire  [7:0] ae = ap[15:8];
+wire  [8:0] a9 = {1'b0, ae} + {8'd0, ae[7]};
 
 always @(posedge clk) begin
 	ws2 <= pm1 ? op9_1 : a9;
@@ -55,23 +57,29 @@ always @(posedge clk) begin
 	{dr2, dg2, db2} <= {dr1, dg1, db1};
 end
 
-// stage 3: mix
+// stage 3: products
+reg [16:0] ps_r, ps_g, ps_b, pd_r, pd_g, pd_b;
+always @(posedge clk) begin
+	ps_r <= sr2 * ws2;  pd_r <= dr2 * wd2;
+	ps_g <= sg2 * ws2;  pd_g <= dg2 * wd2;
+	ps_b <= sb2 * ws2;  pd_b <= db2 * wd2;
+end
+
+// stage 4: sum and clamp
 function [7:0] mix;
-	input [7:0] s;
-	input [7:0] d;
-	input [8:0] ws;
-	input [8:0] wd;
-	reg  [17:0] t;
+	input [16:0] ps;
+	input [16:0] pd;
+	reg   [17:0] t;
 	begin
-		t = s * ws + d * wd + 18'd128;
-		mix = t[17:16] ? 8'd255 : t[15:8];
+		t = {1'b0, ps} + {1'b0, pd} + 18'd128;
+		mix = (t[17:16] != 2'b00) ? 8'd255 : t[15:8];
 	end
 endfunction
 
 always @(posedge clk) begin
-	o_r <= mix(sr2, dr2, ws2, wd2);
-	o_g <= mix(sg2, dg2, ws2, wd2);
-	o_b <= mix(sb2, db2, ws2, wd2);
+	o_r <= mix(ps_r, pd_r);
+	o_g <= mix(ps_g, pd_g);
+	o_b <= mix(ps_b, pd_b);
 end
 
 endmodule

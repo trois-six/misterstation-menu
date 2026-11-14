@@ -93,7 +93,7 @@ localparam [31:0] VERSION    = 32'h00010000;
 localparam [28:0] DESC_W     = DESC_ADDR[31:3];
 localparam [28:0] STAT_W     = DESC_W + 29'd32;   // DESC_ADDR + 0x100
 localparam        BURST      = 64;
-localparam        PIPE       = 24;                // stage of the video output
+localparam        PIPE       = 27;                // stage of the video output
 
 assign ddr_be = 8'hFF;
 
@@ -340,10 +340,17 @@ reg [31:0] da_ui, da_bg, da_vy, da_vc;
 reg [11:0] disp_done = 0;
 
 // display: source lines of the next line's video, lowest lines in use
-wire [11:0] na  = bclamp0(da_vy, cv_sh);
-wire [11:0] nb  = bclamp1(da_vy, cv_sh);
-wire [11:0] nca = bclamp0(da_vc, cv_ch);
-wire [11:0] ncb = bclamp1(da_vc, cv_ch);
+// (registered: the DDAs change at line_done, 15 clocks before line_prep)
+reg  [11:0] na, nb, nca, ncb;
+reg  [12:0] na3, nca3;
+always @(posedge clk) begin
+	na   <= bclamp0(da_vy, cv_sh);
+	nb   <= bclamp1(da_vy, cv_sh);
+	nca  <= bclamp0(da_vc, cv_ch);
+	ncb  <= bclamp1(da_vc, cv_ch);
+	na3  <= {1'b0, na}  + 13'd3;
+	nca3 <= {1'b0, nca} + 13'd3;
+end
 
 function slot_ok;
 	input        tv;
@@ -438,11 +445,21 @@ reg  [2:0] jp_dest;
 reg  [1:0] jp_grp;
 reg  [1:0] jp_slot;
 
-wire       vin_p = cv_en && in_rng(P, cv_dy, cv_dye);
-wire [11:0] pa  = bclamp0(fa_vy, cv_sh);
-wire [11:0] pb  = bclamp1(fa_vy, cv_sh);
-wire [11:0] pca = bclamp0(fa_vc, cv_ch);
-wire [11:0] pcb = bclamp1(fa_vc, cv_ch);
+// line P's source lines, registered (P and the DDAs change in S_FNEXT,
+// one S_FWAIT clock before S_FSEL)
+reg        vin_p, uin_p, bin_p;
+reg [11:0] pa, pb, pca, pcb, pl_ui, pl_bg;
+always @(posedge clk) begin
+	vin_p <= cv_en    && in_rng(P, cv_dy,    cv_dye);
+	uin_p <= cl_en[0] && in_rng(P, cl_dy[0], cl_dye[0]);
+	bin_p <= cl_en[1] && in_rng(P, cl_dy[1], cl_dye[1]);
+	pa    <= bclamp0(fa_vy, cv_sh);
+	pb    <= bclamp1(fa_vy, cv_sh);
+	pca   <= bclamp0(fa_vc, cv_ch);
+	pcb   <= bclamp1(fa_vc, cv_ch);
+	pl_ui <= nclamp(fa_ui, cl_sh[0]);
+	pl_bg <= nclamp(fa_bg, cl_sh[1]);
+end
 
 always @(*) begin
 	jp_need   = 0;
@@ -457,8 +474,8 @@ always @(*) begin
 	jp_slot   = P[1:0];
 	case(j)
 		3'd0, 3'd1: begin
-			jp_need   = cl_en[j[0]] && in_rng(P, cl_dy[j[0]], cl_dye[j[0]]);
-			jp_line   = nclamp(j[0] ? fa_bg : fa_ui, cl_sh[j[0]]);
+			jp_need   = j[0] ? bin_p : uin_p;
+			jp_line   = j[0] ? pl_bg : pl_ui;
 			jp_base   = cl_base[j[0]];
 			jp_stride = cl_stride[j[0]];
 			jp_bytes  = cl_b32[j[0]] ? {cl_sw[j[0]], 2'b00} : {1'b0, cl_sw[j[0]], 1'b0};
@@ -468,7 +485,7 @@ always @(*) begin
 			jp_line   = j[0] ? pb : pa;
 			jp_slot   = jp_line[1:0];
 			jp_need   = vin_p && !(ty_v[jp_slot] && ty[jp_slot] == jp_line);
-			jp_wait   = jp_need && ({1'b0, jp_line} > {1'b0, na} + 13'd3);
+			jp_wait   = jp_need && ({1'b0, jp_line} > na3);
 			jp_base   = cv_by;
 			jp_stride = cv_sty;
 			jp_bytes  = {2'b00, cv_sw};
@@ -480,7 +497,7 @@ always @(*) begin
 			jp_line   = j[1] ? pcb : pca;
 			jp_slot   = jp_line[1:0];
 			jp_need   = j[0] ? c_fetch : vin_p && !(tc_v[jp_slot] && tc[jp_slot] == jp_line);
-			jp_wait   = !j[0] && jp_need && ({1'b0, jp_line} > {1'b0, nca} + 13'd3);
+			jp_wait   = !j[0] && jp_need && ({1'b0, jp_line} > nca3);
 			jp_base   = j[0] ? cv_bv : cv_bu;
 			jp_stride = cv_stc;
 			jp_bytes  = {2'b00, cv_cw};
@@ -1045,20 +1062,20 @@ mst_yuv_layer layer_v
 ////////////////////////////  blending  ////////////////////////////
 
 // align: RGB layers come out at stage 5, the video at stage 14, the
-// pattern at stage 1; blending starts at stage 14.
-reg [31:0] ui_d[0:14];  // ui_d[i] = stage 6 + i
+// pattern at stage 1; blending starts at stage 14 (4 stages per blend).
+reg [31:0] ui_d[0:16];  // ui_d[i] = stage 6 + i
 reg [31:0] bg_d[0:8];   // bg_d[i] = stage 6 + i
-reg [24:0] v_d[0:5];    // v_d[i]  = stage 15 + i
+reg [24:0] v_d[0:7];    // v_d[i]  = stage 15 + i
 reg  [7:0] pat_d[0:12]; // pat_d[i] = stage 2 + i
 
 always @(posedge clk) begin : align
 	integer i;
 	ui_d[0] <= {ui_a, ui_r, ui_g, ui_b};
-	for(i = 1; i < 15; i = i + 1) ui_d[i] <= ui_d[i-1];
+	for(i = 1; i < 17; i = i + 1) ui_d[i] <= ui_d[i-1];
 	bg_d[0] <= {bg_a, bg_r, bg_g, bg_b};
 	for(i = 1; i < 9; i = i + 1) bg_d[i] <= bg_d[i-1];
 	v_d[0] <= {v_in, v_r, v_g, v_b};
-	for(i = 1; i < 6; i = i + 1) v_d[i] <= v_d[i-1];
+	for(i = 1; i < 8; i = i + 1) v_d[i] <= v_d[i-1];
 	pat_d[0] <= pat;
 	for(i = 1; i < 13; i = i + 1) pat_d[i] <= pat_d[i-1];
 end
@@ -1068,7 +1085,7 @@ wire [31:0] bg14  = bg_d[8];
 wire [7:0]  pat14 = pat_d[12];
 wire [23:0] base14 = cf_noise ? {pat14, pat14, pat14} : cf_bg;
 
-wire [7:0] m1_r, m1_g, m1_b;   // stage 17
+wire [7:0] m1_r, m1_g, m1_b;   // stage 18
 mst_blend blend_bg
 (
 	.clk(clk),
@@ -1078,14 +1095,14 @@ mst_blend blend_bg
 	.o_r(m1_r), .o_g(m1_g), .o_b(m1_b)
 );
 
-// stage 17: lower of video / UI
-wire [31:0] ui17 = ui_d[11];
-wire [24:0] v17  = v_d[2];
+// stage 18: lower of video / UI
+wire [31:0] ui17 = ui_d[12];
+wire [24:0] v17  = v_d[3];
 wire [31:0] lo17 = cf_vabove ? ui17 : {{8{v17[24]}}, v17[23:0]};
 wire  [7:0] lo17_op = cf_vabove ? cl_op[0] : cv_op;
 wire        lo17_pm = cf_vabove && cl_fmt[0] == 3'd2;
 
-wire [7:0] m2_r, m2_g, m2_b;   // stage 20
+wire [7:0] m2_r, m2_g, m2_b;   // stage 22
 mst_blend blend_lo
 (
 	.clk(clk),
@@ -1095,14 +1112,14 @@ mst_blend blend_lo
 	.o_r(m2_r), .o_g(m2_g), .o_b(m2_b)
 );
 
-// stage 20: upper of video / UI
-wire [31:0] ui20 = ui_d[14];
-wire [24:0] v20  = v_d[5];
+// stage 22: upper of video / UI
+wire [31:0] ui20 = ui_d[16];
+wire [24:0] v20  = v_d[7];
 wire [31:0] up20 = cf_vabove ? {{8{v20[24]}}, v20[23:0]} : ui20;
 wire  [7:0] up20_op = cf_vabove ? cv_op : cl_op[0];
 wire        up20_pm = !cf_vabove && cl_fmt[0] == 3'd2;
 
-wire [7:0] m3_r, m3_g, m3_b;   // stage 23
+wire [7:0] m3_r, m3_g, m3_b;   // stage 26
 mst_blend blend_up
 (
 	.clk(clk),
@@ -1112,7 +1129,7 @@ mst_blend blend_up
 	.o_r(m3_r), .o_g(m3_g), .o_b(m3_b)
 );
 
-// sync: stage 0 -> stage 24
+// sync: stage 0 -> stage 27
 reg [4:0] sync_d[0:PIPE-1];
 always @(posedge clk) begin : syncd
 	integer i;
@@ -1120,7 +1137,7 @@ always @(posedge clk) begin : syncd
 	for(i = 1; i < PIPE; i = i + 1) sync_d[i] <= sync_d[i-1];
 end
 
-wire [4:0] sync23 = sync_d[PIPE-2];
+wire [4:0] sync23 = sync_d[PIPE-2];   // stage PIPE - 1
 
 always @(posedge clk) begin
 	{vga_de, vga_hs, vga_vs, vga_hbl, vga_vbl} <= sync23;
