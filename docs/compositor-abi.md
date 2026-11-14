@@ -59,8 +59,9 @@ nobody else while the menu core runs. They are reached through
   referenced by an older `seq` can be reused once `applied seq` moved past
   it (page flipping, video frame queues).
 * Coordinates and sizes are 12-bit (0 - 4095). The output is
-  `W` x `H` = the HDMI size, at most 1920x1200 (larger or unknown sizes
-  give 1920x1080, scaled by `ascal`). Destination rectangles are in
+  `W` x `H` = the HDMI size, at most 1920x1080 (a larger or unknown
+  width gives 1920, a larger or unknown height 1080; `ascal` centres the
+  frame in the HDMI picture). Destination rectangles are in
   output pixels and may extend past the output; a layer cannot start left
   of or above the output (clip with `offs_x` / `offs_y` instead).
 * Bases and strides: RGB layers, multiples of the pixel size; video

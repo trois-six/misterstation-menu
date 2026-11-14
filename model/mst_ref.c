@@ -247,7 +247,7 @@ void mst_out_size(uint32_t hdmi_w, uint32_t hdmi_h, uint32_t *w, uint32_t *h)
 	hdmi_w &= 0xFFF;
 	hdmi_h &= 0xFFF;
 	*w = (!hdmi_w || hdmi_w > MST_MAX_OUT_W) ? MST_MAX_OUT_W : hdmi_w < 64 ? 64 : hdmi_w;
-	*h = (!hdmi_h || hdmi_h > MST_MAX_OUT_H) ? 1080 : hdmi_h < 64 ? 64 : hdmi_h;
+	*h = (!hdmi_h || hdmi_h > MST_MAX_OUT_H) ? MST_MAX_OUT_H : hdmi_h < 64 ? 64 : hdmi_h;
 }
 
 static int lfb_fmt32(unsigned fmt) { return (fmt & 7) == 6; }

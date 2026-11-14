@@ -116,7 +116,7 @@ enum mst_rgb_fmt {
 
 /* limits */
 #define MST_MAX_OUT_W      1920
-#define MST_MAX_OUT_H      1200
+#define MST_MAX_OUT_H      1080
 #define MST_MAX_RGB_W      2040
 #define MST_MAX_VIDEO_W    2032
 

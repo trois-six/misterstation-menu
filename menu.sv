@@ -78,8 +78,8 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 );
 
 ////////////////////   CLOCKS   ///////////////////
-// clk_sys 100 MHz, clk_vid 150 MHz: the compositor's pixel clock and its
-// DDR port. 2000 x 1250 pixels per frame at 150 MHz = 60.000 Hz.
+// clk_sys 100 MHz, clk_vid 133.33 MHz: the compositor's pixel clock and
+// its DDR port. 2020 x 1100 pixels per frame = 60.006 Hz.
 wire locked, clk_sys, clk_vid;
 pll pll
 (

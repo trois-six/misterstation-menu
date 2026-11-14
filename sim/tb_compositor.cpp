@@ -31,10 +31,10 @@ static const uint32_t MEM_BASE = 0x20000000u;
 static const uint32_t MEM_SIZE = 0x04000000u;   // 0x20000000 - 0x23FFFFFF
 
 #ifndef HTOTAL
-#define HTOTAL 2000
+#define HTOTAL 2020
 #endif
 #ifndef VTOTAL
-#define VTOTAL 1250
+#define VTOTAL 1100
 #endif
 
 // ---------------------------------------------------------------- memory

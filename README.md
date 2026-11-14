@@ -17,7 +17,7 @@ with the official core), but its background generator is replaced by a
   MiSTerStation writes and the core reads once per frame.
 
 The core outputs the composed picture at the HDMI resolution (up to
-1920x1200, 60 Hz) and the Template's scaler shows it.
+1920x1080, 60 Hz) and the Template's scaler shows it.
 
 Status: prototype (step 2 of MiSTerStation's FPGA plan). See
 [docs/](docs/index.md): the [descriptor ABI](docs/compositor-abi.md) and the

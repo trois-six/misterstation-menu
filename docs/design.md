@@ -75,13 +75,32 @@ the same as with the official menu.
 ## Clocks and timing
 
 * The menu's PLL gives `clk_sys` 100 MHz (unchanged: `hps_io`, SDRAM
-  clearing, LEDs) and `clk_vid` **150 MHz**: the compositor, its DDR port
-  (`DDRAM_CLK`) and the core's video (`CE_PIXEL` = 1).
-* Frame: 2000 x 1250 clocks = **60.000 Hz**; active area = the HDMI size
-  (`HDMI_WIDTH` x `HDMI_HEIGHT`, at most 1920x1200; 0 or larger gives
-  1920x1080). `VIDEO_ARX/ARY` = `{1, W}` / `{1, H}` ("scaled size"), so
-  `ascal` shows the frame 1:1, centred; Main's framebuffer window, which
-  Main computes in HDMI pixels, is then also in the core's pixels.
+  clearing, LEDs) and `clk_vid` **133.33 MHz** (both from one 800 MHz
+  VCO): the compositor, its DDR port (`DDRAM_CLK`) and the core's video
+  (`CE_PIXEL` = 1).
+* Frame: 2020 x 1100 clocks = **60.006 Hz**; active area = the HDMI size
+  (`HDMI_WIDTH` x `HDMI_HEIGHT`, at most 1920x1080; 0 or larger gives
+  1920x1080 inside the HDMI frame). `VIDEO_ARX/ARY` = `{1, W}` / `{1, H}`
+  ("scaled size"), so `ascal` shows the frame 1:1, centred; Main's
+  framebuffer window, which Main computes in HDMI pixels, is then also in
+  the core's pixels.
+* Timing closure (`rtl/mst/mst.sdc`): the core's two clocks come from one
+  VCO, so TimeQuest timed the framework's clk_sys / clk_vid crossings
+  (scaler, OSD and analog-output configuration registers, vertical-sync
+  synchronizers, `hps_io`'s video measurements) as related-clock paths,
+  2.5 - 3.3 ns. Those crossings are built for any core video clock, so
+  the two clocks are declared asynchronous (as cores with their own
+  video PLL do); our own crossings are synchronized. `ascal`'s input
+  burst count, recomputed every clock from sizes that change only between
+  frames, gets two clocks. `MISTER_DOWNSCALE_NN` (a Template option)
+  keeps `ascal`'s bilinear downscaler, too slow for this clock, out: the
+  core never sends `ascal` more pixels than the HDMI mode has.
+* Why 133 MHz rather than 150 (first builds): more margin on the
+  slowest speed grade, a longer line for the fetcher; 2020 x 1100 is
+  about the smallest frame that holds 1920x1080 at 60 Hz with the
+  horizontal blank `ascal` needs and a 20-line vertical blank (300 us,
+  enough for the table and the first lines). 1920x1200 HDMI modes get a
+  1920x1080 frame, centred.
 * `ascal` writes the frame to its triple buffer and reads it at the HDMI
   timing, as for any core; Main's `screenshot` command (which reads
   `ascal`'s buffer at `0x20000000`) captures the composed picture.
@@ -113,7 +132,7 @@ the same as with the official menu.
 3. Default placement: two 28-bit divisions (`step = (src << 16) / dst`).
 4. It resets the vertical DDAs and slots, writes the 32-byte status block
    (four single-beat writes) and starts fetching lines 0 - 3 of the next
-   frame, still inside the vertical blank (at least 50 lines, 667 us).
+   frame, still inside the vertical blank (20 lines, 300 us).
 
 ## Line fetching
 
@@ -139,7 +158,7 @@ the same as with the official menu.
 Stage 0 is the timing counter; the RGB layers produce at stage 6, the
 video at stage 15; the blending chain (background over base, then the
 lower and the upper of video / UI, five stages each) ends at stage 30,
-the output register at 31. Every stage is short enough for 150 MHz on
+the output register at 31. Every stage is short enough for 133 MHz on
 the DE10-Nano's slowest speed grade (`-I7`): one adder or one DSP
 product per stage. The noise of the official menu (cosine plus
 random, on a 640-column grid, a quarter of the lines) is computed in
@@ -157,8 +176,8 @@ one write when the compositor presents no command.
 
 ## DDR bandwidth (60 Hz)
 
-The core's DDRAM port is 64 bits at 150 MHz: **1.2 GB/s** peak. A 1080p
-line lasts 2000 clocks (13.3 us) = at most 2000 beats.
+The core's DDRAM port is 64 bits at 133.33 MHz: **1.07 GB/s** peak. A
+1080p line lasts 2020 clocks (15.2 us) = at most 2020 beats.
 
 | Stream | MB/s | Beats per output line |
 |---|---|---|
@@ -172,10 +191,10 @@ line lasts 2000 clocks (13.3 us) = at most 2000 beats.
 | Descriptor + status | < 0.02 | |
 
 Worst realistic case, a 1:1 1080p ARGB UI over a full-screen 720p video:
-581 MB/s, 1173 beats of the 2000 of a line (59 %); adding a
-960x540 ARGB background reaches 1653 (83 %), too close for a port shared
+581 MB/s, 1173 beats of the 2020 of a line (58 %); adding a
+960x540 ARGB background reaches 1653 (82 %), too close for a port shared
 with the CPU: the background should be RGB565 and/or smaller (480x270 x4:
-65 %).
+64 %).
 
 Scaler side (unchanged mechanism, new size): `ascal` writes the
 1920x1080 frame at 24 bpp and reads it back, 373 + 373 MB/s on its own
@@ -224,7 +243,7 @@ The build's figures are in section 6.
   scenario with a background layer.
 * **DDR stress** (`MST_BUSY`, `MST_GAP`, `MST_LAT`): the 1080p UI + 720p
   video scenario stays at 0 underruns with 60 % wait states, 30 % gaps in
-  the read data and up to 400 clocks (2.7 us) of latency; at 45 % gaps
+  the read data and up to 400 clocks (3 us) of latency; at 45 % gaps
   (less read bandwidth than the 59 % it needs) it underruns and counts
   them (1956 lines), as designed.
 * **Arbiter** (`make -C sim arb`, Icarus Verilog 13): random masters
@@ -267,7 +286,7 @@ The build's figures are in section 6.
   tell them apart by the status block's magic). Reasons: `update_all` /
   Downloader keep the official `menu.rbf` up to date; the official menu
   stays the fallback for analog and direct-video setups (this core's video
-  is a 150 MHz, 1080p-class signal, unsuitable for a CRT on the VGA output
+  is a 133 MHz, 1080p-class signal, unsuitable for a CRT on the VGA output
   without `vga_scaler=1`); cost: one extra core load (about a second) when
   returning from a game.
 

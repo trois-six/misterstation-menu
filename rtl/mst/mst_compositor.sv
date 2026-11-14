@@ -3,7 +3,7 @@
 // MiSTerStation menu core: layer compositor.
 //
 // Produces the core's video (one pixel per clock, HTOTAL x VTOTAL, active
-// area = the HDMI output size up to 1920x1200) by composing, bottom to top:
+// area = the HDMI output size up to 1920x1080) by composing, bottom to top:
 //
 //   base       solid colour from the descriptor, or the menu's noise
 //   background RGB layer, nearest-neighbour scaling (layer 1)
@@ -31,8 +31,8 @@
 
 module mst_compositor #(
 	parameter [31:0] DESC_ADDR = 32'h21800000,
-	parameter        HTOTAL    = 2000,
-	parameter        VTOTAL    = 1250
+	parameter        HTOTAL    = 2020,
+	parameter        VTOTAL    = 1100
 )
 (
 	input             clk,
@@ -557,7 +557,7 @@ wire        li = (k >= 6'd13);      // RGB layer being parsed: 0 UI, 1 backgroun
 
 // output size from the HDMI size
 wire [11:0] W_new = (!hdmi_w || hdmi_w > 12'd1920) ? 12'd1920 : (hdmi_w < 12'd64) ? 12'd64 : hdmi_w;
-wire [11:0] H_new = (!hdmi_h || hdmi_h > 12'd1200) ? 12'd1080 : (hdmi_h < 12'd64) ? 12'd64 : hdmi_h;
+wire [11:0] H_new = (!hdmi_h || hdmi_h > 12'd1080) ? 12'd1080 : (hdmi_h < 12'd64) ? 12'd64 : hdmi_h;
 
 // FIFO head
 wire [1:0] h_kind  = ff_kind[ff_r];
