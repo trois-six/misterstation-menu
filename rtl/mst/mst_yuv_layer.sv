@@ -48,8 +48,9 @@ module mst_yuv_layer
 	input       [7:0] fy,
 	input       [7:0] cfy,
 
-	// pixel position (stage 0)
+	// pixel position (stage 0) and the next one
 	input      [11:0] hc,
+	input      [11:0] hc_n,
 
 	// pixel out, YUV_LAT clocks after hc
 	output reg  [7:0] o_r,
@@ -58,21 +59,32 @@ module mst_yuv_layer
 	output reg        o_in
 );
 
-localparam YUV_LAT = 14;
+localparam YUV_LAT = 15;
 
-// stage 0: horizontal DDAs
+// stage 0: horizontal DDAs (the comparisons with hc are registered from hc_n)
+reg         first = 0, inx = 0;
 reg  [31:0] acc_r, cacc_r;
-wire        first = (hc == dst_x);
-wire [31:0] acc  = first ? offs_x  : acc_r;
-wire [31:0] cacc = first ? coffs_x : cacc_r;
-wire        in0  = line_ok && ({1'b0, hc} >= {1'b0, dst_x}) && ({1'b0, hc} < dst_xe);
+wire [31:0] acc0  = first ? offs_x  : acc_r;
+wire [31:0] cacc0 = first ? coffs_x : cacc_r;
+wire        in00  = line_ok && inx;
 
 always @(posedge clk) begin
-	acc_r  <= acc  + step_x;
-	cacc_r <= cacc + cstep_x;
+	first  <= (hc_n == dst_x);
+	inx    <= ({1'b0, hc_n} >= {1'b0, dst_x}) && ({1'b0, hc_n} < dst_xe);
+	acc_r  <= acc0  + step_x;
+	cacc_r <= cacc0 + cstep_x;
 end
 
-// stage 1: sample positions
+// stage 1
+reg [31:0] acc, cacc;
+reg        in0;
+always @(posedge clk) begin
+	acc  <= acc0;
+	cacc <= cacc0;
+	in0  <= in00;
+end
+
+// stage 2: sample positions
 reg [11:0] yi0, yi1, ci0, ci1;
 reg  [7:0] yfx, cfx;
 reg        in1;
@@ -94,7 +106,7 @@ always @(posedge clk) begin
 	else                                begin ci0 <= cacc[27:16]; ci1 <= cacc[27:16] + 1'd1; end
 end
 
-// planes (stage 1 -> stage 10)
+// planes (stage 2 -> stage 11)
 wire [7:0] y10, u10, v10;
 
 mst_bilin_plane #(.WW(8)) plane_y
@@ -127,11 +139,11 @@ mst_bilin_plane #(.WW(7)) plane_v
 	.o(v10)
 );
 
-// inside flag: stage 1 -> stage 14
+// inside flag: stage 2 -> stage 15
 reg [12:0] in_d;
-always @(posedge clk) in_d <= {in_d[11:0], in1};   // in_d[k] = stage k + 2
+always @(posedge clk) in_d <= {in_d[11:0], in1};   // in_d[k] = stage k + 3
 
-// stage 11: centred components
+// stage 12: centred components
 reg signed [8:0] ys, us, vs;
 always @(posedge clk) begin
 	ys <= $signed({1'b0, y10}) - $signed({1'b0, y_off});
@@ -139,7 +151,7 @@ always @(posedge clk) begin
 	vs <= $signed({1'b0, v10}) - 9'sd128;
 end
 
-// stage 12: products
+// stage 13: products
 reg signed [24:0] p_ry, p_ru, p_rv, p_gy, p_gu, p_gv, p_by, p_bu, p_bv;
 always @(posedge clk) begin
 	p_ry <= $signed(c_ry) * ys;
@@ -153,7 +165,7 @@ always @(posedge clk) begin
 	p_bv <= $signed(c_bv) * vs;
 end
 
-// stage 13: sums
+// stage 14: sums
 reg signed [26:0] s_r, s_g, s_b;
 always @(posedge clk) begin
 	s_r <= p_ry + p_ru + p_rv + 27'sd4096;
@@ -172,7 +184,7 @@ function [7:0] clamp13;
 	end
 endfunction
 
-// stage 14: clamp
+// stage 15: clamp
 always @(posedge clk) begin
 	o_in <= in_d[11];
 	if(in_d[11]) begin

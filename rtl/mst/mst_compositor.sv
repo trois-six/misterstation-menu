@@ -93,7 +93,7 @@ localparam [31:0] VERSION    = 32'h00010000;
 localparam [28:0] DESC_W     = DESC_ADDR[31:3];
 localparam [28:0] STAT_W     = DESC_W + 29'd32;   // DESC_ADDR + 0x100
 localparam        BURST      = 64;
-localparam        PIPE       = 27;                // stage of the video output
+localparam        PIPE       = 31;                // stage of the video output
 
 assign ddr_be = 8'hFF;
 
@@ -127,11 +127,21 @@ wire vbl0 = (vc >= H);
 wire hs0  = (hc >= W + 12'd16) && (hc < W + 12'd48);
 wire vs0  = (vc >= H + 12'd3)  && (vc < H + 12'd8);
 
-wire        line_done = (hc == HTOTAL[11:0] - 12'd16) && (vc < H);
-wire        line_prep = (hc == HTOTAL[11:0] - 1'd1);
-wire [11:0] nl        = (vc == VTOTAL[11:0] - 1'd1) ? 12'd0 : vc + 1'd1;
-wire [11:0] nH        = (vc == VTOTAL[11:0] - 1'd1) ? H_cfg : H;
-wire        nl_act    = (nl < nH);
+wire [11:0] hc_n = (hc == HTOTAL[11:0] - 1'd1) ? 12'd0 : hc + 1'd1;
+
+// line events (registered): line_done at hc = HTOTAL - 16 of an active
+// line, line_prep at hc = HTOTAL - 1; nl is the next line
+reg         line_done = 0, line_prep = 0;
+reg  [11:0] nl = 0;
+reg         nl_act = 0;
+wire [11:0] nl_w = (vc == VTOTAL[11:0] - 1'd1) ? 12'd0 : vc + 1'd1;
+wire [11:0] nH_w = (vc == VTOTAL[11:0] - 1'd1) ? H_cfg : H;
+always @(posedge clk) begin
+	line_done <= (hc == HTOTAL[11:0] - 12'd17) && (vc < H);
+	line_prep <= (hc == HTOTAL[11:0] - 12'd2);
+	nl        <= nl_w;
+	nl_act    <= (nl_w < nH_w);
+end
 
 ////////////////////////////  synchronizers  ////////////////////////////
 
@@ -362,12 +372,18 @@ function slot_ok;
 	end
 endfunction
 
-wire v_need = cv_en && in_rng(nl, cv_dy, cv_dye);
-wire v_rdy  = slot_ok(ty_v[na[1:0]],  ty[na[1:0]],  cnt_y[na[1:0]],  na)
-           && slot_ok(ty_v[nb[1:0]],  ty[nb[1:0]],  cnt_y[nb[1:0]],  nb)
-           && slot_ok(tc_v[nca[1:0]], tc[nca[1:0]], cnt_c[nca[1:0]], nca)
-           && slot_ok(tc_v[ncb[1:0]], tc[ncb[1:0]], cnt_c[ncb[1:0]], ncb);
-wire line_rdy = (Ld == nl) && ready[nl[1:0]] && (!v_need || v_rdy);
+// registered: a line becomes ready one clock late (its data can only
+// land), and the slots it uses are not taken back before it is shown
+reg v_need = 0, line_rdy = 0;
+always @(posedge clk) begin
+	v_need   <= cv_en && in_rng(nl, cv_dy, cv_dye);
+	line_rdy <= (Ld == nl) && ready[nl[1:0]] &&
+	            (!(cv_en && in_rng(nl, cv_dy, cv_dye)) ||
+	             (slot_ok(ty_v[na[1:0]],  ty[na[1:0]],  cnt_y[na[1:0]],  na)
+	           && slot_ok(ty_v[nb[1:0]],  ty[nb[1:0]],  cnt_y[nb[1:0]],  nb)
+	           && slot_ok(tc_v[nca[1:0]], tc[nca[1:0]], cnt_c[nca[1:0]], nca)
+	           && slot_ok(tc_v[ncb[1:0]], tc[ncb[1:0]], cnt_c[ncb[1:0]], ncb)));
+end
 
 // line memory writes
 reg        wr_en = 0;
@@ -383,6 +399,7 @@ reg [31:0] underruns = 0;
 reg  [7:0] st_bits = 0;
 reg [31:0] seq2 = 0;
 reg        started = 0;
+reg        und = 0;
 
 // state machine
 localparam S_WAITVBL = 5'd0,
@@ -407,6 +424,7 @@ localparam S_WAITVBL = 5'd0,
            S_DEFAULT = 5'd19;
 
 reg  [4:0] st = S_WAITVBL;
+reg        fsel_wait;
 reg  [5:0] k;
 reg [63:0] w0, w1;
 reg        need_div;
@@ -508,6 +526,28 @@ always @(*) begin
 	endcase
 end
 
+reg        jr_need, jr_wait;
+reg [11:0] jr_line;
+reg [31:0] jr_base;
+reg [15:0] jr_stride;
+reg [13:0] jr_bytes;
+reg [10:0] jr_maxw;
+reg  [2:0] jr_dest;
+reg  [1:0] jr_grp;
+reg  [1:0] jr_slot;
+always @(posedge clk) begin
+	jr_need   <= jp_need;
+	jr_wait   <= jp_wait;
+	jr_line   <= jp_line;
+	jr_base   <= jp_base;
+	jr_stride <= jp_stride;
+	jr_bytes  <= jp_bytes;
+	jr_maxw   <= jp_maxw;
+	jr_dest   <= jp_dest;
+	jr_grp    <= jp_grp;
+	jr_slot   <= jp_slot;
+end
+
 // one 32-bit field of the descriptor word being parsed
 wire [31:0] lo = desc_q[31:0];
 wire [31:0] hi = desc_q[63:32];
@@ -576,7 +616,8 @@ always @(posedge clk) begin : ctl
 		if(in_rng(Ld, cv_dy,    cv_dye))    begin da_vy <= da_vy + cv_sy; da_vc <= da_vc + cv_csy; end
 	end
 
-	if(started && line_prep && nl_act && !line_rdy) underruns <= underruns + 1'd1;
+	und <= started && line_prep && nl_act && !line_rdy;
+	if(und) underruns <= underruns + 1'd1;
 
 	//////// state machine
 	case(st)
@@ -867,24 +908,27 @@ always @(posedge clk) begin : ctl
 		S_FWAIT:
 			if(P < H_cfg) begin
 				if({1'b0, P} < {1'b0, disp_done} + 13'd4) begin
-					j  <= 0;
-					st <= S_FSEL;
+					j         <= 0;
+					fsel_wait <= 1;
+					st        <= S_FSEL;
 				end
 			end
 			else if(disp_done >= H_cfg && vc >= H && !ff_n) st <= S_DESC0;
 
+		// jr_* are the job's parameters registered: wait one clock for them
 		S_FSEL:
-			if(!jp_wait) begin
-				j_line   <= jp_line;
-				j_base   <= jp_base;
-				j_stride <= jp_stride;
-				j_bytes  <= jp_bytes;
-				j_maxw   <= jp_maxw;
-				j_dest   <= jp_dest;
-				j_grp    <= jp_grp;
-				j_slot   <= jp_slot;
-				if(j == 3'd4 || j == 3'd6) c_fetch <= jp_need;
-				st       <= jp_need ? S_FMUL : S_FNEXT;
+			if(fsel_wait) fsel_wait <= 0;
+			else if(!jr_wait) begin
+				j_line   <= jr_line;
+				j_base   <= jr_base;
+				j_stride <= jr_stride;
+				j_bytes  <= jr_bytes;
+				j_maxw   <= jr_maxw;
+				j_dest   <= jr_dest;
+				j_grp    <= jr_grp;
+				j_slot   <= jr_slot;
+				if(j == 3'd4 || j == 3'd6) c_fetch <= jr_need;
+				st       <= jr_need ? S_FMUL : S_FNEXT;
 			end
 
 		S_FMUL: begin
@@ -949,8 +993,9 @@ always @(posedge clk) begin : ctl
 
 		S_FNEXT:
 			if(j != 3'd7) begin
-				j  <= j + 1'd1;
-				st <= S_FSEL;
+				j         <= j + 1'd1;
+				fsel_wait <= 1;
+				st        <= S_FSEL;
 			end
 			else begin
 				issued[P[1:0]] <= 1;
@@ -1022,7 +1067,7 @@ mst_rgb_layer layer_ui
 	.fmt(cl_fmt[0]), .swap(cl_swap[0]), .src_w(cl_sw[0]),
 	.dst_x(cl_dx[0]), .dst_xe(cl_dxe[0]), .offs_x(cl_ox[0]), .step_x(cl_sx[0]),
 	.line_ok(ln_ui), .slot(ln_slot), .poff(ln_pui),
-	.hc(hc),
+	.hc(hc), .hc_n(hc_n),
 	.o_r(ui_r), .o_g(ui_g), .o_b(ui_b), .o_a(ui_a)
 );
 
@@ -1033,7 +1078,7 @@ mst_rgb_layer layer_bg
 	.fmt(cl_fmt[1]), .swap(cl_swap[1]), .src_w(cl_sw[1]),
 	.dst_x(cl_dx[1]), .dst_xe(cl_dxe[1]), .offs_x(cl_ox[1]), .step_x(cl_sx[1]),
 	.line_ok(ln_bg), .slot(ln_slot), .poff(ln_pbg),
-	.hc(hc),
+	.hc(hc), .hc_n(hc_n),
 	.o_r(bg_r), .o_g(bg_g), .o_b(bg_b), .o_a(bg_a)
 );
 
@@ -1055,37 +1100,37 @@ mst_yuv_layer layer_v
 	.ys_top(ln_ys_t), .ys_bot(ln_ys_b), .cs_top(ln_cs_t), .cs_bot(ln_cs_b),
 	.off_yt(ln_pv[0]), .off_yb(ln_pv[1]), .off_ut(ln_pv[2]), .off_ub(ln_pv[3]), .off_vt(ln_pv[4]), .off_vb(ln_pv[5]),
 	.fy(ln_fy), .cfy(ln_cfy),
-	.hc(hc),
+	.hc(hc), .hc_n(hc_n),
 	.o_r(v_r), .o_g(v_g), .o_b(v_b), .o_in(v_in)
 );
 
 ////////////////////////////  blending  ////////////////////////////
 
-// align: RGB layers come out at stage 5, the video at stage 14, the
-// pattern at stage 1; blending starts at stage 14 (4 stages per blend).
-reg [31:0] ui_d[0:16];  // ui_d[i] = stage 6 + i
-reg [31:0] bg_d[0:8];   // bg_d[i] = stage 6 + i
-reg [24:0] v_d[0:7];    // v_d[i]  = stage 15 + i
-reg  [7:0] pat_d[0:12]; // pat_d[i] = stage 2 + i
+// align: RGB layers come out at stage 6, the video at stage 15, the
+// pattern at stage 1; blending starts at stage 15 (5 stages per blend).
+reg [31:0] ui_d[0:18];  // ui_d[i] = stage 7 + i
+reg [31:0] bg_d[0:8];   // bg_d[i] = stage 7 + i
+reg [24:0] v_d[0:9];    // v_d[i]  = stage 16 + i
+reg  [7:0] pat_d[0:13]; // pat_d[i] = stage 2 + i
 
 always @(posedge clk) begin : align
 	integer i;
 	ui_d[0] <= {ui_a, ui_r, ui_g, ui_b};
-	for(i = 1; i < 17; i = i + 1) ui_d[i] <= ui_d[i-1];
+	for(i = 1; i < 19; i = i + 1) ui_d[i] <= ui_d[i-1];
 	bg_d[0] <= {bg_a, bg_r, bg_g, bg_b};
 	for(i = 1; i < 9; i = i + 1) bg_d[i] <= bg_d[i-1];
 	v_d[0] <= {v_in, v_r, v_g, v_b};
-	for(i = 1; i < 8; i = i + 1) v_d[i] <= v_d[i-1];
+	for(i = 1; i < 10; i = i + 1) v_d[i] <= v_d[i-1];
 	pat_d[0] <= pat;
-	for(i = 1; i < 13; i = i + 1) pat_d[i] <= pat_d[i-1];
+	for(i = 1; i < 14; i = i + 1) pat_d[i] <= pat_d[i-1];
 end
 
-// stage 14 inputs
+// stage 15 inputs
 wire [31:0] bg14  = bg_d[8];
-wire [7:0]  pat14 = pat_d[12];
+wire [7:0]  pat14 = pat_d[13];
 wire [23:0] base14 = cf_noise ? {pat14, pat14, pat14} : cf_bg;
 
-wire [7:0] m1_r, m1_g, m1_b;   // stage 18
+wire [7:0] m1_r, m1_g, m1_b;   // stage 20
 mst_blend blend_bg
 (
 	.clk(clk),
@@ -1095,14 +1140,14 @@ mst_blend blend_bg
 	.o_r(m1_r), .o_g(m1_g), .o_b(m1_b)
 );
 
-// stage 18: lower of video / UI
-wire [31:0] ui17 = ui_d[12];
-wire [24:0] v17  = v_d[3];
+// stage 20: lower of video / UI
+wire [31:0] ui17 = ui_d[13];
+wire [24:0] v17  = v_d[4];
 wire [31:0] lo17 = cf_vabove ? ui17 : {{8{v17[24]}}, v17[23:0]};
 wire  [7:0] lo17_op = cf_vabove ? cl_op[0] : cv_op;
 wire        lo17_pm = cf_vabove && cl_fmt[0] == 3'd2;
 
-wire [7:0] m2_r, m2_g, m2_b;   // stage 22
+wire [7:0] m2_r, m2_g, m2_b;   // stage 25
 mst_blend blend_lo
 (
 	.clk(clk),
@@ -1112,14 +1157,14 @@ mst_blend blend_lo
 	.o_r(m2_r), .o_g(m2_g), .o_b(m2_b)
 );
 
-// stage 22: upper of video / UI
-wire [31:0] ui20 = ui_d[16];
-wire [24:0] v20  = v_d[7];
+// stage 25: upper of video / UI
+wire [31:0] ui20 = ui_d[18];
+wire [24:0] v20  = v_d[9];
 wire [31:0] up20 = cf_vabove ? {{8{v20[24]}}, v20[23:0]} : ui20;
 wire  [7:0] up20_op = cf_vabove ? cv_op : cl_op[0];
 wire        up20_pm = !cf_vabove && cl_fmt[0] == 3'd2;
 
-wire [7:0] m3_r, m3_g, m3_b;   // stage 26
+wire [7:0] m3_r, m3_g, m3_b;   // stage 30
 mst_blend blend_up
 (
 	.clk(clk),
@@ -1129,7 +1174,7 @@ mst_blend blend_up
 	.o_r(m3_r), .o_g(m3_g), .o_b(m3_b)
 );
 
-// sync: stage 0 -> stage 27
+// sync: stage 0 -> stage 31
 reg [4:0] sync_d[0:PIPE-1];
 always @(posedge clk) begin : syncd
 	integer i;

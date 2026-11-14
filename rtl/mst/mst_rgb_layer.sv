@@ -42,8 +42,9 @@ module mst_rgb_layer
 	input       [1:0] slot,
 	input       [1:0] poff,       // pixel offset of the line start in its first word
 
-	// pixel position (stage 0)
+	// pixel position (stage 0) and the next one
 	input      [11:0] hc,
+	input      [11:0] hc_n,
 
 	// pixel out, RGB_LAT clocks after hc
 	output reg  [7:0] o_r,
@@ -52,25 +53,38 @@ module mst_rgb_layer
 	output reg  [7:0] o_a
 );
 
-localparam RGB_LAT = 5;
+localparam RGB_LAT = 6;
 
 wire bpp32 = ~fmt[2] & ~(fmt[1] & fmt[0]); // 0, 1, 2
 
-// stage 0: horizontal DDA
+// stage 0: horizontal DDA (the comparisons with hc are registered from hc_n)
+reg         first = 0, inx = 0;
 reg  [31:0] acc_r;
-wire [31:0] acc = (hc == dst_x) ? offs_x : acc_r;
-wire        in0 = line_ok && ({1'b0, hc} >= {1'b0, dst_x}) && ({1'b0, hc} < dst_xe);
+wire [31:0] acc = first ? offs_x : acc_r;
+wire        in0 = line_ok && inx;
 
-always @(posedge clk) acc_r <= acc + step_x;
+always @(posedge clk) begin
+	first <= (hc_n == dst_x);
+	inx   <= ({1'b0, hc_n} >= {1'b0, dst_x}) && ({1'b0, hc_n} < dst_xe);
+	acc_r <= acc + step_x;
+end
 
-// stage 1: clamp to the source line
+// stage 1
+reg [31:0] acc1;
+reg        in1a;
+always @(posedge clk) begin
+	acc1 <= acc;
+	in1a <= in0;
+end
+
+// stage 2: clamp to the source line
 reg [11:0] idx1;
 reg        in1;
 always @(posedge clk) begin
-	in1 <= in0;
-	if(acc[31])                           idx1 <= 12'd0;
-	else if(acc[31:16] >= {4'd0, src_w})  idx1 <= src_w - 1'd1;
-	else                                  idx1 <= acc[27:16];
+	in1 <= in1a;
+	if(acc1[31])                           idx1 <= 12'd0;
+	else if(acc1[31:16] >= {4'd0, src_w})  idx1 <= src_w - 1'd1;
+	else                                   idx1 <= acc1[27:16];
 end
 
 // stage 2: word address
