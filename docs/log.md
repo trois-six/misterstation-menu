@@ -1,6 +1,8 @@
 # Directory Update Log
 
 ## 2026-11-14
+* **Update**: [Compositor menu core design](design.md) rewritten for the second design: composition after the scaler at the HDMI output, the two clocks, measured DDR budgets (compositor and `ascal`), port priorities, the frame checksum, the board test plan.
+* **Update**: [Compositor descriptor ABI](compositor-abi.md): output in HDMI pixels, base = the scaler's picture, status after the HDMI vertical sync, status checksum at 0x120.
 * **Update**: [Compositor menu core design](design.md) "Board test": what works on the DE10-Nano, the moving lines and audio stutter caused by `ascal`'s input at 1080p, and the options (composing after `ascal` first).
 * **Update**: [Compositor menu core design](design.md): 133.33 MHz video clock (2020x1100, output up to 1920x1080), the clock-domain constraints, simulation and build results.
 * **Update**: [Compositor descriptor ABI](compositor-abi.md): the output is at most 1920x1080.

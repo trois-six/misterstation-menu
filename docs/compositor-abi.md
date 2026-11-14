@@ -27,7 +27,7 @@ read the core writes a 32-byte status block[^rtl]. The constants are in
 | What | Physical address | Size |
 |---|---|---|
 | Descriptor table | `0x21800000` | 256 bytes |
-| Status block (written by the core) | `0x21800100` | 32 bytes |
+| Status block (written by the core) | `0x21800100` | 40 bytes |
 | Free for MiSTerStation's buffers | `0x21801000` - `0x21FFFFFF` | 8 MiB - 4 KiB |
 | Free for MiSTerStation's buffers | `0x237BB000` - `0x23FFFFFF` | 8.27 MiB |
 
@@ -162,7 +162,7 @@ Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
 
 (`c_ry = c_gy = c_by = y`, `c_ru = c_bv = 0`.)
 
-## Status block (0x100, written by the core)
+## Status block (0x100, written by the core, 40 bytes)
 
 | Offset | Field | |
 |---|---|---|
@@ -174,6 +174,8 @@ Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
 | 0x114 | underruns | output lines shown before their data had arrived (black) |
 | 0x118 | output size | the HDMI mode's active `W \| H << 16`, as measured |
 | 0x11C | Main's framebuffer size | `width \| height << 16` |
+| 0x120 | checksum | of the last composed frame (before the OSD): `h = rotl(h, 1) ^ 0x00RRGGBB` over its active pixels in raster order, from 0 (`mst_frame_checksum`) |
+| 0x124 | reserved | |
 
 The block is written once per frame, after the table is read, about
 a few microseconds after the HDMI vertical sync.
