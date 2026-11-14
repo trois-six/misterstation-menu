@@ -14,3 +14,9 @@ set_false_path -to [get_registers {*|fb_v[0] *|rst_v[0] *|cfg15_v[0]}]
 # 150 MHz and clk_sys at 100 MHz from one PLL the two are timed as related
 # clocks (3.3 ns), which these quasi-static registers do not need.
 set_false_path -from [get_registers {*|hps_io:hps_io|video_calc:video_calc|vid_*}] -to [get_registers {*|hps_io:hps_io|video_calc:video_calc|dout[*]}]
+
+# The same for two crossings of sys_top that the menu's equal clocks hid:
+# cfg_done (set once when Main configures the video) into the HDMI PLL
+# tuner, and the HDMI vertical sync into its clk_sys synchronizers.
+set_false_path -from [get_registers {cfg_done}] -to [get_registers {*pll_hdmi_adj:pll_hdmi_adj|*}]
+set_false_path -from [get_registers {hdmi_out_vs*}] -to [get_registers {vs_d0 vsd}]
