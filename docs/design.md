@@ -255,7 +255,28 @@ The build's figures are in section 6.
 
 ## Build results
 
-(filled in from the Quartus reports)
+Quartus Prime Lite 17.0.2, `quartus_sh --flow compile menu`, fitter seed 2
+(`menu.qsf`), about 8 minutes:
+
+| | Whole core | Compositor |
+|---|---|---|
+| ALMs | 10,131 / 41,910 (24 %) | 3,004 (video layer 674) |
+| M10K blocks | 169 / 553 (31 %) | 106 (790 Kbit; video 33) |
+| DSP blocks | 55 / 112 (49 %) | 28 (video 15) |
+| Registers | 18,000 | |
+
+Timing, slow 1100 mV 100 C model, all clocks met: worst setup slack
++0.257 ns (seed 2), hold +0.242 ns; clk_vid Fmax 139 MHz for 133.33,
+clk_sys 110 MHz for 100. The path that limits a build is `ascal`'s
+output side at the 1080p HDMI clock (148.5 MHz, framework code): seed 1
+missed it by 0.22 ns, seed 2 meets it.
+
+Timing work on the way (each found by TimeQuest): the blend weights, the
+fetcher's job selection, the layers' DDA start and the line address were
+split into more pipeline stages; the framework's clk_sys / clk_vid
+crossings were timed as related clocks (fixed by the asynchronous clock
+groups); `ascal`'s bilinear downscaler and input burst count did not fit
+the video clock (`MISTER_DOWNSCALE_NN`, a multicycle).
 
 # 7. Answers to the study's open questions
 
