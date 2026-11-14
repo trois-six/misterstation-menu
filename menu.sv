@@ -33,11 +33,13 @@ assign ADC_BUS  = 'Z;
 assign {UART_RTS, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 
-assign DDRAM_CLK = clk_vid;
-assign CE_PIXEL  = 1'b1;
+assign DDRAM_CLK = clk_mem;
+assign CE_PIXEL  = ce_pix;
 
 assign VGA_SL = 0;
 assign VGA_F1 = 0;
+assign VIDEO_ARX = 0;
+assign VIDEO_ARY = 0;
 assign VGA_SCALER= 0;
 assign VGA_DISABLE = 0;
 
@@ -78,19 +80,18 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 );
 
 ////////////////////   CLOCKS   ///////////////////
-// clk_sys 100 MHz, clk_vid 133.33 MHz: the compositor's pixel clock and
-// its DDR port. 2020 x 1100 pixels per frame = 60.006 Hz.
-wire locked, clk_sys, clk_vid;
+// clk_sys and CLK_VIDEO 100 MHz as in the official menu; clk_mem
+// 133.33 MHz: the compositor's memory side and the DDRAM port.
+wire locked, clk_sys, clk_mem;
 pll pll
 (
 	.refclk(CLK_50M),
 	.rst(0),
 	.outclk_0(clk_sys),
-	.outclk_1(clk_vid),
+	.outclk_1(CLK_VIDEO),
+	.outclk_2(clk_mem),
 	.locked(locked)
 );
-
-assign CLK_VIDEO = clk_vid;
 
 /////////////////////   SDRAM   ///////////////////
 //
@@ -215,11 +216,11 @@ end
 /////////////////////   DDR3   ///////////////////
 //
 // The DDR3 clearing (0x24000000 - 0x3FFFFFFF, as in the official menu) runs
-// at clk_vid and shares the DDRAM port with the compositor, which has
+// at clk_mem and shares the DDRAM port with the compositor, which has
 // priority. It is paused while Main shows the Linux framebuffer.
 
 reg  [2:0] fb_v = 0, rst_v = 0, cfg15_v = 0;
-always @(posedge clk_vid) begin
+always @(posedge clk_mem) begin
 	fb_v    <= {fb_v[1:0], FB};
 	rst_v   <= {rst_v[1:0], RESET};
 	cfg15_v <= {cfg15_v[1:0], cfg[15]};
@@ -230,7 +231,7 @@ wire ddr_pause = fb_v[2];
 reg        dwe;
 reg [28:0] daddr = 0;
 
-always @(posedge clk_vid) begin
+always @(posedge clk_mem) begin
 	reg [4:0] cnt = 9;
 
 	if(~rst_v[2] & cfg15_v[2] & ~ddr_pause) begin
@@ -248,7 +249,7 @@ wire        clr_rd, clr_we, clr_busy;
 ddram ddr
 (
 	.reset(rst_v[2]),
-	.DDRAM_CLK(clk_vid),
+	.DDRAM_CLK(clk_mem),
 	.DDRAM_BUSY(clr_busy),
 	.DDRAM_BURSTCNT(clr_burst),
 	.DDRAM_ADDR(clr_addr),
@@ -273,7 +274,7 @@ wire        cmp_rd, cmp_we, cmp_busy;
 
 mst_ddr_arb ddr_arb
 (
-	.clk(clk_vid),
+	.clk(clk_mem),
 
 	.a_addr(cmp_addr), .a_burst(cmp_burst), .a_rd(cmp_rd), .a_we(cmp_we), .a_din(cmp_din), .a_be(cmp_be), .a_busy(cmp_busy),
 	.b_addr(clr_addr), .b_burst(clr_burst), .b_rd(1'b0),   .b_we(clr_we), .b_din(clr_din), .b_be(clr_be), .b_busy(clr_busy),
@@ -391,15 +392,13 @@ end
 
 localparam lfsr_n = 63;
 
+wire PAL = status[4];
 wire FB  = status[5];
 wire [2:0] led = status[8:6];
 
-// The official menu's noise background, drawn on a 640-pixel grid (one
-// noise sample every three pixels) and a quarter of the lines.
-
-wire [11:0] hc, vc;
+reg   [9:0] hc;
+reg   [9:0] vc;
 reg   [9:0] vvc;
-reg   [1:0] nc3;
 
 reg  [lfsr_n:0] rnd_reg;
 wire [lfsr_n:0] rnd;
@@ -408,25 +407,87 @@ wire  [5:0] rnd_c = {rnd_reg[0],rnd_reg[1],rnd_reg[2],rnd_reg[2],rnd_reg[2],rnd_
 
 lfsr #(lfsr_n) random(rnd);
 
-always @(posedge clk_vid) begin
-	nc3 <= (!hc || nc3 == 2) ? 2'd0 : nc3 + 1'd1;
-	if(!nc3) rnd_reg <= rnd;
-	if(!hc && !vc) vvc <= vvc + 9'd6;
+reg [2:0] ce_cnt;
+
+always @(posedge CLK_VIDEO) begin
+	ce_cnt <= ce_cnt + 1'd1;
+	ce_pix <= forced_scandoubler ? ~|ce_cnt[1:0] : ~|ce_cnt;
+
+	if(ce_pix) begin
+		if(hc == (PAL ? 799 : 793)) begin
+			hc <= 0;
+			if(vc == (PAL ? (forced_scandoubler ? 623 : 311) : (forced_scandoubler ? 523 : 261))) begin 
+				vc <= 0;
+				vvc <= vvc + 9'd6;
+			end else begin
+				vc <= vc + 1'd1;
+			end
+		end else begin
+			hc <= hc + 1'd1;
+		end
+
+		rnd_reg <= rnd;
+	end
+end
+
+reg HBlank;
+reg HSync;
+reg VBlank;
+reg VSync;
+
+reg ce_pix;
+always @(posedge CLK_VIDEO) begin
+	if (hc == 640) HBlank <= 1;
+		else if (hc == 0) HBlank <= 0;
+
+	if (hc == 672) begin
+		HSync <= 1;
+
+		if(PAL) begin
+			if(vc == (forced_scandoubler ? 582 : 291)) VSync <= 1;
+				else if (vc == (forced_scandoubler ? 588 : 294)) VSync <= 0;
+
+			if(vc == (forced_scandoubler ? 576 : 288)) VBlank <= 1;
+				else if (vc == 0) VBlank <= 0;
+		end
+		else begin
+			if(vc == (forced_scandoubler ? 486 : 243)) VSync <= 1;
+				else if (vc == (forced_scandoubler ? 492 : 246)) VSync <= 0;
+
+			if(vc == (forced_scandoubler ? 480 : 240)) VBlank <= 1;
+				else if (vc == 0) VBlank <= 0;
+		end
+	end
+	
+	if (hc == 736) HSync <= 0;
 end
 
 reg  [7:0] cos_out;
 wire [5:0] cos_g = cos_out[7:3]+6'd32;
-cos cos(vvc + {vc[9:2], 2'b00}, cos_out);
+cos cos(vvc + {vc>>forced_scandoubler, 2'b00}, cos_out);
 
-reg  [7:0] comp_v;
-always @(posedge clk_vid) comp_v <= (cos_g >= rnd_c) ? {cos_g - rnd_c, 2'b00} : 8'd0;
+wire [7:0] comp_v = (cos_g >= rnd_c) ? {cos_g - rnd_c, 2'b00} : 8'd0;
+
+// The official menu's video: its noise. The Linux console on the analog
+// output (console_out, fb_terminal=2) is not kept: the compositor reads
+// Main's framebuffer at the HDMI output instead.
+
+reg [2:0] sync;
+always @(posedge CLK_VIDEO) sync <= {~(HBlank | VBlank), HSync, VSync};
+
+assign VGA_DE  = sync[2];
+assign VGA_HS  = sync[1];
+assign VGA_VS  = sync[0];
+assign VGA_R   = comp_v;
+assign VGA_G   = comp_v;
+assign VGA_B   = comp_v;
+
+/////////////////////   COMPOSITOR   ///////////////////
 
 mst_compositor compositor
 (
-	.clk(clk_vid),
-
-	.hdmi_w(HDMI_WIDTH),
-	.hdmi_h(HDMI_HEIGHT),
+	.clk(clk_mem),
+	.clk_px(HDMI_CLK),
 
 	.lfb_en(LFB_EN),
 	.lfb_fmt(LFB_FMT),
@@ -440,10 +501,6 @@ mst_compositor compositor
 	.lfb_vmax(LFB_VMAX),
 	.fb_shown(FB),
 
-	.o_hc(hc),
-	.o_vc(vc),
-	.pat(comp_v),
-
 	.ddr_addr(cmp_addr),
 	.ddr_burst(cmp_burst),
 	.ddr_rd(cmp_rd),
@@ -454,16 +511,17 @@ mst_compositor compositor
 	.ddr_dout(DDRAM_DOUT),
 	.ddr_dout_ready(DDRAM_DOUT_READY),
 
-	.vga_r(VGA_R),
-	.vga_g(VGA_G),
-	.vga_b(VGA_B),
-	.vga_hs(VGA_HS),
-	.vga_vs(VGA_VS),
-	.vga_de(VGA_DE),
-	.vga_hbl(),
-	.vga_vbl(),
-	.arx(VIDEO_ARX),
-	.ary(VIDEO_ARY),
+	.i_rgb(HDMI_I_DATA),
+	.i_de(HDMI_I_DE),
+	.i_hs(HDMI_I_HS),
+	.i_vs(HDMI_I_VS),
+	.i_brd(HDMI_I_BRD),
+
+	.o_rgb(HDMI_O_DATA),
+	.o_de(HDMI_O_DE),
+	.o_hs(HDMI_O_HS),
+	.o_vs(HDMI_O_VS),
+	.o_brd(HDMI_O_BRD),
 
 	.desc_mode()
 );
