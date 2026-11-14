@@ -91,10 +91,10 @@ the same as with the official menu.
 | Module | Role |
 |---|---|
 | `mst_compositor` | timing, descriptor read and status write, configuration, line fetcher and DDR read master, per-line state, blending chain |
-| `mst_rgb_layer` | UI and background pixel path: 4 line slots of 1024 x 64 bits, nearest sampling, pixel decoding (latency 5) |
-| `mst_yuv_layer` | video pixel path: luma and chroma DDAs, three `mst_bilin_plane`, colour matrix (latency 14) |
+| `mst_rgb_layer` | UI and background pixel path: 4 line slots of 1024 x 64 bits, nearest sampling, pixel decoding (latency 6) |
+| `mst_yuv_layer` | video pixel path: luma and chroma DDAs, three `mst_bilin_plane`, colour matrix (latency 15) |
 | `mst_bilin_plane` | one 8-bit plane: 4 source-line slots in even / odd word banks, two copies (top / bottom line), bilinear interpolation |
-| `mst_blend` | source over destination with opacity, straight or premultiplied (latency 3) |
+| `mst_blend` | source over destination with opacity, straight or premultiplied (latency 5) |
 | `mst_div` | sequential divider for the default UI placement |
 | `mst_ddr_arb` | the compositor and the menu's DDR clearing on the one DDRAM port |
 | `mst_ram` | inferred simple dual-port M10K |
@@ -136,10 +136,12 @@ the same as with the official menu.
 
 ## Per pixel (one per clock)
 
-Stage 0 is the timing counter; the RGB layers produce at stage 5, the
-video at stage 14; the blending chain (background over base, then the
-lower and the upper of video / UI, three stages each) ends at stage 23,
-the output register at 24. The noise of the official menu (cosine plus
+Stage 0 is the timing counter; the RGB layers produce at stage 6, the
+video at stage 15; the blending chain (background over base, then the
+lower and the upper of video / UI, five stages each) ends at stage 30,
+the output register at 31. Every stage is short enough for 150 MHz on
+the DE10-Nano's slowest speed grade (`-I7`): one adder or one DSP
+product per stage. The noise of the official menu (cosine plus
 random, on a 640-column grid, a quarter of the lines) is computed in
 `menu.sv` from the stage-0 counters and enters at stage 1.
 
@@ -214,7 +216,22 @@ The build's figures are in section 6.
   downscale, ARGB1555 background with R/B swap and negative offsets, a
   torn table, a guard mismatch, 720p with an RGB565 framebuffer in Main's
   window and a 2x video, and 1080p ARGB 1:1 with a 720p video full screen
-  (no underrun allowed). **Not run yet: `verilator` is not installed.**
+  (no underrun allowed). `make -C sim`: **all eight pass, 0 mismatching
+  pixels** (Verilator 5.048, 47 M clocks, about a minute). A one-LSB
+  change in the model's bilinear rounding makes four scenarios fail
+  (hundreds of pixels), so the comparison is effective; a misaligned
+  pipeline register (found while pipelining for timing) failed every
+  scenario with a background layer.
+* **DDR stress** (`MST_BUSY`, `MST_GAP`, `MST_LAT`): the 1080p UI + 720p
+  video scenario stays at 0 underruns with 60 % wait states, 30 % gaps in
+  the read data and up to 400 clocks (2.7 us) of latency; at 45 % gaps
+  (less read bandwidth than the 59 % it needs) it underruns and counts
+  them (1956 lines), as designed.
+* **Arbiter** (`make -C sim arb`, Icarus Verilog 13): random masters
+  against random wait states, 200,000 clocks: no command changed before
+  acceptance, all accepted once, in order.
+* Lint: `make -C sim lint` (Verilator `-Wall`, width idioms aside) is
+  clean.
 * **Quartus** 17.0.2: see the build results below.
 
 ## Build results
