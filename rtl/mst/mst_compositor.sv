@@ -108,6 +108,8 @@ wire [11:0] hc_n = i_de ? (de0 ? hc + 1'd1 : 12'd0) : 12'd0;
 reg [11:0] yl = 0;                 // line index of the current / next line
 reg [11:0] W_px = 0, H_px = 0;     // measured active size
 reg        ld_t = 0, fr_t = 0;     // toggles: line done, vertical sync
+reg [31:0] chk = 0, chk_frame = 0; // checksum of the composed frame (see the end)
+reg        chk_t = 0, chk_ovs = 0;
 reg  [3:0] ld_cnt = 0;
 
 always @(posedge clk_px) begin
@@ -140,12 +142,15 @@ end
 
 ////////////////////////////  memory side: events  ////////////////////////////
 
-reg [2:0] ld_s = 0, fr_s = 0;
+reg [2:0] ld_s = 0, fr_s = 0, ck_s = 0;
+reg [31:0] chk_m = 0;
 reg       line_done = 0, frame_ev = 0;
 reg [11:0] W_m = 0, H_m = 0;
 
 always @(posedge clk) begin
 	ld_s      <= {ld_s[1:0], ld_t};
+	ck_s      <= {ck_s[1:0], chk_t};
+	if(ck_s[2] ^ ck_s[1]) chk_m <= chk_frame;   // stable since the toggle
 	fr_s      <= {fr_s[1:0], fr_t};
 	line_done <= ld_s[2] ^ ld_s[1];
 	frame_ev  <= fr_s[2] ^ fr_s[1];
@@ -458,7 +463,7 @@ reg        fsel_wait;
 reg  [5:0] k;
 reg [63:0] w0, w1;
 reg        need_div;
-reg  [1:0] stat_i;
+reg  [2:0] stat_i;
 
 // current job
 reg  [2:0] j;
@@ -922,23 +927,24 @@ always @(posedge clk) begin : ctl
 				st        <= S_STAT;
 			end
 
-		// status block: four single-beat writes
+		// status block: five single-beat writes
 		S_STAT:
 			if(!ddr_we) begin
 				ddr_addr  <= STAT_W + stat_i;
 				ddr_burst <= 8'd1;
 				ddr_we    <= 1;
 				case(stat_i)
-					2'd0: ddr_din <= {VERSION, ST_MAGIC};
-					2'd1: ddr_din <= {applied_seq, frame_cnt};
-					2'd2: ddr_din <= {underruns, 24'd0, st_bits};
-					2'd3: ddr_din <= {4'd0, s_h, 4'd0, s_w, 4'd0, H_cfg, 4'd0, W_cfg};
+					3'd0: ddr_din <= {VERSION, ST_MAGIC};
+					3'd1: ddr_din <= {applied_seq, frame_cnt};
+					3'd2: ddr_din <= {underruns, 24'd0, st_bits};
+					3'd3: ddr_din <= {4'd0, s_h, 4'd0, s_w, 4'd0, H_cfg, 4'd0, W_cfg};
+					default: ddr_din <= {32'd0, chk_m};
 				endcase
 			end
 			else if(!ddr_busy) begin
 				ddr_we <= 0;
 				stat_i <= stat_i + 1'd1;
-				if(stat_i == 2'd3) st <= S_FWAIT;
+				if(stat_i == 3'd4) st <= S_FWAIT;
 			end
 
 		//////// line fetching
@@ -1291,6 +1297,19 @@ wire [3:0] sync30 = sync_d[PIPE-2];   // stage PIPE - 1
 always @(posedge clk_px) begin
 	{o_de, o_hs, o_vs, o_brd} <= sync30;
 	o_rgb <= {m3_r, m3_g, m3_b};
+end
+
+// checksum of each composed frame (before the OSD), for tests on the board:
+// h = rotl(h, 1) ^ rgb over the active pixels in raster order, latched at
+// the vertical sync
+always @(posedge clk_px) begin
+	chk_ovs <= o_vs;
+	if(o_de) chk <= {chk[30:0], chk[31]} ^ {8'd0, o_rgb};
+	if(!chk_ovs && o_vs) begin
+		chk_frame <= chk;
+		chk       <= 0;
+		chk_t     <= ~chk_t;
+	end
 end
 
 endmodule

@@ -491,3 +491,11 @@ void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, ui
 		}
 	}
 }
+
+uint32_t mst_frame_checksum(const uint8_t *rgb, uint32_t w, uint32_t h)
+{
+	uint32_t c = 0;
+	for (uint32_t i = 0; i < w * h; i++, rgb += 3)
+		c = (c << 1 | c >> 31) ^ ((uint32_t)rgb[0] << 16 | (uint32_t)rgb[1] << 8 | rgb[2]);
+	return c;
+}

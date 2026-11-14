@@ -2,8 +2,8 @@
  *
  * MiSTerStation menu core: board test tool. Writes test layers and the
  * descriptor through /dev/mem, reads the status block, and checks the
- * composed picture that the scaler stored (its buffer at 0x20000000, what
- * Main's screenshots read) against the reference model.
+ * composed picture against the reference model through the checksum the
+ * core computes for each frame.
  *
  *   mstctl status
  *   mstctl clear                       zero the descriptor and the status block
@@ -12,8 +12,10 @@
  *                                      background (480x270, x4), UI = Main's
  *                                      framebuffer, opaque, opacity UIOP
  *   mstctl opacity VOP UIOP            change the opacities (sequence lock)
- *   mstctl verify                      compare the scaler's frame with the model
- *   mstctl grab FILE.ppm               save the scaler's frame
+ *   mstctl verify                      compare the core's checksum of the composed
+ *                                      frame (status block) with the model's
+ *   mstctl check                       are the test layers still intact in DDR
+ *   mstctl enable UI BG VIDEO          switch layers (0 / 1 each)
  *   mstctl wipe                        zero the free regions used by setup
  *
  * Copyright (C) 2026 MiSTerStation contributors
@@ -29,7 +31,6 @@
 #include <unistd.h>
 #include "mst_ref.h"
 
-#define SCALER_ADDR 0x20000000u
 #define LFB_ADDR    0x22001000u
 
 static int memfd = -1;
@@ -56,10 +57,11 @@ static void status(void)
 {
 	volatile uint8_t *d = desc_page();
 	volatile uint8_t *s = d + 0x100;
-	printf("magic %08x version %08x frame %u seq %u state %02x underruns %u out %ux%u lfb %ux%u\n",
+	printf("magic %08x version %08x frame %u seq %u state %02x underruns %u out %ux%u lfb %ux%u checksum %08x\n",
 	       rd32(s + MST_S_MAGIC), rd32(s + MST_S_VERSION), rd32(s + MST_S_FRAME), rd32(s + MST_S_SEQ),
 	       rd32(s + MST_S_STATE), rd32(s + MST_S_UNDERRUNS), rd32(s + MST_S_OUT_SIZE) & 0xFFFF,
-	       rd32(s + MST_S_OUT_SIZE) >> 16, rd32(s + MST_S_LFB_SIZE) & 0xFFFF, rd32(s + MST_S_LFB_SIZE) >> 16);
+	       rd32(s + MST_S_OUT_SIZE) >> 16, rd32(s + MST_S_LFB_SIZE) & 0xFFFF, rd32(s + MST_S_LFB_SIZE) >> 16,
+	       rd32(s + MST_S_CHECKSUM));
 }
 
 /* write a descriptor under the sequence lock */
@@ -186,30 +188,14 @@ static int sysfs_mode(uint32_t *w, uint32_t *h, uint32_t *stride)
 	return n == 5;
 }
 
-static uint8_t *scaler_frame(uint32_t *w, uint32_t *h)
-{
-	uint8_t *s = map(SCALER_ADDR, MST_MAX_OUT_W * MST_MAX_OUT_H * 3 + 4096);
-	uint32_t hdr = s[2] << 8 | s[3], line = s[10] << 8 | s[11];
-	uint8_t *out;
-	*w = s[6] << 8 | s[7];
-	*h = s[8] << 8 | s[9];
-	if (s[0] != 1 || s[1] != 1 || *w > MST_MAX_OUT_W || *h > MST_MAX_OUT_H) {
-		printf("scaler header %02x %02x: not a 24 bpp frame\n", s[0], s[1]);
-		exit(1);
-	}
-	out = malloc(*w * *h * 3);
-	for (uint32_t y = 0; y < *h; y++) memcpy(out + y * *w * 3, s + hdr + y * line, *w * 3);
-	return out;
-}
-
 static int verify(void)
 {
 	volatile uint8_t *st = desc_page() + 0x100;
 	struct mst_frame f;
 	struct mst_config cfg;
-	uint32_t w, h, sw, sh, stride, lw = rd32(st + MST_S_LFB_SIZE) & 0xFFFF, lh = rd32(st + MST_S_LFB_SIZE) >> 16;
-	uint8_t *got, *ref;
-	long bad = 0, ui_px = 0;
+	uint32_t sw, sh, stride, lw = rd32(st + MST_S_LFB_SIZE) & 0xFFFF, lh = rd32(st + MST_S_LFB_SIZE) >> 16;
+	uint8_t *ref;
+	uint32_t want, got[3];
 
 	memset(&f, 0, sizeof(f));
 	f.out_w = rd32(st + MST_S_OUT_SIZE) & 0xFFFF;
@@ -222,9 +208,8 @@ static int verify(void)
 	f.lfb.height = lh;
 	f.lfb.stride = lw * 4;
 	if (sysfs_mode(&sw, &sh, &stride) && sw == lw && sh == lh) f.lfb.stride = stride;
-	/* Main's window: the console fills the output; fb_cmd1 sizes are scaled
-	 * by the largest integer and centred */
 	{
+		/* Main's window: the largest integer scale, centred */
 		uint32_t k = 1;
 		while (lw && lh && lw * (k + 1) <= f.out_w && lh * (k + 1) <= f.out_h) k++;
 		f.lfb.hmin = (f.out_w - lw * k) / 2; f.lfb.hmax = f.lfb.hmin + lw * k - 1;
@@ -237,45 +222,30 @@ static int verify(void)
 	snap(2, MST_BUF1_ADDR, 0x40000);
 	snap(3, LFB_ADDR, lw * lh * 4 + 4096);
 	mst_ref_config(&f, NULL, &cfg);
+	if (cfg.noise) {
+		printf("verify: the base is the scaler's picture (Main's framebuffer off): not checkable\n");
+		return 2;
+	}
+	if (cfg.layer[0].enable && cfg.layer[0].opacity)
+		printf("verify: the UI layer is visible; MiSTerStation must not draw meanwhile\n");
 	ref = malloc(f.out_w * f.out_h * 3);
 	mst_ref_compose(&f, &cfg, ref);
-	got = scaler_frame(&w, &h);
-	if (w != f.out_w || h != f.out_h) printf("scaler frame %ux%u, core output %ux%u\n", w, h, f.out_w, f.out_h);
-
-	for (uint32_t y = 0; y < h && y < f.out_h; y++)
-		for (uint32_t x = 0; x < w && x < f.out_w; x++) {
-			const uint8_t *g = got + 3 * (y * w + x), *e = ref + 3 * (y * f.out_w + x);
-			int in_ui = cfg.layer[0].enable && cfg.layer[0].opacity &&
-			            x >= cfg.layer[0].dst_x && x < cfg.layer[0].dst_x + cfg.layer[0].dst_w &&
-			            y >= cfg.layer[0].dst_y && y < cfg.layer[0].dst_y + cfg.layer[0].dst_h;
-			if (memcmp(g, e, 3)) {
-				if (in_ui) { ui_px++; continue; }  /* the UI may have changed since */
-				if (bad < 8) printf("pixel %u,%u: scaler %02x%02x%02x model %02x%02x%02x\n", x, y, g[0], g[1], g[2], e[0], e[1], e[2]);
-				bad++;
-			}
-		}
-	printf("verify: desc_mode %d state %02x, %ld mismatches outside the UI, %ld differing UI pixels\n",
-	       cfg.desc_mode, cfg.state, bad, ui_px);
-	return bad ? 1 : 0;
-}
-
-static void grab(const char *file)
-{
-	uint32_t w, h;
-	uint8_t *p = scaler_frame(&w, &h);
-	FILE *fp = fopen(file, "wb");
-	if (!fp) { perror(file); exit(1); }
-	fprintf(fp, "P6\n%u %u\n255\n", w, h);
-	fwrite(p, 3, (size_t)w * h, fp);
-	fclose(fp);
-	printf("%s: %ux%u\n", file, w, h);
+	want = mst_frame_checksum(ref, f.out_w, f.out_h);
+	for (int i = 0; i < 3; i++) {
+		usleep(50000);
+		got[i] = rd32(st + MST_S_CHECKSUM);
+	}
+	printf("verify: %ux%u, desc_mode %d state %02x: model %08x, core %08x %08x %08x: %s\n", f.out_w, f.out_h,
+	       cfg.desc_mode, cfg.state, want, got[0], got[1], got[2],
+	       (got[0] == want && got[1] == want && got[2] == want) ? "MATCH" : "DIFFERENT");
+	return got[2] == want ? 0 : 1;
 }
 
 int main(int argc, char **argv)
 {
 	if (argc < 2) { fprintf(stderr, "usage: see the source\n"); return 2; }
 	if (!strcmp(argv[1], "status")) status();
-	else if (!strcmp(argv[1], "clear")) { volatile uint8_t *p = desc_page(); for (int i = 0; i < 0x120; i++) p[i] = 0; dmb(); }
+	else if (!strcmp(argv[1], "clear")) { volatile uint8_t *p = desc_page(); for (int i = 0; i < 0x128; i++) p[i] = 0; dmb(); }
 	else if (!strcmp(argv[1], "setup") && argc >= 4) setup(atoi(argv[2]), atoi(argv[3]), argc > 4);
 	else if (!strcmp(argv[1], "opacity") && argc >= 4) {
 		struct mst_desc d;
@@ -294,7 +264,6 @@ int main(int argc, char **argv)
 		publish(&d);
 	}
 	else if (!strcmp(argv[1], "verify")) return verify();
-	else if (!strcmp(argv[1], "grab") && argc >= 3) grab(argv[2]);
 	else if (!strcmp(argv[1], "check")) {
 		/* are the test layers still what setup wrote? */
 		uint8_t *y = map(V_Y, 0x40000);

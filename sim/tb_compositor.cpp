@@ -260,6 +260,10 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 	std::vector<uint8_t> ref(f.out_w * f.out_h * 3);
 	mst_ref_compose(&f, &cfg, ref.data());
 
+	// let the core write the status block of the vertical sync that ended
+	// the captured frame
+	for (int i = 0; i < 60000; i++) b.step();
+
 	int bad = 0;
 	if (b.last_w != f.out_w || b.last_h != f.out_h) {
 		printf("[%s] FAIL output size %ux%u, expected %ux%u\n", name, b.last_w, b.last_h, f.out_w, f.out_h);
@@ -279,6 +283,14 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 
 	// status block
 	uint32_t st = MST_STAT_ADDR;
+	if (mem.rd32(st + MST_S_CHECKSUM) != mst_frame_checksum(ref.data(), f.out_w, f.out_h)) {
+		std::vector<uint8_t> g(f.out_w * f.out_h * 3);
+		for (uint32_t y = 0; y < f.out_h; y++) memcpy(&g[3 * y * f.out_w], &b.last[3 * y * MST_MAX_OUT_W], 3 * f.out_w);
+		printf("[%s] FAIL status checksum %08x, expected %08x (captured frame %08x), status frame %u\n", name,
+		       mem.rd32(st + MST_S_CHECKSUM), mst_frame_checksum(ref.data(), f.out_w, f.out_h),
+		       mst_frame_checksum(g.data(), f.out_w, f.out_h), mem.rd32(st + MST_S_FRAME));
+		bad++;
+	}
 	if (mem.rd32(st + MST_S_MAGIC) != MST_STAT_MAGIC || mem.rd32(st + MST_S_VERSION) != MST_VERSION) {
 		printf("[%s] FAIL status magic/version\n", name);
 		bad++;
