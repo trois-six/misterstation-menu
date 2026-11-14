@@ -30,12 +30,6 @@ extern "C" {
 static const uint32_t MEM_BASE = 0x20000000u;
 static const uint32_t MEM_SIZE = 0x04000000u;   // 0x20000000 - 0x23FFFFFF
 
-#ifndef HTOTAL
-#define HTOTAL 2020
-#endif
-#ifndef VTOTAL
-#define VTOTAL 1100
-#endif
 
 // ---------------------------------------------------------------- memory
 
@@ -55,32 +49,47 @@ static uint32_t rng_state = 12345;
 static uint32_t rnd() { rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5; return rng_state; }
 
 static uint8_t model_rd(void *, uint32_t a) { return mem.rd(a); }
-static uint8_t pattern(uint32_t x, uint32_t y) { return (uint8_t)(x * 3 + y * 5); }
-static uint8_t model_pat(void *, uint32_t x, uint32_t y) { return pattern(x, y); }
 
 // ---------------------------------------------------------------- DUT + DDR
+
+// HDMI modes (CEA timings): the scaler's output that the core composes into
+struct Mode { uint32_t hact, hfp, hsw, htot, vact, vfp, vsw, vtot, px_ps; };
+static const Mode M1080 = { 1920, 88, 44, 2200, 1080, 4, 5, 1125, 6734 };   // 148.5 MHz
+static const Mode M720  = { 1280, 110, 40, 1650, 720, 5, 5, 750, 13468 };   // 74.25 MHz
+static const uint64_t MEM_PS = 7500;                                         // 133.33 MHz
+
+// the scaler's picture (the core's noise in the real thing)
+static void scaler_px(uint32_t x, uint32_t y, uint8_t rgb[3])
+{
+	rgb[0] = (uint8_t)(x * 3 + y * 5);
+	rgb[1] = (uint8_t)(x ^ y);
+	rgb[2] = (uint8_t)(x + 2 * y);
+}
+static void model_scaler(void *, uint32_t x, uint32_t y, uint8_t rgb[3]) { scaler_px(x, y, rgb); }
 
 struct Read { uint32_t addr; int beats; uint64_t ready_at; };
 
 struct Bench {
 	std::unique_ptr<Vmst_compositor> dut;
-	uint64_t cyc = 0;
+	uint64_t mcyc = 0, pcyc = 0, t_mem = 0, t_px = 0;
 	std::deque<Read> reads;
 	int busy_pct = 25, gap_pct = 15, lat_min = 10, lat_max = 60;
-	uint8_t pat_next = 0;
+	int inflight = 0, max_inflight = 0;   // read beats in flight (port load)
+	Mode mode = M1080;
+	uint32_t hx = 0, vy = 0;
 
 	// capture
-	std::vector<uint8_t> frame;
-	uint32_t cap_x = 0, cap_y = 0, out_w = 0, out_h = 0;
-	bool in_frame = false, prev_de = false, prev_vbl = true;
+	std::vector<uint8_t> frame, last;
+	uint32_t cap_x = 0, cap_y = 0, out_w = 0;
+	bool in_frame = false, prev_de = false, prev_vs = false;
 	int frames_done = 0;
 	uint32_t last_w = 0, last_h = 0;
 
 	Bench() : dut(new Vmst_compositor) {
 		dut->clk = 0;
+		dut->clk_px = 0;
 		dut->ddr_busy = 1;
 		dut->ddr_dout_ready = 0;
-		dut->pat = 0;
 		dut->eval();
 	}
 
@@ -98,29 +107,29 @@ struct Bench {
 		dut->fb_shown = fb_shown;
 	}
 
-	void tick() {
-		// slave outputs for this cycle
+	void mem_edge() {
 		bool busy = (int)(rnd() % 100) < busy_pct;
+		dut->clk = 0;
+		dut->eval();
 		dut->ddr_busy = busy;
 		dut->ddr_dout_ready = 0;
-		if (!reads.empty() && reads.front().ready_at <= cyc && (int)(rnd() % 100) >= gap_pct) {
+		if (!reads.empty() && reads.front().ready_at <= mcyc && (int)(rnd() % 100) >= gap_pct) {
 			Read &r = reads.front();
 			dut->ddr_dout = mem.rd64(r.addr);
 			dut->ddr_dout_ready = 1;
 			r.addr += 8;
+			inflight--;
 			if (--r.beats == 0) reads.pop_front();
 		}
-		dut->pat = pat_next;
-		dut->clk = 0;
 		dut->eval();
-
-		// commands accepted in this cycle
 		if (!busy && dut->ddr_rd) {
 			if (dut->ddr_burst == 0) { printf("ERROR: read burst 0\n"); exit(2); }
 			uint64_t lat = lat_min + rnd() % (lat_max - lat_min + 1);
-			uint64_t t = cyc + lat;
+			uint64_t t = mcyc + lat;
 			if (!reads.empty() && reads.back().ready_at > t) t = reads.back().ready_at;
 			reads.push_back({ (uint32_t)dut->ddr_addr << 3, dut->ddr_burst, t });
+			inflight += dut->ddr_burst;
+			if (inflight > max_inflight) max_inflight = inflight;
 		}
 		if (!busy && dut->ddr_we) {
 			if (dut->ddr_burst != 1) { printf("ERROR: write burst %d\n", dut->ddr_burst); exit(2); }
@@ -129,20 +138,43 @@ struct Bench {
 				if ((dut->ddr_be >> i) & 1) mem.wr(a + i, (uint8_t)(dut->ddr_din >> (8 * i)));
 		}
 		if (dut->ddr_rd && dut->ddr_we) { printf("ERROR: read and write at once\n"); exit(2); }
-
-		// pattern: a function of (o_hc, o_vc), registered once
-		pat_next = pattern(dut->o_hc, dut->o_vc);
-
 		dut->clk = 1;
 		dut->eval();
-		cyc++;
+		mcyc++;
+		t_mem += MEM_PS;
+	}
 
+	void px_edge() {
+		const Mode &m = mode;
+		bool de = hx < m.hact && vy < m.vact;
+		uint8_t rgb[3];
+		dut->clk_px = 0;
+		dut->eval();
+		scaler_px(hx, vy, rgb);
+		dut->i_rgb = de ? (rgb[0] << 16 | rgb[1] << 8 | rgb[2]) : 0;
+		dut->i_de = de;
+		dut->i_hs = hx >= m.hact + m.hfp && hx < m.hact + m.hfp + m.hsw;
+		dut->i_vs = vy >= m.vact + m.vfp && vy < m.vact + m.vfp + m.vsw;
+		dut->i_brd = 0;
+		dut->clk_px = 1;
+		dut->eval();
+		pcyc++;
+		t_px += m.px_ps;
+		if (++hx == m.htot) { hx = 0; if (++vy == m.vtot) vy = 0; }
 		capture();
 	}
 
+	void step() { if (t_mem <= t_px) mem_edge(); else px_edge(); }
+
 	void capture() {
-		bool de = dut->vga_de, vbl = dut->vga_vbl;
-		if (prev_vbl && !vbl) {           // first active line
+		bool de = dut->o_de, vs = dut->o_vs;
+		if (!prev_vs && vs) {               // vertical sync: a frame ended
+			if (in_frame) {
+				last_w = out_w;
+				last_h = cap_y;
+				last.swap(frame);
+				frames_done++;
+			}
 			in_frame = true;
 			cap_x = cap_y = 0;
 			out_w = 0;
@@ -151,37 +183,37 @@ struct Bench {
 		if (in_frame && de) {
 			if (cap_x < MST_MAX_OUT_W && cap_y < MST_MAX_OUT_H) {
 				uint8_t *p = &frame[3 * (cap_y * MST_MAX_OUT_W + cap_x)];
-				p[0] = dut->vga_r; p[1] = dut->vga_g; p[2] = dut->vga_b;
+				p[0] = (uint8_t)(dut->o_rgb >> 16); p[1] = (uint8_t)(dut->o_rgb >> 8); p[2] = (uint8_t)dut->o_rgb;
 			}
 			cap_x++;
 		}
-		if (in_frame && prev_de && !de) {  // end of a line
+		if (in_frame && prev_de && !de) {
 			if (!out_w) out_w = cap_x;
 			else if (cap_x != out_w) { printf("ERROR: line %u has %u pixels, not %u\n", cap_y, cap_x, out_w); exit(2); }
 			cap_x = 0;
 			cap_y++;
 		}
-		if (in_frame && !prev_vbl && vbl) { // end of the frame
-			in_frame = false;
-			last_w = out_w;
-			last_h = cap_y;
-			frames_done++;
-		}
 		prev_de = de;
-		prev_vbl = vbl;
+		prev_vs = vs;
 	}
 
 	// run until n more frames have been captured
 	void frames(int n) {
 		int target = frames_done + n;
-		while (frames_done < target) tick();
+		while (frames_done < target) step();
 	}
 
 	// run into the active part of a frame: memory and registers changed now
-	// are read by the core at the next vertical blank, and the frame after
+	// are read by the core after the next vertical sync, and the frame after
 	// that is the first one drawn entirely from them
 	void safe_point() {
-		while (dut->o_vc != 200) tick();
+		while (vy != 200) step();
+	}
+
+	void set_mode(const Mode &m) {
+		// switch at the end of the current frame, like an HDMI mode change
+		while (!(hx == 0 && vy == 0)) step();
+		mode = m;
 	}
 };
 
@@ -212,11 +244,12 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 {
 	mst_frame f;
 	memset(&f, 0, sizeof(f));
-	mst_out_size(hdmi_w, hdmi_h, &f.out_w, &f.out_h);
+	f.out_w = hdmi_w;
+	f.out_h = hdmi_h;
 	f.lfb = lfb;
 	f.fb_shown = fb_shown;
 	f.rd = model_rd;
-	f.pat = model_pat;
+	f.scaler = model_scaler;
 
 	mst_config cfg;
 	mst_ref_config(&f, prev, &cfg);
@@ -231,7 +264,7 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 	for (uint32_t y = 0; y < f.out_h && y < b.last_h; y++)
 		for (uint32_t x = 0; x < f.out_w && x < b.last_w; x++) {
 			const uint8_t *e = &ref[3 * (y * f.out_w + x)];
-			const uint8_t *g = &b.frame[3 * (y * MST_MAX_OUT_W + x)];
+			const uint8_t *g = &b.last[3 * (y * MST_MAX_OUT_W + x)];
 			if (memcmp(e, g, 3)) {
 				if (bad < 10)
 					printf("[%s] pixel %u,%u: got %02x%02x%02x expected %02x%02x%02x\n",
@@ -270,8 +303,6 @@ int main(int argc, char **argv)
 	const uint32_t BUF0 = MST_BUF0_ADDR, BUF1 = MST_BUF1_ADDR;
 
 	uint32_t hw = 1920, hh = 1080;
-	b.dut->hdmi_w = hw;
-	b.dut->hdmi_h = hh;
 
 	// Main's console framebuffer: 640x360, 32 bpp RGB order (0x16), x3
 	mst_lfb lfb;
@@ -380,10 +411,8 @@ int main(int argc, char **argv)
 
 		// 7. 720p output, Main's 1280x720 RGB565 framebuffer 1:1, UI follows
 		//    Main's window, video 640x360 upscaled 2x full screen under it
-		b.safe_point();
+		b.set_mode(M720);
 		hw = 1280; hh = 720;
-		b.dut->hdmi_w = hw;
-		b.dut->hdmi_h = hh;
 		lfb.fmt = 0x14; lfb.width = 1280; lfb.height = 720; lfb.stride = 1280 * 2;
 		lfb.hmin = 0; lfb.hmax = 1279; lfb.vmin = 0; lfb.vmax = 719;
 		b.set_lfb(lfb, 1);
@@ -403,14 +432,12 @@ int main(int argc, char **argv)
 		fill_random(BUF0, 0xC0000);
 		fill_random(LFB, 1280 * 720 * 2);
 		write_desc(d);
-		b.frames(2);
+		b.frames(3);
 		prev = check(b, "720p rgb565 ui", lfb, 1, hw, hh, &prev);
 
 		// 8. full HD, 1:1 ARGB UI and a 1280x720 video: the bandwidth case
-		b.safe_point();
+		b.set_mode(M1080);
 		hw = 1920; hh = 1080;
-		b.dut->hdmi_w = hw;
-		b.dut->hdmi_h = hh;
 		lfb.fmt = 0x16; lfb.width = 1920; lfb.height = 1080; lfb.stride = 1920 * 4;
 		lfb.hmin = 0; lfb.hmax = 1919; lfb.vmin = 0; lfb.vmax = 1079;
 		b.set_lfb(lfb, 1);
@@ -431,7 +458,7 @@ int main(int argc, char **argv)
 		if (getenv("MST_BUSY")) b.busy_pct = atoi(getenv("MST_BUSY"));
 		if (getenv("MST_GAP")) b.gap_pct = atoi(getenv("MST_GAP"));
 		if (getenv("MST_LAT")) b.lat_max = atoi(getenv("MST_LAT"));
-		b.frames(2);
+		b.frames(3);
 		uint32_t u0 = mem.rd32(MST_STAT_ADDR + MST_S_UNDERRUNS);
 		b.frames(2);
 		prev = check(b, "1080p argb ui + 720p video", lfb, 1, hw, hh, &prev);
@@ -442,7 +469,8 @@ int main(int argc, char **argv)
 		}
 	}
 
-	printf("%s: %d failing scenario(s), %llu cycles\n", total_fail ? "FAILED" : "PASSED", total_fail,
-	       (unsigned long long)b.cyc);
+	printf("%s: %d failing scenario(s), %llu memory and %llu pixel clocks, at most %d read beats in flight\n",
+	       total_fail ? "FAILED" : "PASSED", total_fail, (unsigned long long)b.mcyc, (unsigned long long)b.pcyc,
+	       b.max_inflight);
 	return total_fail ? 1 : 0;
 }

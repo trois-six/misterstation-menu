@@ -4,7 +4,7 @@ title: Compositor descriptor ABI
 description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.0), the status block the core writes back, and the exact pixel formulas of every layer."
 tags: [abi, compositor, descriptor, mister, fpga, video, yuv]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-14T14:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-14T18:00:00Z }
 sources:
   - { id: rtl, resource: ../rtl/mst/mst_compositor.sv, title: "Compositor RTL (descriptor parsing, fetcher, blending)" }
   - { id: model, resource: ../model/mst_ref.c, title: "Bit-exact reference model" }
@@ -17,7 +17,7 @@ sources:
 The menu core composes up to three layers into its video: a background
 image, a video (planar YUV 4:2:0) and the UI (by default Main's Linux
 framebuffer). MiSTerStation describes them in a 256-byte table in DDR,
-which the core reads once per frame during its vertical blank; after each
+which the core reads once per frame, after the HDMI vertical sync; after each
 read the core writes a 32-byte status block[^rtl]. The constants are in
 `model/mst_abi.h`[^abi-h]; the formulas below are the reference model's
 (`model/mst_ref.c`), which the RTL matches bit for bit[^model].
@@ -52,16 +52,17 @@ nobody else while the menu core runs. They are reached through
   `ENABLE` are set, **and** Main shows the Linux framebuffer (the menu's
   status bit 5, set by `video_fb_enable`), **and** `LFB_GUARD` is zero or
   matches Main's framebuffer size. Otherwise it behaves as the official
-  menu: Main's framebuffer, opaque, in Main's window, or the menu's noise
+  menu: Main's framebuffer, opaque, in Main's window, or the scaler's
+  picture of the menu's noise
   when Main's framebuffer is off.
 * A new table applies to a whole frame: the first frame that starts after
   the core read it. The status block tells which `seq` is in use; a buffer
   referenced by an older `seq` can be reused once `applied seq` moved past
   it (page flipping, video frame queues).
 * Coordinates and sizes are 12-bit (0 - 4095). The output is
-  `W` x `H` = the HDMI size, at most 1920x1080 (a larger or unknown
-  width gives 1920, a larger or unknown height 1080; `ascal` centres the
-  frame in the HDMI picture). Destination rectangles are in
+  `W` x `H` = the active size of the HDMI mode (the core composes at the
+  scaler's output, in HDMI pixels; Main's framebuffer window is in the
+  same pixels). Destination rectangles are in
   output pixels and may extend past the output; a layer cannot start left
   of or above the output (clip with `offs_x` / `offs_y` instead).
 * Bases and strides: RGB layers, multiples of the pixel size; video
@@ -171,17 +172,19 @@ Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
 | 0x10C | applied seq | `seq` of the table in use |
 | 0x110 | state | bit 0 table in use, 1 Main shows the framebuffer, 2 `LFB_EN`, 3 last read torn, 4 guard mismatch, 5 bad magic or version, 6 `ENABLE` clear, 7 noise background |
 | 0x114 | underruns | output lines shown before their data had arrived (black) |
-| 0x118 | output size | `W \| H << 16` |
+| 0x118 | output size | the HDMI mode's active `W \| H << 16`, as measured |
 | 0x11C | Main's framebuffer size | `width \| height << 16` |
 
 The block is written once per frame, after the table is read, about
-0.1 ms into the vertical blank.
+a few microseconds after the HDMI vertical sync.
 
 ## Pixel formulas
 
 All integer; `>>` is an arithmetic shift (floor).
 
-**Order**, bottom to top: `bg_color` (or the noise), background layer,
+**Order**, bottom to top: `bg_color` (or, without a table and with
+Main's framebuffer off, the scaler's picture of the menu's noise),
+background layer,
 video, UI (`VIDEO_ABOVE_UI` swaps the last two).
 
 **Positions.** For a layer, output pixel `(x, y)` inside its destination

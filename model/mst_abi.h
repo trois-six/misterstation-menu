@@ -115,8 +115,8 @@ enum mst_rgb_fmt {
 #define MST_ST_NOISE       (1u << 7)
 
 /* limits */
-#define MST_MAX_OUT_W      1920
-#define MST_MAX_OUT_H      1080
+#define MST_MAX_OUT_W      2048   /* the HDMI mode's active size */
+#define MST_MAX_OUT_H      2048
 #define MST_MAX_RGB_W      2040
 #define MST_MAX_VIDEO_W    2032
 

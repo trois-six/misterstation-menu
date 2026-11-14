@@ -93,18 +93,17 @@ struct mst_lfb {
 };
 
 typedef uint8_t (*mst_read8)(void *ctx, uint32_t addr);
-typedef uint8_t (*mst_pattern)(void *ctx, uint32_t x, uint32_t y);
+/* the scaler's output pixel (the core's own video, the menu's noise) */
+typedef void (*mst_scaler_px)(void *ctx, uint32_t x, uint32_t y, uint8_t rgb[3]);
 
 struct mst_frame {
-	uint32_t out_w, out_h;      /* from the HDMI size, see mst_out_size */
+	uint32_t out_w, out_h;      /* the HDMI mode's active size */
 	struct mst_lfb lfb;
 	int fb_shown;
 	mst_read8 rd;               /* DDR contents */
-	mst_pattern pat;            /* the menu's noise (or a test pattern) */
+	mst_scaler_px scaler;       /* the base picture when Main's framebuffer is off */
 	void *ctx;
 };
-
-void mst_out_size(uint32_t hdmi_w, uint32_t hdmi_h, uint32_t *w, uint32_t *h);
 
 /* The configuration the core derives from DDR (descriptor) and the LFB
  * registers at the start of a frame: what mst_ref_compose draws. */

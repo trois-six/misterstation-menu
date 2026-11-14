@@ -242,14 +242,6 @@ void mst_desc_unpack(const uint8_t in[MST_DESC_SIZE], struct mst_desc *d)
 
 /* ---- whole frame --------------------------------------------------------- */
 
-void mst_out_size(uint32_t hdmi_w, uint32_t hdmi_h, uint32_t *w, uint32_t *h)
-{
-	hdmi_w &= 0xFFF;
-	hdmi_h &= 0xFFF;
-	*w = (!hdmi_w || hdmi_w > MST_MAX_OUT_W) ? MST_MAX_OUT_W : hdmi_w < 64 ? 64 : hdmi_w;
-	*h = (!hdmi_h || hdmi_h > MST_MAX_OUT_H) ? MST_MAX_OUT_H : hdmi_h < 64 ? 64 : hdmi_h;
-}
-
 static int lfb_fmt32(unsigned fmt) { return (fmt & 7) == 6; }
 static int lfb_fmt16(unsigned fmt) { return (fmt & 7) == 4; }
 
@@ -465,7 +457,10 @@ void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, ui
 			int v_in = v_y && inside(x, v->dst_x, v->dst_w);
 
 			if (cfg->noise) {
-				o[0] = o[1] = o[2] = f->pat ? f->pat(f->ctx, x, y) : 0;
+				if (f->scaler)
+					f->scaler(f->ctx, x, y, o);
+				else
+					o[0] = o[1] = o[2] = 0;
 			} else {
 				o[0] = (uint8_t)(cfg->bg_color >> 16);
 				o[1] = (uint8_t)(cfg->bg_color >> 8);
