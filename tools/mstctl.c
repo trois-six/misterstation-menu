@@ -197,6 +197,12 @@ static int verify(void)
 	uint8_t *ref;
 	uint32_t want, got[3];
 
+	if (rd32(st + MST_S_VERSION) != MST_VERSION) {
+		/* 1.0 cores computed another checksum (rotate-xor) */
+		printf("verify: the core reports ABI version %08x, this tool %08x: checksums not comparable\n",
+		       rd32(st + MST_S_VERSION), MST_VERSION);
+		return 2;
+	}
 	memset(&f, 0, sizeof(f));
 	f.out_w = rd32(st + MST_S_OUT_SIZE) & 0xFFFF;
 	f.out_h = rd32(st + MST_S_OUT_SIZE) >> 16;
