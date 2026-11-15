@@ -4,7 +4,7 @@ title: Compositor menu core design
 description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, how it is verified, what the first design taught on the board, the second design's board test, and the answers to the FPGA study's open questions."
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-15T11:25:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-15T13:30:00Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
@@ -377,8 +377,11 @@ Found on the way:
   needs a position-dependent term (line number, or a CRC). **Fixed**
   (ABI 1.1): the core and the model compute zlib's CRC-32 of the frame
   as RGB24, which repeated lines or columns do not cancel; `mstctl
-  verify` refuses a core of another ABI version. To re-run step 5 on the
-  board with the rebuilt core.
+  verify` refuses a core of another ABI version. Re-run on the board the
+  same day (rebuilt core, MiSTerStation paused so the framebuffer stays
+  still): MATCH with non-zero checksums for the 960x540 UI upscaled 2x
+  alone (`108770bf`), the background alone (`b19bf8e2`), the UI over the
+  test layers and all three layers.
 * **The status block survives the official menu**: after `load_core
   menu.rbf` the magic and version stay in DDR and the frame counter
   freezes; detection must require a moving frame counter (section 11
