@@ -1,6 +1,7 @@
 # Directory Update Log
 
 ## 2026-11-15
+* **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.1: the status checksum at 0x120 is zlib's CRC-32 of the frame as RGB24 (1.0's rotate-xor cancelled on repeated lines).
 * **Update**: [Compositor menu core design](design.md) "Board test of the second design": steps 1 - 9 passed on the DE10-Nano (no lines, identical UI at 1920x1080 and 960x540, MATCH, no underrun, no audio drop), the checksum's cancellation on repeated rows, the status block left by the core.
 
 ## 2026-11-14

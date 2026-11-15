@@ -1,10 +1,10 @@
 ---
 type: Reference
 title: Compositor descriptor ABI
-description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.0), the status block the core writes back, and the exact pixel formulas of every layer."
+description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.1), the status block the core writes back, and the exact pixel formulas of every layer."
 tags: [abi, compositor, descriptor, mister, fpga, video, yuv]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-14T18:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-15T14:00:00Z }
 sources:
   - { id: rtl, resource: ../rtl/mst/mst_compositor.sv, title: "Compositor RTL (descriptor parsing, fetcher, blending)" }
   - { id: model, resource: ../model/mst_ref.c, title: "Bit-exact reference model" }
@@ -12,7 +12,7 @@ sources:
   - { id: main, resource: "https://github.com/MiSTer-devel/Main_MiSTer/blob/7912f7693a2328ef5b53ac83be74d5c99b932a47/video.cpp", title: "Main_MiSTer video.cpp (FB_ADDR, video_fb_enable, fb_cmd)" }
 ---
 
-# Compositor descriptor ABI (version 1.0)
+# Compositor descriptor ABI (version 1.1)
 
 The menu core composes up to three layers into its video: a background
 image, a video (planar YUV 4:2:0) and the UI (by default Main's Linux
@@ -76,7 +76,7 @@ nobody else while the menu core runs. They are reached through
 | Offset | Field | |
 |---|---|---|
 | 0x000 | `MAGIC` | `0x4354534D` ("MSTC") |
-| 0x004 | `VERSION` | `0x00010000` (major 1 in the high half) |
+| 0x004 | `VERSION` | `0x00010001` (major 1 in the high half, minor 1 in the low half) |
 | 0x008 | `seq` | sequence lock, see above |
 | 0x00C | `flags` | bit 0 `ENABLE`, bit 1 `VIDEO_ABOVE_UI` |
 | 0x010 | `bg_color` | `0x00RRGGBB`, under every layer |
@@ -167,18 +167,27 @@ Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
 | Offset | Field | |
 |---|---|---|
 | 0x100 | magic | `0x5354534D` ("MSTS") |
-| 0x104 | version | `0x00010000` |
+| 0x104 | version | `0x00010001` (the core's ABI version) |
 | 0x108 | frame | frames since the core started |
 | 0x10C | applied seq | `seq` of the table in use |
 | 0x110 | state | bit 0 table in use, 1 Main shows the framebuffer, 2 `LFB_EN`, 3 last read torn, 4 guard mismatch, 5 bad magic or version, 6 `ENABLE` clear, 7 noise background |
 | 0x114 | underruns | output lines shown before their data had arrived (black) |
 | 0x118 | output size | the HDMI mode's active `W \| H << 16`, as measured |
 | 0x11C | Main's framebuffer size | `width \| height << 16` |
-| 0x120 | checksum | of the last composed frame (before the OSD): `h = rotl(h, 1) ^ 0x00RRGGBB` over its active pixels in raster order, from 0 (`mst_frame_checksum`) |
+| 0x120 | checksum | of the last composed frame (before the OSD): the CRC-32 of zlib / IEEE 802.3 (reflected, polynomial `0xEDB88320`, initial value and result inverted) of its active pixels in raster order as the bytes R, G, B, i.e. zlib's `crc32(0, frame, W * H * 3)` of the frame as packed RGB24 (`mst_frame_checksum`) |
 | 0x124 | reserved | |
 
 The block is written once per frame, after the table is read, about
 a few microseconds after the HDMI vertical sync.
+
+**Versions.** 1.1 changed only the checksum: 1.0's
+`h = rotl(h, 1) ^ 0x00RRGGBB` (from 0) cancelled on repeated lines,
+since a line of a multiple of 32 pixels returns the rotation to where it
+started (a 960x540 framebuffer upscaled 2x, or a uniform frame,
+checksummed to 0), and ignored the order of the lines[^rtl]. A tool
+compares checksums only with a core reporting its own version. The
+table's layout is unchanged, and the core accepts any table of major
+version 1.
 
 ## Pixel formulas
 
