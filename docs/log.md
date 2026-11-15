@@ -1,5 +1,8 @@
 # Directory Update Log
 
+## 2026-11-15
+* **Update**: [Compositor menu core design](design.md) "Board test of the second design": steps 1 - 9 passed on the DE10-Nano (no lines, identical UI at 1920x1080 and 960x540, MATCH, no underrun, no audio drop), the checksum's cancellation on repeated rows, the status block left by the core.
+
 ## 2026-11-14
 * **Update**: [Compositor menu core design](design.md) rewritten for the second design: composition after the scaler at the HDMI output, the two clocks, measured DDR budgets (compositor and `ascal`), port priorities, the frame checksum, the board test plan.
 * **Update**: [Compositor descriptor ABI](compositor-abi.md): output in HDMI pixels, base = the scaler's picture, status after the HDMI vertical sync, status checksum at 0x120.

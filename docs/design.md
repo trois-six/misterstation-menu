@@ -1,10 +1,10 @@
 ---
 type: Architecture
 title: Compositor menu core design
-description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, how it is verified, what the first design taught on the board, and the answers to the FPGA study's open questions."
+description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, how it is verified, what the first design taught on the board, the second design's board test, and the answers to the FPGA study's open questions."
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-14T19:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-15T11:20:00Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
@@ -304,7 +304,7 @@ second design (this document) sends `ascal` only the menu's small video.
   the vertical sync and the first line (none of MiSTer's standard modes)
   would see line 0 without layers.
 
-# 10. Board test plan (to schedule)
+# 10. Board test plan
 
 Tools: `make -C tools` (`mstctl`, `devmem_bw`), static ARMv7.
 
@@ -329,6 +329,46 @@ Tools: `make -C tools` (`mstctl`, `devmem_bw`), static ARMv7.
 8. `misterstation.sh --stop`: F12 / OSD over the noise, state `0xA0`.
 9. Clean up: `mstctl clear`, `mstctl wipe`, `load_core /media/fat/menu.rbf`,
    restart MiSTerStation as found, remove the copied files.
+
+# 10.1 Board test of the second design (2026-11-15)
+
+The plan above, run on the DE10-Nano at 1920x1080 (HDMI) with
+MiSTerStation 0.1.0-32482fb and the owner's NeoGeo cabinet theme, watched
+by a webcam facing the TV and recorded by a microphone in the room, each
+measurement repeated on the official menu as the baseline:
+
+| Step | Result |
+|---|---|
+| 1. Port priorities | `0xFFC250AC` 0, `0xFFC250B0` `0x21084210`, `0xFFC250B4` `0x01E10441`, `0xFFC250B8` / `BC` 0 |
+| 2. Baseline | 60 vsync interrupts per second; `devmem_bw` with MiSTerStation running: `/dev/mem` writes 54 - 58 MB/s, reads 86 MB/s |
+| 3. Core loaded | `CORENAME` `MENU`, frame counter at 61 per second, state `0xA0`; the OSD over the menu's rolling noise as on the official menu; no lines |
+| 4. MiSTerStation | state `0x26`; the home identical to the official menu's at 1920x1080 and at 960x540 (frame size `lfb` 960x540, upscaled); static regions of the webcam picture do not move (0.00 % of pixels off by more than 40 levels, as the baseline); carousel scrolling shows the theme's slide transition exactly as on the official menu |
+| 5. Test layers | `mstctl verify` MATCH (`e27e50e3`), `mstctl check` 0 bad pixels; colour bars and background still, no line band in any of 146 frames |
+| 6. Opacity and enables | UI at 128 over the layers as expected (the screensaver's full-screen video playing under the test layers); every `enable` combination applied; underruns 0 |
+| 7. Load | screensaver video at 1920x1080 plus the three layers plus `devmem_bw`: underruns 0 (frame counter past 25,000); `devmem_bw` while composing: writes 54 - 66 MB/s, reads 48 - 57 MB/s with MiSTerStation decoding, 90 - 93 / 163 MB/s with it stopped (the CPU, not the DDR, is the limit) |
+| 8. Stop | OSD over the noise, state `0xA0` |
+| 9. Cleanup | descriptor and free regions wiped, official `menu.rbf` loaded, `/media/fat/_Test` removed, MiSTerStation restarted as found |
+
+Audio: a 440 Hz tone written straight to `/dev/MrAudio` (10 ms writes,
+40 ms lead, writer never more than 0.5 ms late) and tracked in 5 ms
+steps by the microphone shows no drop in 30 s on the official menu and
+none in 2 x 60 s while the core composed the UI, video and background
+layers under `devmem_bw`; the theme music over the core shows no more
+dips than over the official menu. The first design's stutter is gone.
+
+Found on the way:
+
+* **The frame checksum cancels on repeated rows**: `mst_frame_checksum`
+  rotates by one bit per pixel and a 1920-pixel line is 60 x 32 bits, so
+  every line enters at the same rotation and an even number of identical
+  lines XORs to zero. A background scaled 4x vertically, or a 960x540
+  frame upscaled 2x, checksums to `00000000` (the model agrees, so
+  `verify` still prints MATCH, but proves nothing there). The checksum
+  needs a position-dependent term (line number, or a CRC).
+* **The status block survives the official menu**: after `load_core
+  menu.rbf` the magic and version stay in DDR and the frame counter
+  freezes; detection must require a moving frame counter (section 11
+  already says so).
 
 # 11. What step 3 (MiSTerStation's `mister-fpga` backend) needs
 
