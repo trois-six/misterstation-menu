@@ -148,6 +148,83 @@ static void test_pack(void)
 	CHECK(raw[0] == 'M' && raw[1] == 'S' && raw[2] == 'T' && raw[3] == 'C', "magic bytes");
 }
 
+/* ABI 1.0's checksum, kept here to show the frames it could not tell apart */
+static uint32_t rotxor_checksum(const uint8_t *rgb, uint32_t w, uint32_t h)
+{
+	uint32_t c = 0;
+	for (uint32_t i = 0; i < w * h; i++, rgb += 3)
+		c = (c << 1 | c >> 31) ^ ((uint32_t)rgb[0] << 16 | (uint32_t)rgb[1] << 8 | rgb[2]);
+	return c;
+}
+
+static uint32_t rnd_state = 12345;
+
+static uint8_t rnd8(void)
+{
+	rnd_state = rnd_state * 1103515245u + 12345u;
+	return (uint8_t)(rnd_state >> 16);
+}
+
+static void test_checksum(void)
+{
+	enum { W = 1920, H = 1080, SW = 960, SH = 540 };
+	uint8_t *src = malloc(SW * SH * 3), *a = malloc(W * H * 3), *b = malloc(W * H * 3);
+
+	/* zlib's CRC-32: the standard check value, chaining, a 3-pixel frame */
+	CHECK(mst_crc32(0, (const uint8_t *)"123456789", 9) == 0xCBF43926u, "crc32 check value");
+	CHECK(mst_crc32(mst_crc32(0, (const uint8_t *)"1234", 4), (const uint8_t *)"56789", 5) == 0xCBF43926u,
+	      "crc32 chaining");
+	CHECK(mst_frame_checksum((const uint8_t *)"123456789", 3, 1) == 0xCBF43926u, "frame = crc32 of RGB24");
+	CHECK(mst_crc32(0, NULL, 0) == 0, "crc32 of nothing");
+
+	/* a 960x540 frame upscaled 2x (Main's framebuffer at 1080p): every line
+	 * and every column twice */
+	for (uint32_t i = 0; i < SW * SH * 3; i++) src[i] = rnd8();
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+			memcpy(&a[3 * (y * W + x)], &src[3 * (y / 2 * SW + x / 2)], 3);
+	CHECK(rotxor_checksum(a, W, H) == 0, "the 1.0 checksum cancels on a 2x frame (%08x)", rotxor_checksum(a, W, H));
+	{
+		uint32_t c = mst_frame_checksum(a, W, H);
+		CHECK(c != 0, "2x frame checksums to 0");
+		/* one source pixel changed: 4 output pixels change, the checksum too */
+		memcpy(b, a, W * H * 3);
+		for (uint32_t y = 600; y < 602; y++)
+			for (uint32_t x = 1000; x < 1002; x++) b[3 * (y * W + x) + 1] ^= 0x40;
+		CHECK(rotxor_checksum(b, W, H) == 0, "the 1.0 checksum misses a change in a 2x frame");
+		CHECK(mst_frame_checksum(b, W, H) != c, "2x frame: a changed pixel is not seen");
+	}
+
+	/* a background scaled 4x vertically only: lines repeated, columns not */
+	for (uint32_t y = 0; y < H; y++) memcpy(&a[3 * y * W], &src[3 * (y / 4 % SH) * SW], 3 * SW);
+	for (uint32_t y = 0; y < H; y++) memcpy(&a[3 * y * W + 3 * SW], &src[3 * (y / 4 % SH) * SW], 3 * SW);
+	CHECK(rotxor_checksum(a, W, H) == 0, "the 1.0 checksum cancels on repeated lines");
+	CHECK(mst_frame_checksum(a, W, H) != 0, "repeated lines checksum to 0");
+
+	/* two frames of identical lines, different content: different checksums */
+	for (uint32_t y = 0; y < H; y++) memcpy(&a[3 * y * W], src, 3 * W / 2), memcpy(&a[3 * y * W + 3 * W / 2], src, 3 * W / 2);
+	for (uint32_t y = 0; y < H; y++) memcpy(&b[3 * y * W], src + 3 * SW, 3 * W / 2), memcpy(&b[3 * y * W + 3 * W / 2], src + 3 * SW, 3 * W / 2);
+	CHECK(rotxor_checksum(a, W, H) == rotxor_checksum(b, W, H), "the 1.0 checksum confuses two line-repeated frames");
+	CHECK(mst_frame_checksum(a, W, H) != mst_frame_checksum(b, W, H), "line-repeated frames confused");
+
+	/* two lines swapped: same pixels, other order */
+	for (uint32_t i = 0; i < W * H * 3; i++) b[i] = rnd8();
+	memcpy(a, b, W * H * 3);
+	memcpy(&a[3 * 5 * W], &b[3 * 7 * W], 3 * W);
+	memcpy(&a[3 * 7 * W], &b[3 * 5 * W], 3 * W);
+	CHECK(rotxor_checksum(a, W, H) == rotxor_checksum(b, W, H), "the 1.0 checksum ignores the line order");
+	CHECK(mst_frame_checksum(a, W, H) != mst_frame_checksum(b, W, H), "line order not seen");
+
+	/* a uniform frame (one colour, as bg_color alone) */
+	for (uint32_t i = 0; i < W * H * 3; i += 3) a[i] = 0x12, a[i + 1] = 0x34, a[i + 2] = 0x56;
+	CHECK(rotxor_checksum(a, W, H) == 0, "the 1.0 checksum of a uniform frame");
+	CHECK(mst_frame_checksum(a, W, H) != 0, "uniform frame checksums to 0");
+
+	free(src);
+	free(a);
+	free(b);
+}
+
 int main(void)
 {
 	test_blend();
@@ -155,6 +232,7 @@ int main(void)
 	test_csc();
 	test_index();
 	test_pack();
+	test_checksum();
 	printf("%s (%d failures)\n", failures ? "FAILED" : "ok", failures);
 	return failures ? 1 : 0;
 }

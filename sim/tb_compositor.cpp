@@ -291,6 +291,10 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		       mst_frame_checksum(g.data(), f.out_w, f.out_h), mem.rd32(st + MST_S_FRAME));
 		bad++;
 	}
+	if (mem.rd32(st + MST_S_CHECKSUM) == 0) {
+		printf("[%s] FAIL status checksum 00000000\n", name);
+		bad++;
+	}
 	if (mem.rd32(st + MST_S_MAGIC) != MST_STAT_MAGIC || mem.rd32(st + MST_S_VERSION) != MST_VERSION) {
 		printf("[%s] FAIL status magic/version\n", name);
 		bad++;
@@ -303,8 +307,8 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		printf("[%s] FAIL status output size %08x\n", name, mem.rd32(st + MST_S_OUT_SIZE));
 		bad++;
 	}
-	printf("[%s] %s: %ux%u, %d mismatches, frame %u, underruns %u, state %02x, DDR reads %.0f MB/s at 60 Hz\n",
-	       name, bad ? "FAIL" : "ok", f.out_w, f.out_h, bad, mem.rd32(st + MST_S_FRAME),
+	printf("[%s] %s: %ux%u, %d mismatches, checksum %08x, frame %u, underruns %u, state %02x, DDR reads %.0f MB/s at 60 Hz\n",
+	       name, bad ? "FAIL" : "ok", f.out_w, f.out_h, bad, mem.rd32(st + MST_S_CHECKSUM), mem.rd32(st + MST_S_FRAME),
 	       mem.rd32(st + MST_S_UNDERRUNS), mem.rd32(st + MST_S_STATE) & 0xFF, b.frame_beats * 8 * 60 / 1e6);
 	total_fail += bad ? 1 : 0;
 	return cfg;
@@ -502,6 +506,14 @@ int main(int argc, char **argv)
 		write_desc(d);
 		b.frames(2);
 		prev = check(b, "1080p, 960x540 ui x2 + 640x360 video", lfb, 1, hw, hh, &prev);
+
+		// 10. the same UI alone: every line and column twice, the frame
+		//     ABI 1.0's rotate-xor checksum gave as 00000000 on the board
+		d.seq = 14;
+		v.enable = 0;
+		write_desc(d);
+		b.frames(2);
+		prev = check(b, "1080p, 960x540 ui x2 alone", lfb, 1, hw, hh, &prev);
 	}
 
 	printf("%s: %d failing scenario(s), %llu memory and %llu pixel clocks, at most %d read beats in flight\n",
