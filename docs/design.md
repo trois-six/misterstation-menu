@@ -4,7 +4,7 @@ title: Compositor menu core design
 description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, how it is verified, what the first design taught on the board, the second design's board test, and the answers to the FPGA study's open questions."
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-15T11:20:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-15T11:25:00Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
@@ -109,9 +109,10 @@ at any mode up to the line memories' limits.
   off and no table is in use (the menu's noise, as on the official menu),
   else the table's colour (black by default). Output at stage 31; the
   syncs are delayed alike.
-* A checksum of each composed frame (`h = rotl(h, 1) ^ rgb` over the
-  active pixels) goes to the status block: neither `ascal`'s buffer nor
-  Main's screenshots hold the composed picture any more.
+* A checksum of each composed frame (zlib's CRC-32 of the active pixels
+  as R, G, B bytes, 24 bits per pixel clock) goes to the status block:
+  neither `ascal`'s buffer nor Main's screenshots hold the composed
+  picture any more.
 
 ## Memory side (`clk_mem`)
 
@@ -203,21 +204,25 @@ See section 6 for the build's figures. Line memories: UI and background
 # 6. Verification and build
 
 * **Reference model** (`model/`): C, integer only; `make -C model test`
-  checks the identities the design relies on. Passes.
+  checks the identities the design relies on, and that the frame checksum
+  is zlib's CRC-32 and does not cancel on repeated lines or columns
+  (where 1.0's rotate-xor gave 0). Passes.
 * **Verilator testbench** (`make -C sim`): the compositor with its two
   clocks (133.33 MHz memory, 148.5 or 74.25 MHz pixel clock) fed CEA
   1080p / 720p timings and a synthetic "scaler picture", a DDR model with
   random wait states, latency and gaps; every output pixel of a frame is
-  compared with the model, plus the status block and the frame checksum.
-  Nine scenarios: default (Main's 640x360 console x3), Main's
+  compared with the model, plus the status block and the frame checksum
+  (bit-exact with the model's, never 0).
+  Ten scenarios: default (Main's 640x360 console x3), Main's
   framebuffer off (the scaler's picture as base), all layers (UI straight
   alpha 200, I420 160x120 to 400x300 BT.601 centre-sited, RGB565
   background x4, colour), video above a premultiplied UI with odd strides
   and bases, 1.5x video downscale, ARGB1555 background with R/B swap and
   negative offsets, a torn table, a guard mismatch, a switch to 720p with
   an RGB565 framebuffer and a 2x video, 1080p ARGB 1:1 with a 720p video
-  full screen (no underrun allowed), and a 960x540 UI x2 with a 640x360
-  video. **All pass with 0 mismatching pixels.**
+  full screen (no underrun allowed), a 960x540 UI x2 with a 640x360
+  video, and the same UI alone (every line and column twice: 1.0's
+  checksum was 0 there). **All pass with 0 mismatching pixels.**
 * **DDR stress** (`MST_BUSY`, `MST_GAP`, `MST_LAT`), the 1:1 1080p UI +
   720p video case: no underrun up to 50 % wait states, 25 % read gaps and
   300 clocks (2.3 us) of latency; with 400 clocks the 3-burst limit no
@@ -241,14 +246,19 @@ Quartus Prime Lite 17.0.2, `quartus_sh --flow compile menu`, fitter seed 1
 
 | | Whole core | Compositor |
 |---|---|---|
-| ALMs | 10,381 / 41,910 (25 %) | about 3,200 |
+| ALMs | 10,362 / 41,910 (25 %) | about 3,200 |
 | M10K blocks | 170 / 553 (31 %) | 112 |
 | DSP blocks | 61 / 112 (54 %) | 28 |
-| Registers | 17,450 | |
+| Registers | 17,448 | |
 
-Timing, slow 1100 mV 100 C model, all clocks met: worst setup slack
-+0.185 ns on the HDMI clock (148.5 MHz), +0.442 ns on `clk_mem`, hold
-+0.214 ns. The path that decides between seeds is `ascal`'s polyphase
+Timing, slow 1100 mV 100 C model, all clocks met (build of the CRC-32
+checksum, ABI 1.1, 2026-11-15): worst setup slack +0.357 ns on the HDMI
+clock (148.5 MHz; +0.185 ns before the CRC-32), +0.361 ns on `clk_mem`
+(133.33 MHz; +0.442 ns before), +1.466 ns on the 100 MHz `ascal` clock,
++3.755 ns on the HPS clock; worst hold +0.237 ns, recovery +4.382 ns,
+removal +0.916 ns. The 24-bit-per-clock CRC-32 is a few XOR levels
+between two registers and costs no measurable area; the slack moves
+with the placement, not with it. The path that decides between seeds is `ascal`'s polyphase
 output (framework code at the 1080p HDMI clock): seed 2 missed it by
 0.32 ns, seed 1 meets it. The compositor's own paths meet with margin
 after pipelining (blend in five stages, registered job selection and
@@ -364,7 +374,11 @@ Found on the way:
   lines XORs to zero. A background scaled 4x vertically, or a 960x540
   frame upscaled 2x, checksums to `00000000` (the model agrees, so
   `verify` still prints MATCH, but proves nothing there). The checksum
-  needs a position-dependent term (line number, or a CRC).
+  needs a position-dependent term (line number, or a CRC). **Fixed**
+  (ABI 1.1): the core and the model compute zlib's CRC-32 of the frame
+  as RGB24, which repeated lines or columns do not cancel; `mstctl
+  verify` refuses a core of another ABI version. To re-run step 5 on the
+  board with the rebuilt core.
 * **The status block survives the official menu**: after `load_core
   menu.rbf` the magic and version stay in DDR and the frame counter
   freezes; detection must require a moving frame counter (section 11

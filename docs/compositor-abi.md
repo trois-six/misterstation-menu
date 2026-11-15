@@ -4,7 +4,7 @@ title: Compositor descriptor ABI
 description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.1), the status block the core writes back, and the exact pixel formulas of every layer."
 tags: [abi, compositor, descriptor, mister, fpga, video, yuv]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-15T14:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-15T11:10:00Z }
 sources:
   - { id: rtl, resource: ../rtl/mst/mst_compositor.sv, title: "Compositor RTL (descriptor parsing, fetcher, blending)" }
   - { id: model, resource: ../model/mst_ref.c, title: "Bit-exact reference model" }
