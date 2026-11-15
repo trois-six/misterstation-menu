@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
- * MiSTerStation menu core: compositor descriptor ABI, version 1.0.
+ * MiSTerStation menu core: compositor descriptor ABI, version 1.1.
  *
  * The descriptor table is 256 bytes at physical address MST_DESC_ADDR,
  * little-endian 32-bit fields. The core reads it once per frame during its
@@ -27,7 +27,7 @@
 
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
-#define MST_VERSION        0x00010000u   /* major 1, minor 0 */
+#define MST_VERSION        0x00010001u   /* major 1, minor 1 (1.1: CRC-32 checksum) */
 
 /* header */
 #define MST_OFF_MAGIC      0x000
@@ -104,7 +104,7 @@ enum mst_rgb_fmt {
 #define MST_S_UNDERRUNS    0x14   /* lines shown before their data arrived */
 #define MST_S_OUT_SIZE     0x18   /* output width | height << 16 */
 #define MST_S_LFB_SIZE     0x1C   /* Main's framebuffer width | height << 16 */
-#define MST_S_CHECKSUM     0x20   /* checksum of the last composed frame */
+#define MST_S_CHECKSUM     0x20   /* CRC-32 of the last composed frame (mst_frame_checksum) */
 
 #define MST_ST_DESC_ACTIVE (1u << 0)
 #define MST_ST_FB_SHOWN    (1u << 1)

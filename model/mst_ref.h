@@ -12,6 +12,7 @@
 #ifndef MST_REF_H
 #define MST_REF_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "mst_abi.h"
 
@@ -122,8 +123,14 @@ void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, st
 /* Draw the frame: rgb gets out_w * out_h * 3 bytes. */
 void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, uint8_t *rgb);
 
-/* The core's checksum of a composed frame (status block): h = rotl(h, 1)
- * ^ 0x00RRGGBB over the pixels in raster order, starting from 0. */
+/* CRC-32 of zlib / IEEE 802.3 (reflected, polynomial 0xEDB88320, initial
+ * and final value inverted): mst_crc32(0, p, n) = zlib's crc32(0, p, n),
+ * and calls chain as zlib's do. */
+uint32_t mst_crc32(uint32_t crc, const uint8_t *p, size_t n);
+
+/* The core's checksum of a composed frame (status block, ABI 1.1): the
+ * CRC-32 of its pixels in raster order as the bytes R, G, B (the frame
+ * as packed RGB24, w * h * 3 bytes). */
 uint32_t mst_frame_checksum(const uint8_t *rgb, uint32_t w, uint32_t h);
 
 #ifdef __cplusplus

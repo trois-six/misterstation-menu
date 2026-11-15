@@ -88,7 +88,7 @@ module mst_compositor #(
 localparam [31:0] MAGIC      = 32'h4354534D; // "MSTC"
 localparam [31:0] ST_MAGIC   = 32'h5354534D; // "MSTS"
 localparam [15:0] VER_MAJOR  = 16'd1;
-localparam [31:0] VERSION    = 32'h00010000;
+localparam [31:0] VERSION    = 32'h00010001;   // 1.1: CRC-32 frame checksum
 localparam [28:0] DESC_W     = DESC_ADDR[31:3];
 localparam [28:0] STAT_W     = DESC_W + 29'd32;   // DESC_ADDR + 0x100
 localparam        BURST      = 64;
@@ -108,7 +108,7 @@ wire [11:0] hc_n = i_de ? (de0 ? hc + 1'd1 : 12'd0) : 12'd0;
 reg [11:0] yl = 0;                 // line index of the current / next line
 reg [11:0] W_px = 0, H_px = 0;     // measured active size
 reg        ld_t = 0, fr_t = 0;     // toggles: line done, vertical sync
-reg [31:0] chk = 0, chk_frame = 0; // checksum of the composed frame (see the end)
+reg [31:0] chk = '1, chk_frame = 0; // checksum of the composed frame (see the end)
 reg        chk_t = 0, chk_ovs = 0;
 reg  [3:0] ld_cnt = 0;
 
@@ -1300,14 +1300,30 @@ always @(posedge clk_px) begin
 end
 
 // checksum of each composed frame (before the OSD), for tests on the board:
-// h = rotl(h, 1) ^ rgb over the active pixels in raster order, latched at
-// the vertical sync
+// the CRC-32 of zlib / IEEE 802.3 (reflected, polynomial 0xEDB88320, from
+// all ones, inverted at the end) of its active pixels in raster order, as
+// the bytes R, G, B, latched at the vertical sync. Unlike a rotate-xor, a
+// CRC does not cancel on repeated lines or columns.
+function [31:0] crc32_rgb;
+	input [31:0] c;
+	input [23:0] rgb;
+	integer i;
+	reg [31:0] t;
+	begin
+		t = c;
+		// R, then G, then B, each from its least significant bit
+		for(i = 0; i < 24; i = i + 1)
+			t = {1'b0, t[31:1]} ^ ((t[0] ^ rgb[16 - (i / 8) * 8 + i % 8]) ? 32'hEDB88320 : 32'd0);
+		crc32_rgb = t;
+	end
+endfunction
+
 always @(posedge clk_px) begin
 	chk_ovs <= o_vs;
-	if(o_de) chk <= {chk[30:0], chk[31]} ^ {8'd0, o_rgb};
+	if(o_de) chk <= crc32_rgb(chk, o_rgb);
 	if(!chk_ovs && o_vs) begin
-		chk_frame <= chk;
-		chk       <= 0;
+		chk_frame <= ~chk;
+		chk       <= 32'hFFFFFFFF;
 		chk_t     <= ~chk_t;
 	end
 end
