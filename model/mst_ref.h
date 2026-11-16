@@ -55,6 +55,11 @@ void mst_scale_nearest(uint32_t src_n, uint32_t dst_n, uint32_t *step, int32_t *
 
 /* ---- descriptor ------------------------------------------------------ */
 
+/* internal format of a UI layer that follows Main's 8 bpp framebuffer:
+ * 8-bit indices into the 256 0x00RRGGBB entries 4 KiB below it (never
+ * from a table, whose FMT has 3 bits) */
+#define MST_FMT_LFB_PAL8   8u
+
 struct mst_rgb_layer {
 	int enable, follow_lfb, swap_rb;
 	unsigned fmt, opacity;

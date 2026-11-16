@@ -244,10 +244,12 @@ void mst_desc_unpack(const uint8_t in[MST_DESC_SIZE], struct mst_desc *d)
 
 static int lfb_fmt32(unsigned fmt) { return (fmt & 7) == 6; }
 static int lfb_fmt16(unsigned fmt) { return (fmt & 7) == 4; }
+static int lfb_fmt8(unsigned fmt) { return (fmt & 7) == 3; }
 
 static int lfb_ok(const struct mst_lfb *l)
 {
-	return l->en && (lfb_fmt32(l->fmt) || lfb_fmt16(l->fmt)) && (l->width & 0xFFF) && (l->height & 0xFFF);
+	return l->en && (lfb_fmt32(l->fmt) || lfb_fmt16(l->fmt) || lfb_fmt8(l->fmt)) && (l->width & 0xFFF) &&
+	       (l->height & 0xFFF);
 }
 
 /* the core's default placement: Main's window, nearest, step = src/dst */
@@ -272,6 +274,8 @@ static void lfb_follow(const struct mst_lfb *s, struct mst_rgb_layer *l)
 	l->swap_rb = !((s->fmt >> 4) & 1);
 	if (lfb_fmt16(s->fmt))
 		l->fmt = ((s->fmt >> 3) & 1) ? MST_FMT_ARGB1555 : MST_FMT_RGB565;
+	else if (lfb_fmt8(s->fmt))
+		l->fmt = MST_FMT_LFB_PAL8;
 	else if (l->fmt > 2)
 		l->fmt = MST_FMT_XRGB8888;
 }
@@ -393,9 +397,20 @@ static void rgb_pixel(const struct mst_frame *f, const struct mst_rgb_layer *l, 
 	uint32_t ax = l->offs_x + (x - l->dst_x) * l->step_x;
 	uint32_t line = mst_nearest_index((int32_t)ay, l->src_h);
 	uint32_t idx = mst_nearest_index((int32_t)ax, l->src_w);
-	uint32_t addr = l->base + line * l->stride + idx * (b32 ? 4 : 2);
-	uint32_t p = f->rd(f->ctx, addr) | (uint32_t)f->rd(f->ctx, addr + 1) << 8;
+	uint32_t addr, p;
 	uint8_t r = 0, g = 0, b = 0, a = 0;
+
+	if (l->fmt == MST_FMT_LFB_PAL8) {
+		/* the palette entry, as the scaler shows it: opaque, no swap */
+		uint32_t e = l->base - 4096 + 4 * f->rd(f->ctx, l->base + line * l->stride + idx);
+		px[0] = f->rd(f->ctx, e + 2);
+		px[1] = f->rd(f->ctx, e + 1);
+		px[2] = f->rd(f->ctx, e);
+		px[3] = 255;
+		return;
+	}
+	addr = l->base + line * l->stride + idx * (b32 ? 4 : 2);
+	p = f->rd(f->ctx, addr) | (uint32_t)f->rd(f->ctx, addr + 1) << 8;
 
 	if (b32)
 		p |= (uint32_t)f->rd(f->ctx, addr + 2) << 16 | (uint32_t)f->rd(f->ctx, addr + 3) << 24;

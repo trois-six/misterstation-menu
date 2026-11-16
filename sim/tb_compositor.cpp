@@ -786,6 +786,27 @@ int main(int argc, char **argv)
 		run_frames(b, 3);
 		prev = check(b, "640x480, checksum of the frame", lfb, 1, hw, hh, &prev);
 
+		// 26. Main's 8 bpp framebuffer (fb_cmd format 8), 320x240 x2, its
+		//     palette 4 KiB below it, without a table: shown as the
+		//     official menu's scaler shows it
+		lfb.fmt = 0x13; lfb.width = 320; lfb.height = 240; lfb.stride = 320;
+		b.set_lfb(lfb, 1);
+		fill_random(LFB - 4096, 4096 + 320 * 240);
+		d.seq += 2;
+		d.flags = 0;
+		write_desc(d);
+		run_frames(b, 2);
+		prev = check(b, "8 bpp framebuffer, enable cleared", lfb, 1, hw, hh, &prev);
+
+		// 27. the same framebuffer followed by the UI layer of a table,
+		//     over the video, and a new palette
+		fill_random(LFB - 4096, 4096);
+		d.seq += 2;
+		d.flags = MST_FLAG_ENABLE;
+		d.ui.opacity = 200;
+		write_desc(d);
+		run_frames(b, 2);
+		prev = check(b, "8 bpp framebuffer followed by the ui", lfb, 1, hw, hh, &prev);
 	}
 
 	if (b.reads_out) {

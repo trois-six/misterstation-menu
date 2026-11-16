@@ -14,11 +14,17 @@
 //
 // Formats (fmt): 0 XRGB8888, 1 ARGB8888, 2 ARGB8888 premultiplied,
 // 3 RGB565, 4 ARGB1555. swap = 0: red in the high bits (0xAARRGGBB,
-// RRRRRGGGGGGBBBBB); swap = 1: red and blue exchanged.
+// RRRRRGGGGGGBBBBB); swap = 1: red and blue exchanged. With PAL (the UI
+// layer), pal = 1 selects 8-bit indices into a 256-entry palette of
+// 0x00RRGGBB (Main's 8 bpp framebuffer, as the scaler shows it: opaque,
+// no swap), written two entries per word as the Template's sys_top
+// loads it into ascal.
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
-module mst_rgb_layer
+module mst_rgb_layer #(
+	parameter PAL = 0
+)
 (
 	input             clk,        // pixel clock
 	input             wclk,       // memory side clock
@@ -29,8 +35,15 @@ module mst_rgb_layer
 	input       [9:0] wword,
 	input      [63:0] wdata,
 
+	// palette write port (wclk, PAL only): entries 2 * pwaddr (bits 23:0)
+	// and 2 * pwaddr + 1 (bits 47:24)
+	input             pwe,
+	input       [6:0] pwaddr,
+	input      [47:0] pwdata,
+
 	// configuration (static during a frame)
 	input       [2:0] fmt,
+	input             pal,
 	input             swap,
 	input      [11:0] src_w,
 	input      [11:0] dst_x,
@@ -41,7 +54,7 @@ module mst_rgb_layer
 	// per line (valid from hc == 0)
 	input             line_ok,    // layer enabled, line inside the layer, slot ready
 	input       [1:0] slot,
-	input       [1:0] poff,       // pixel offset of the line start in its first word
+	input       [2:0] poff,       // pixel offset of the line start in its first word
 
 	// pixel position (stage 0) and the next one
 	input      [11:0] hc,
@@ -54,9 +67,10 @@ module mst_rgb_layer
 	output reg  [7:0] o_a
 );
 
-localparam RGB_LAT = 6;
+// RGB_LAT = 7
 
-wire bpp32 = ~fmt[2] & ~(fmt[1] & fmt[0]); // 0, 1, 2
+wire pal8  = (PAL != 0) && pal;
+wire bpp32 = ~pal8 & ~fmt[2] & ~(fmt[1] & fmt[0]); // 0, 1, 2
 
 // stage 0: horizontal DDA (the comparisons with hc are registered from hc_n)
 reg         first = 0, inx = 0;
@@ -89,14 +103,14 @@ always @(posedge clk) begin
 end
 
 // stage 2: word address
-wire [12:0] pix2 = {1'b0, idx1} + {11'd0, poff};
+wire [12:0] pix2 = {1'b0, idx1} + {10'd0, poff};
 reg        in2;
-reg  [1:0] sub2;
+reg  [2:0] sub2;
 reg [11:0] raddr;
 always @(posedge clk) begin
 	in2  <= in1;
-	sub2 <= bpp32 ? {1'b0, pix2[0]} : pix2[1:0];
-	raddr <= {slot, bpp32 ? pix2[10:1] : pix2[11:2]};
+	sub2 <= pal8 ? pix2[2:0] : bpp32 ? {2'b00, pix2[0]} : {1'b0, pix2[1:0]};
+	raddr <= {slot, pal8 ? pix2[12:3] : bpp32 ? pix2[10:1] : pix2[11:2]};
 end
 
 wire [63:0] q;
@@ -112,7 +126,7 @@ mst_ram #(.AW(12), .DW(64)) ram
 
 // stage 3: q valid; select the pixel
 reg        in3;
-reg  [1:0] sub3;
+reg  [2:0] sub3;
 always @(posedge clk) begin
 	in3  <= in2;
 	sub3 <= sub2;
@@ -122,8 +136,9 @@ reg [31:0] px4;
 reg        in4;
 always @(posedge clk) begin
 	in4 <= in3;
-	if(bpp32) px4 <= sub3[0] ? q[63:32] : q[31:0];
-	else case(sub3)
+	if(pal8) px4 <= {24'd0, q[{sub3, 3'b000} +: 8]};
+	else if(bpp32) px4 <= sub3[0] ? q[63:32] : q[31:0];
+	else case(sub3[1:0])
 		2'd0: px4 <= {16'd0, q[15:0]};
 		2'd1: px4 <= {16'd0, q[31:16]};
 		2'd2: px4 <= {16'd0, q[47:32]};
@@ -131,35 +146,63 @@ always @(posedge clk) begin
 	endcase
 end
 
-// stage 4: decode
+// stage 4: the palette entry of an 8-bit pixel (read in stage 4, valid in
+// stage 5), the other formats wait a clock
+reg [31:0] px5;
+reg        in5, lsb5;
+always @(posedge clk) begin
+	in5  <= in4;
+	px5  <= px4;
+	lsb5 <= px4[0];
+end
+
+wire [47:0] pq;
+generate if(PAL) begin : palette
+	mst_ram #(.AW(7), .DW(48)) pram
+	(
+		.wclk(wclk), .rclk(clk),
+		.we(pwe), .waddr(pwaddr), .wdata(pwdata),
+		.raddr(px4[7:1]), .q(pq)
+	);
+end
+else begin : no_palette
+	assign pq = 48'd0;
+end
+endgenerate
+
+// stage 5: decode
 reg [7:0] r, g, b, a;
 always @(*) begin
 	r = 0; g = 0; b = 0; a = 0;
-	case(fmt)
+	if(pal8) begin
+		{r, g, b} = lsb5 ? pq[47:24] : pq[23:0];
+		a = 8'd255;
+	end
+	else case(fmt)
 		3'd0, 3'd1, 3'd2: begin
-			r = swap ? px4[7:0]   : px4[23:16];
-			g = px4[15:8];
-			b = swap ? px4[23:16] : px4[7:0];
-			a = (fmt == 3'd0) ? 8'd255 : px4[31:24];
+			r = swap ? px5[7:0]   : px5[23:16];
+			g = px5[15:8];
+			b = swap ? px5[23:16] : px5[7:0];
+			a = (fmt == 3'd0) ? 8'd255 : px5[31:24];
 		end
 		3'd3: begin
-			r = swap ? {px4[4:0], px4[4:2]}     : {px4[15:11], px4[15:13]};
-			g = {px4[10:5], px4[10:9]};
-			b = swap ? {px4[15:11], px4[15:13]} : {px4[4:0], px4[4:2]};
+			r = swap ? {px5[4:0], px5[4:2]}     : {px5[15:11], px5[15:13]};
+			g = {px5[10:5], px5[10:9]};
+			b = swap ? {px5[15:11], px5[15:13]} : {px5[4:0], px5[4:2]};
 			a = 8'd255;
 		end
 		3'd4: begin
-			r = swap ? {px4[4:0], px4[4:2]}     : {px4[14:10], px4[14:12]};
-			g = {px4[9:5], px4[9:7]};
-			b = swap ? {px4[14:10], px4[14:12]} : {px4[4:0], px4[4:2]};
-			a = px4[15] ? 8'd255 : 8'd0;
+			r = swap ? {px5[4:0], px5[4:2]}     : {px5[14:10], px5[14:12]};
+			g = {px5[9:5], px5[9:7]};
+			b = swap ? {px5[14:10], px5[14:12]} : {px5[4:0], px5[4:2]};
+			a = px5[15] ? 8'd255 : 8'd0;
 		end
 		default: ;
 	endcase
 end
 
 always @(posedge clk) begin
-	if(in4) begin
+	if(in5) begin
 		o_r <= r;
 		o_g <= g;
 		o_b <= b;

@@ -189,10 +189,12 @@ wire [11:0] s_hmax   = lfb_s[35:24];
 wire [11:0] s_vmin   = lfb_s[23:12];
 wire [11:0] s_vmax   = lfb_s[11:0];
 
-// LFB_FMT: [2:0] 110 = 32 bpp, 100 = 16 bpp ([3] 1555), [4] 1 = 0xRRGGBB order
+// LFB_FMT: [2:0] 110 = 32 bpp, 100 = 16 bpp ([3] 1555), 011 = 8 bpp
+// (palette at LFB_BASE - 4096), [4] 1 = 0xRRGGBB order
 wire        s_fmt32  = (s_fmt[2:0] == 3'b110);
 wire        s_fmt16  = (s_fmt[2:0] == 3'b100);
-wire        s_fmt_ok = s_en && (s_fmt32 || s_fmt16) && s_w && s_h;
+wire        s_fmt8   = (s_fmt[2:0] == 3'b011);
+wire        s_fmt_ok = s_en && (s_fmt32 || s_fmt16 || s_fmt8) && s_w && s_h;
 
 ////////////////////////////  configuration  ////////////////////////////
 
@@ -206,6 +208,7 @@ reg        cl_en[0:1];
 reg  [2:0] cl_fmt[0:1];
 reg        cl_swap[0:1];
 reg        cl_follow[0:1];
+reg        cl_pal = 0;     // the UI shows Main's 8 bpp framebuffer through its palette
 reg  [7:0] cl_op[0:1];
 reg [31:0] cl_base[0:1];
 reg [15:0] cl_stride[0:1];
@@ -320,7 +323,7 @@ mst_div #(.NW(28), .DW(12)) div
 
 ////////////////////////////  fetcher / control  ////////////////////////////
 
-localparam K_LINE = 2'd0, K_DESC = 2'd1, K_SEQ = 2'd2;
+localparam K_LINE = 2'd0, K_DESC = 2'd1, K_SEQ = 2'd2, K_PAL = 2'd3;
 
 // read FIFO: one entry per burst in flight
 reg  [1:0] ff_kind[0:7];
@@ -367,7 +370,7 @@ function [2:0] find;
 endfunction
 
 // per-slot offsets of the line start in its first word
-reg  [1:0] m_ui[0:3], m_bg[0:3];
+reg  [2:0] m_ui[0:3], m_bg[0:3];
 reg  [2:0] m_y[0:3], m_u[0:3], m_v[0:3];
 
 // fetch side: line P and its vertical DDAs
@@ -419,6 +422,12 @@ always @(posedge clk) begin
 	d_cb   <= f_cb[1:0];
 end
 
+// palette writes
+reg        pal_we = 0;
+reg  [6:0] pal_wa;
+reg [47:0] pal_wd;
+reg        pal_i;
+
 // line memory writes
 reg        wr_en = 0;
 reg  [2:0] wr_dest;
@@ -443,7 +452,8 @@ reg  [2:0] pub_dly = 0;
 reg        pub_t = 0;
 reg [11:0] b_line = 12'hFFF;
 reg        b_ok_ui = 0, b_ok_bg = 0, b_ok_v = 0, b_ui = 0, b_bg = 0, b_v = 0;
-reg  [1:0] b_su = 0, b_sb = 0, b_yst = 0, b_ysb = 0, b_cst = 0, b_csb = 0, b_pui = 0, b_pbg = 0;
+reg  [1:0] b_su = 0, b_sb = 0, b_yst = 0, b_ysb = 0, b_cst = 0, b_csb = 0;
+reg  [2:0] b_pui = 0, b_pbg = 0;
 reg [17:0] b_pv = 0;
 reg  [7:0] b_fy = 0, b_cfy = 0;
 
@@ -468,7 +478,8 @@ localparam S_WAITVBL = 5'd0,
            S_FISSUE  = 5'd17,
            S_FNEXT   = 5'd18,
            S_DEFAULT = 5'd19,
-           S_FADDR2  = 5'd20;
+           S_FADDR2  = 5'd20,
+           S_PAL     = 5'd21;
 
 reg  [4:0] st = S_WAITVBL;
 reg        fsel_wait;
@@ -569,7 +580,8 @@ always @(*) begin : jobp
 			jp_grp    = j[0] ? G_BG : G_UI;
 			jp_base   = cl_base[j[0]];
 			jp_stride = cl_stride[j[0]];
-			jp_bytes  = cl_b32[j[0]] ? {cl_sw[j[0]], 2'b00} : {1'b0, cl_sw[j[0]], 1'b0};
+			jp_bytes  = (!j[0] && cl_pal) ? {2'b00, cl_sw[0]} :
+			            cl_b32[j[0]] ? {cl_sw[j[0]], 2'b00} : {1'b0, cl_sw[j[0]], 1'b0};
 			jp_maxw   = 11'd1024;
 		end
 		3'd2, 3'd3: begin
@@ -670,6 +682,7 @@ always @(posedge clk) begin : ctl
 
 	desc_we   <= 0;
 	wr_en     <= 0;
+	pal_we    <= 0;
 	div_start <= 0;
 
 	//////// data path: read data into line slots / descriptor
@@ -687,7 +700,13 @@ always @(posedge clk) begin : ctl
 				desc_wa <= ff_word[ff_r][4:0];
 				desc_wd <= ddr_dout;
 			end
-			default: seq2 <= ddr_dout[31:0];
+			K_SEQ: seq2 <= ddr_dout[31:0];
+			default: begin
+				// two 0x00RRGGBB palette entries per word
+				pal_we <= 1;
+				pal_wa <= ff_word[ff_r][6:0];
+				pal_wd <= {ddr_dout[55:32], ddr_dout[23:0]};
+			end
 		endcase
 		ff_word[ff_r]  <= ff_word[ff_r] + 1'd1;
 		ff_beats[ff_r] <= ff_beats[ff_r] - 1'd1;
@@ -818,6 +837,7 @@ always @(posedge clk) begin : ctl
 
 				// RGB layers: UI at word 4, background at word 12
 				6'd5, 6'd13: begin
+					if(!li) cl_pal <= 0;
 					cl_en[li]     <= lo[0];
 					cl_follow[li] <= lo[1] & ~li;
 					cl_fmt[li]    <= lo[6:4];
@@ -899,7 +919,8 @@ always @(posedge clk) begin : ctl
 				cl_sw[0]     <= s_w;
 				cl_sh[0]     <= s_h;
 				cl_swap[0]   <= ~s_fmt[4];
-				cl_fmt[0]    <= s_fmt16 ? (s_fmt[3] ? 3'd4 : 3'd3) : (cl_fmt[0] > 3'd2 ? 3'd0 : cl_fmt[0]);
+				cl_pal       <= s_fmt8;
+				cl_fmt[0]    <= s_fmt16 ? (s_fmt[3] ? 3'd4 : 3'd3) : (s_fmt8 || cl_fmt[0] > 3'd2) ? 3'd0 : cl_fmt[0];
 				if(!s_fmt_ok) cl_en[0] <= 0;
 				if(!cl_dw[0] || !cl_dh[0]) begin
 					cl_dx[0] <= s_hmin;
@@ -980,6 +1001,7 @@ always @(posedge clk) begin : ctl
 			cl_sw[0]     <= s_w;
 			cl_sh[0]     <= s_h;
 			cl_swap[0]   <= ~s_fmt[4];
+			cl_pal       <= s_fmt8;
 			cl_fmt[0]    <= s_fmt16 ? (s_fmt[3] ? 3'd4 : 3'd3) : 3'd0;
 			cl_dx[0]     <= s_hmin;
 			cl_dy[0]     <= s_vmin;
@@ -1060,7 +1082,27 @@ always @(posedge clk) begin : ctl
 			else if(!ddr_busy) begin
 				ddr_we <= 0;
 				stat_i <= stat_i + 1'd1;
-				if(stat_i == 3'd4) st <= S_FWAIT;
+				pal_i  <= 0;
+				if(stat_i == 3'd4) st <= S_PAL;
+			end
+
+		// the palette of Main's 8 bpp framebuffer, 4 KiB below it (as the
+		// Template's sys_top loads it into ascal): 128 words, before the
+		// lines, so it lands before line 0
+		S_PAL:
+			if(!(cl_en[0] && cl_pal)) st <= S_FWAIT;
+			else if(!ddr_rd) begin
+				ddr_addr  <= s_base[31:3] - 29'd512 + {22'd0, pal_i, 6'd0};
+				ddr_burst <= 8'd64;
+				ddr_rd    <= 1;
+			end
+			else if(!ddr_busy) begin
+				ddr_rd <= 0;
+				ff_kind[ff_w] <= K_PAL; ff_dest[ff_w] <= 0; ff_grp[ff_w] <= 0; ff_slot[ff_w] <= 0; ff_word[ff_w] <= {3'd0, pal_i, 6'd0}; ff_beats[ff_w] <= 7'd64;
+				ff_w  <= ff_w + 1'd1;
+				push  = 1;
+				pal_i <= 1;
+				if(pal_i) st <= S_FWAIT;
 			end
 
 		//////// line fetching
@@ -1137,8 +1179,8 @@ always @(posedge clk) begin : ctl
 			j_left <= (nw > {1'b0, j_maxw}) ? j_maxw : nw[10:0];
 			j_word <= 0;
 			case(j_dest)
-				3'd0: m_ui[j_slot] <= cl_b32[0] ? {1'b0, a[2]} : a[2:1];
-				3'd1: m_bg[j_slot] <= cl_b32[1] ? {1'b0, a[2]} : a[2:1];
+				3'd0: m_ui[j_slot] <= cl_pal ? a[2:0] : cl_b32[0] ? {2'b00, a[2]} : {1'b0, a[2:1]};
+				3'd1: m_bg[j_slot] <= cl_b32[1] ? {2'b00, a[2]} : {1'b0, a[2:1]};
 				3'd2: m_y[j_slot] <= a[2:0];
 				3'd3: m_u[j_slot] <= a[2:0];
 				default: m_v[j_slot] <= a[2:0];
@@ -1250,14 +1292,15 @@ end
 reg  [2:0] pub_s = 0;
 reg [11:0] p_line = 12'hFFF;
 reg        p_ok_ui = 0, p_ok_bg = 0, p_ok_v = 0, p_ui = 0, p_bg = 0, p_v = 0;
-reg  [1:0] p_su = 0, p_sb = 0, p_yst = 0, p_ysb = 0, p_cst = 0, p_csb = 0, p_pui = 0, p_pbg = 0;
+reg  [1:0] p_su = 0, p_sb = 0, p_yst = 0, p_ysb = 0, p_cst = 0, p_csb = 0;
+reg  [2:0] p_pui = 0, p_pbg = 0;
 reg [17:0] p_pv = 0;
 reg  [7:0] p_fy = 0, p_cfy = 0;
 
 reg        ln_ui = 0, ln_bg = 0, ln_v = 0;
 reg  [1:0] ln_su = 0, ln_sb = 0;
 reg  [1:0] ln_ys_t = 0, ln_ys_b = 0, ln_cs_t = 0, ln_cs_b = 0;
-reg  [1:0] ln_pui = 0, ln_pbg = 0;
+reg  [2:0] ln_pui = 0, ln_pbg = 0;
 reg  [2:0] ln_pv[0:5];
 reg  [7:0] ln_fy = 0, ln_cfy = 0;
 
@@ -1306,11 +1349,12 @@ wire [7:0] bg_r, bg_g, bg_b, bg_a;
 wire [7:0] v_r, v_g, v_b;
 wire       v_in;
 
-mst_rgb_layer layer_ui
+mst_rgb_layer #(.PAL(1)) layer_ui
 (
 	.clk(clk_px), .wclk(clk),
 	.we(wr_en && wr_dest == 3'd0), .wslot(wr_slot), .wword(wr_word), .wdata(wr_data),
-	.fmt(cl_fmt[0]), .swap(cl_swap[0]), .src_w(cl_sw[0]),
+	.pwe(pal_we), .pwaddr(pal_wa), .pwdata(pal_wd),
+	.fmt(cl_fmt[0]), .pal(cl_pal), .swap(cl_swap[0]), .src_w(cl_sw[0]),
 	.dst_x(cl_dx[0]), .dst_xe(cl_dxe[0]), .offs_x(cl_ox[0]), .step_x(cl_sx[0]),
 	.line_ok(ln_ui), .slot(ln_su), .poff(ln_pui),
 	.hc(hc), .hc_n(hc_n),
@@ -1321,7 +1365,8 @@ mst_rgb_layer layer_bg
 (
 	.clk(clk_px), .wclk(clk),
 	.we(wr_en && wr_dest == 3'd1), .wslot(wr_slot), .wword(wr_word), .wdata(wr_data),
-	.fmt(cl_fmt[1]), .swap(cl_swap[1]), .src_w(cl_sw[1]),
+	.pwe(1'b0), .pwaddr(7'd0), .pwdata(48'd0),
+	.fmt(cl_fmt[1]), .pal(1'b0), .swap(cl_swap[1]), .src_w(cl_sw[1]),
 	.dst_x(cl_dx[1]), .dst_xe(cl_dxe[1]), .offs_x(cl_ox[1]), .step_x(cl_sx[1]),
 	.line_ok(ln_bg), .slot(ln_sb), .poff(ln_pbg),
 	.hc(hc), .hc_n(hc_n),
@@ -1352,19 +1397,19 @@ mst_yuv_layer layer_v
 
 ////////////////////////////  blending  ////////////////////////////
 
-// align: RGB layers come out at stage 6, the video at stage 15, ascal's
+// align: RGB layers come out at stage 7, the video at stage 15, ascal's
 // pixel is at stage 0; blending starts at stage 15 (5 stages per blend).
-reg [31:0] ui_d[0:18];  // ui_d[i] = stage 7 + i
-reg [31:0] bg_d[0:8];   // bg_d[i] = stage 7 + i
+reg [31:0] ui_d[0:17];  // ui_d[i] = stage 8 + i
+reg [31:0] bg_d[0:7];   // bg_d[i] = stage 8 + i
 reg [24:0] v_d[0:9];    // v_d[i]  = stage 16 + i
 reg [23:0] rgb_d[0:14]; // rgb_d[i] = stage 1 + i
 
 always @(posedge clk_px) begin : align
 	integer i;
 	ui_d[0] <= {ui_a, ui_r, ui_g, ui_b};
-	for(i = 1; i < 19; i = i + 1) ui_d[i] <= ui_d[i-1];
+	for(i = 1; i < 18; i = i + 1) ui_d[i] <= ui_d[i-1];
 	bg_d[0] <= {bg_a, bg_r, bg_g, bg_b};
-	for(i = 1; i < 9; i = i + 1) bg_d[i] <= bg_d[i-1];
+	for(i = 1; i < 8; i = i + 1) bg_d[i] <= bg_d[i-1];
 	v_d[0] <= {v_in, v_r, v_g, v_b};
 	for(i = 1; i < 10; i = i + 1) v_d[i] <= v_d[i-1];
 	rgb_d[0] <= rgb0;
@@ -1372,7 +1417,7 @@ always @(posedge clk_px) begin : align
 end
 
 // stage 15 inputs
-wire [31:0] bg14  = bg_d[8];
+wire [31:0] bg14  = bg_d[7];
 wire [23:0] base14 = cf_noise ? rgb_d[14] : cf_bg;   // stage 15
 
 wire [7:0] m1_r, m1_g, m1_b;   // stage 20
@@ -1386,7 +1431,7 @@ mst_blend blend_bg
 );
 
 // stage 20: lower of video / UI
-wire [31:0] ui17 = ui_d[13];
+wire [31:0] ui17 = ui_d[12];
 wire [24:0] v17  = v_d[4];
 wire [31:0] lo17 = cf_vabove ? ui17 : {{8{v17[24]}}, v17[23:0]};
 wire  [7:0] lo17_op = cf_vabove ? cl_op[0] : cv_op;
@@ -1403,7 +1448,7 @@ mst_blend blend_lo
 );
 
 // stage 25: upper of video / UI
-wire [31:0] ui20 = ui_d[18];
+wire [31:0] ui20 = ui_d[17];
 wire [24:0] v20  = v_d[9];
 wire [31:0] up20 = cf_vabove ? {{8{v20[24]}}, v20[23:0]} : ui20;
 wire  [7:0] up20_op = cf_vabove ? cv_op : cl_op[0];
