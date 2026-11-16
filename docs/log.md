@@ -1,6 +1,9 @@
 # Directory Update Log
 
 ## 2026-11-16
+* **Update**: [Compositor menu core design](design.md): the fixes of the 2026-11-16 review (section 12, with what to test on the board): line slots found by tag (any vertical shrink), one readiness per layer, the DDR clearing's arbiter, 8 bpp framebuffers, `FB_EN` read back, layers bounded to the regions and line bursts spaced, `seq` re-read after the burst, the checksum of the frame that just ended; the benches added, the build and its HDMI timing at 148.5, 185.2 and 209.3 MHz, the board tools' region.
+* **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.2: layers must lie in `0x21801000` - `0x23FFFFFF` (state bits 8 - 10), 8 bpp framebuffers under `FOLLOW_LFB`, the tools' region, a 40-byte status block, per-layer underruns.
+* **Update**: [Following Menu_MiSTer's releases](upstream.md): the merge runs in a temporary worktree (a dry run changes nothing), line endings kept byte for byte.
 * **Creation**: [Following Menu_MiSTer's releases](upstream.md): the fork's history continues upstream's, the weekly workflow (issue per release, pull request on a clean merge), the token, the checks before merging.
 
 ## 2026-11-15

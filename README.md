@@ -16,12 +16,32 @@ with the official core), but its background generator is replaced by a
 * an opacity per layer, all described by a small table in DDR that
   MiSTerStation writes and the core reads once per frame.
 
-The core outputs the composed picture at the HDMI resolution (up to
-1920x1080, 60 Hz) and the Template's scaler shows it.
+The core composes at the HDMI output, after the Template's scaler, in
+HDMI pixels: the scaler keeps showing the menu's small video, and the
+layers are read from DDR by the core itself.
 
-Status: prototype (step 2 of MiSTerStation's FPGA plan). See
-[docs/](docs/index.md): the [descriptor ABI](docs/compositor-abi.md) and the
-[design notes](docs/design.md).
+## Status
+
+* Step 2 of MiSTerStation's FPGA plan, working on the DE10-Nano. The
+  second design passed its board test on 2026-11-15: no lines, the UI
+  identical to the official menu's at 1920x1080 and 960x540, the CRC-32
+  frame checksum matching the model, no underrun, no audio drop.
+* MiSTerStation's side (step 3, its compositor backend) was tested on
+  the board with this core. MiSTerStation now loads the core by itself
+  from `/media/fat/misterstation/misterstation-menu.rbf` when the
+  official menu runs (not tested on the board yet), and renders at
+  1920x1080 by default while the core runs.
+* A weekly workflow follows Menu_MiSTer's releases
+  ([docs/upstream.md](docs/upstream.md)).
+* The fixes of the 2026-11-16 review (ABI 1.2: any vertical shrink, one
+  readiness per layer, layers kept inside their regions, Main's 8 bpp
+  framebuffers, the official menu's DDR clearing, Main's framebuffer
+  read back as on the official menu, the HDMI timing at Main's 185 and
+  209 MHz modes) are built and pass the model tests and simulations,
+  but are **not tested on the board yet** (design notes, section 12).
+
+See [docs/](docs/index.md): the [descriptor ABI](docs/compositor-abi.md)
+and the [design notes](docs/design.md).
 
 ## Layout
 
@@ -31,22 +51,29 @@ Status: prototype (step 2 of MiSTerStation's FPGA plan). See
 | `rtl/mst/` | the compositor |
 | `sys/` | the Template's framework (Menu_MiSTer's copy, `fa83dc1`), with the `MISTER_COMPOSITOR` change |
 | `model/` | bit-exact C reference model and ABI header, shared with MiSTerStation |
-| `sim/` | Verilator testbench comparing the RTL with the model |
+| `sim/` | Verilator testbench comparing the RTL with the model, the DDR arbiter and clearing benches, the scaler's DDR load bench (GHDL) |
 | `.github/workflows/upstream.yml`, `tools/upstream-sync.sh` | weekly check for a new Menu_MiSTer release: an issue, and a pull request when it merges cleanly ([docs/upstream.md](docs/upstream.md)) |
-| `tools/` | board tools: `mstctl` (test layers, status, check of the composed frame against the model), `devmem_bw` (DDR copy bandwidth); `make -C tools` |
+| `tools/` | board tools: `mstctl` (test layers, status, check of the composed frame against the model), `devmem_bw` (DDR copy bandwidth); `make -C tools`. `build.sh` (Quartus build and timing summary), `sta-hdmi.tcl` (HDMI timing at Main's mode clocks) |
 
 ## Building
 
-* Core: Quartus Prime Lite 17.0.2, `quartus_sh --flow compile menu`
-  (`output_files/menu.rbf`).
+* Core: Quartus Prime Lite 17.0.2, `tools/build.sh` (about 8 minutes):
+  `output_files/menu.rbf` and `output_files/menu.timing.txt` (timing
+  summary, HDMI clock at 148.5, 185.2 and 209.3 MHz, the bitstream's
+  MD5).
 * Model checks: `make -C model test`.
-* Simulation: `make -C sim` (Debian package `verilator`), `make -C sim arb`
-  (`iverilog`).
+* Simulation: `make -C sim` (Debian package `verilator`), `make -C sim
+  lint`, `make -C sim arb` (`iverilog`, `verilator`), `make -C sim ascal`
+  (`ghdl`). Each target fails when its bench fails.
+* Board tools: `make -C tools` (`python-zig`).
 
 ## Using it
 
-Copy `menu.rbf` somewhere other than `/media/fat/menu.rbf` and load it
-with `echo load_core <path> > /dev/MiSTer_cmd`; Main treats it as the menu.
+MiSTerStation installs the core as
+`/media/fat/misterstation/misterstation-menu.rbf` and loads it when the
+official menu runs. By hand: copy `menu.rbf` somewhere other than
+`/media/fat/menu.rbf` and load it with
+`echo load_core <path> > /dev/MiSTer_cmd`; Main treats it as the menu.
 Loading `menu.rbf` brings the official core back.
 
 ## Keys (as the official menu)

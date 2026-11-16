@@ -1,10 +1,10 @@
 ---
 type: Architecture
 title: Compositor menu core design
-description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, how it is verified, what the first design taught on the board, the second design's board test, and the answers to the FPGA study's open questions."
+description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review still to test on the board, and the answers to the FPGA study's open questions."
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-15T13:30:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-16T14:37:25Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
@@ -61,8 +61,12 @@ the composed picture.
    goes on to the shadow mask and the OSD in place of `ascal`'s.
 3. `emu` also gets `LFB_EN` and Main's window (`LFB_HMIN..VMAX`).
 
-84 changed lines (75 added, 9 removed) in `sys_top.v` and `emu_ports.vh`, all behind the macro; without
-it `sys` is the Template's.
+4. Command `0x40` (Main's `get_video_info`) reports Main's framebuffer
+   while `LFB_EN` (`FB_EN` set, its format, size, base and stride), as the
+   official menu's `FB_*` registers do; `ascal` still takes `FB_*`.
+
+About 100 changed lines in `sys_top.v` and `emu_ports.vh`, all behind
+the macro; without it `sys` is the Template's.
 
 # 4. Architecture
 
@@ -84,7 +88,7 @@ at any mode up to the line memories' limits.
 | Module | Role |
 |---|---|
 | `mst_compositor` | both sides: timing extraction, events and line-state exchange, descriptor read and status write, configuration, fetcher and DDR read master, blending chain, frame checksum |
-| `mst_rgb_layer` | UI and background pixel path: 4 source-line slots of 1024 x 64 bits, nearest sampling, pixel decoding (latency 6) |
+| `mst_rgb_layer` | UI and background pixel path: 4 source-line slots of 1024 x 64 bits, nearest sampling, pixel decoding, the UI's 8 bpp palette (latency 7) |
 | `mst_yuv_layer` | video pixel path: luma and chroma DDAs, three `mst_bilin_plane`, colour matrix (latency 15) |
 | `mst_bilin_plane` | one 8-bit plane: 4 source-line slots in even / odd word banks, two copies (top / bottom line), bilinear interpolation |
 | `mst_blend` | source over destination with opacity, straight or premultiplied (latency 5) |
@@ -102,8 +106,10 @@ at any mode up to the line memories' limits.
   their slots) and the vertical sync.
 * Before each line starts (detected on the raw `DE`, one clock ahead) it
   takes the line's state, a bundle the memory side sent with a toggle:
-  which layers draw it, their slots and offsets, the vertical fractions.
-  A bundle for another line (late) leaves the line without layers.
+  which layers draw it, whether each layer's lines have landed, their
+  slots and offsets, the vertical fractions. A layer whose lines are late
+  is left out of that line (the others are drawn); a bundle for another
+  line leaves the line without layers.
 * Layers, blending: background over the base, then the lower and upper
   of video / UI. The base is `ascal`'s pixel when Main's framebuffer is
   off and no table is in use (the menu's noise, as on the official menu),
@@ -117,8 +123,10 @@ at any mode up to the line memories' limits.
 ## Memory side (`clk_mem`)
 
 1. On the vertical sync event (the previous frame is displayed), the
-   fetcher drains, reads the 256-byte table (one 32-beat burst) and its
-   `seq` word again (one beat).
+   fetcher drains, reads the 256-byte table (one 32-beat burst) and, once
+   that burst has landed, its `seq` word again (one beat): the second
+   read is executed after the first whatever order the SDRAM controller
+   gives the commands.
 2. It snapshots Main's framebuffer registers (sampled twice about a
    microsecond apart, kept only when equal) and the "framebuffer shown"
    status bit, validates the table (magic, version, sequence lock,
@@ -126,9 +134,17 @@ at any mode up to the line memories' limits.
    default configuration (Main's framebuffer, opaque, Main's window; the
    scaler's picture when the framebuffer is off), or keeps the previous
    one (torn read).
-3. Default placement: two divisions (`step = (src << 16) / dst`).
+3. It checks that every enabled layer of the table lies in the regions
+   (`base` to the end of its last line inside `0x21801000` -
+   `0x23FFFFFF`, a source size): one multiplication and two comparisons
+   per layer and video plane; a layer outside is left out (state bits
+   8 - 10). Default placement: two divisions (`step = (src << 16) / dst`).
 4. It resets the vertical DDAs and slots, writes the status block (five
-   single-beat writes) and starts fetching; the bundle of line 0 is sent
+   single-beat writes; the checksum word waits for the checksum of the
+   frame that just ended, which arrives after the other words at SD
+   pixel clocks), reads the palette of an 8 bpp framebuffer (two 64-beat
+   bursts at `LFB_BASE - 4096`, as `sys_top` does for `ascal`) and
+   starts fetching; the bundle of line 0 is sent
    once line 0 is ready (or after 490 us). All this happens in the
    vertical blank: at 1080p 41 lines (600 us) separate the vertical sync
    from the first active line.
@@ -137,17 +153,29 @@ at any mode up to the line memories' limits.
 
 ## Line fetching
 
-* Every layer keeps source line n in slot n % 4 and fetches it once, even
-  when several output lines show it (upscaling): UI, background, luma,
-  chroma (U and V together). A line already in its slot is not fetched
-  again; a new one waits until its slot is free (no more than 3 lines
-  above the lowest line the display uses).
-* Up to 3 output lines ahead of the display.
+* Every layer has four line slots (UI, background, luma, chroma with U
+  and V together) and fetches each source line once, even when several
+  output lines show it (upscaling). Slots are found by their tag (the
+  source line they hold). A missing line goes into a free slot: one that
+  no output line from the displayed one onwards needs any more (each
+  slot remembers the last output line that needed it). The displayed
+  line holds at most two slots of a group, so the next line always finds
+  room for its two: any vertical scale works.
+* Up to 3 output lines ahead of the display when the source lines are
+  shared (upscaling), one line ahead when each output line needs new
+  ones (a shrink of 2x or more), which a line time covers: the 1080p
+  case of a 1920x1080 video shrunk 4x by 8x reads 187 MB/s.
+* A fetcher behind the display skips the lines already shown; a fetcher
+  waiting for a slot gives the frame up at the vertical sync, so no
+  table can hold it.
 * One 64-bit Avalon read master, bursts of up to 64 beats, **at most 3
   bursts in flight** (`INFLIGHT`): the port is never flooded, whatever
   the other masters do; each burst's destination is queued in an 8-entry
   FIFO, the data lands in order, per-slot counters tell when a line has
   landed.
+* Line bursts are spaced by at least 1.25 clocks per beat: whatever a
+  table asks, the compositor reads at most 853 MB/s (80 % of its
+  port's peak) on average.
 
 ## DDR clearing
 
@@ -155,7 +183,10 @@ The official menu clears `0x24000000` - `0x3FFFFFFF` (one single-beat
 write every 32 clocks) while Main does not show the framebuffer, for cores
 that need clean memory. It is kept on `clk_mem` behind `mst_ddr_arb`: the
 compositor has priority, the clearing gets the port for one write when
-the compositor presents no command.
+the compositor presents no command. The menu's `rtl/ddram.sv` samples a
+new request only in a cycle where `DDRAM_BUSY` is low, so the arbiter
+shows an idle clearing a free port (until the 2026-11-16 fix it held the
+clearing's busy high until it requested: the clearing never wrote).
 
 # 5. Budgets
 
@@ -199,70 +230,129 @@ port 1, propose a value to set from Main or MiSTerStation.
 
 See section 6 for the build's figures. Line memories: UI and background
 4 x 1024 x 64 bits each; luma 2 copies x 2 banks x 4 x 128 x 64; U and V
-2 copies x 2 banks x 4 x 64 x 64 each.
+2 copies x 2 banks x 4 x 64 x 64 each; the UI's palette 128 x 48 bits.
 
 # 6. Verification and build
 
 * **Reference model** (`model/`): C, integer only; `make -C model test`
-  checks the identities the design relies on, and that the frame checksum
+  checks the identities the design relies on, that the frame checksum
   is zlib's CRC-32 and does not cancel on repeated lines or columns
-  (where 1.0's rotate-xor gave 0). Passes.
+  (where 1.0's rotate-xor gave 0), and the regions rule (layers up to
+  the regions' end kept, one byte past it, below them, of no line or
+  column, or a video plane past the end left out; `FOLLOW_LFB` and
+  disabled layers not checked). Passes.
 * **Verilator testbench** (`make -C sim`): the compositor with its two
   clocks (133.33 MHz memory, 148.5 or 74.25 MHz pixel clock) fed CEA
   1080p / 720p timings and a synthetic "scaler picture", a DDR model with
   random wait states, latency and gaps; every output pixel of a frame is
   compared with the model, plus the status block and the frame checksum
   (bit-exact with the model's, never 0).
-  Ten scenarios: default (Main's 640x360 console x3), Main's
-  framebuffer off (the scaler's picture as base), all layers (UI straight
-  alpha 200, I420 160x120 to 400x300 BT.601 centre-sited, RGB565
-  background x4, colour), video above a premultiplied UI with odd strides
-  and bases, 1.5x video downscale, ARGB1555 background with R/B swap and
-  negative offsets, a torn table, a guard mismatch, a switch to 720p with
-  an RGB565 framebuffer and a 2x video, 1080p ARGB 1:1 with a 720p video
-  full screen (no underrun allowed), a 960x540 UI x2 with a 640x360
-  video, and the same UI alone (every line and column twice: 1.0's
-  checksum was 0 there). **All pass with 0 mismatching pixels.**
+  Scenarios (no underrun allowed in any): default (Main's 640x360
+  console x3), Main's framebuffer off (the scaler's picture as base), all
+  layers (UI straight alpha 200, I420 160x120 to 400x300 BT.601
+  centre-sited, RGB565 background x4, colour), video above a
+  premultiplied UI with odd strides and bases, 1.5x video downscale,
+  ARGB1555 background with R/B swap and negative offsets, a torn table,
+  a guard mismatch, a switch to 720p with an RGB565 framebuffer and a 2x
+  video, 1080p ARGB 1:1 with a 720p video full screen, a 960x540 UI x2
+  with a 640x360 video, and the same UI alone (every line and column
+  twice: 1.0's checksum was 0 there); since the 2026-11-16 review: video
+  shrunk 2.5x, 3x, 4x, 6x and 8x vertically and a 1080p video 4x by 8x
+  (the core before the review drops 96 of 192 lines at 2.5x, 159 of 160
+  at 3x), a background shrunk 8x, late video lines under port stalls
+  (every row is the model's, or the model's without its late layers,
+  and some rows keep their UI without their video), a table with
+  `ENABLE` cleared and Main's window off the origin, the UI in that
+  window, a `seq` changed between the core's two reads (torn), the
+  framebuffer turned off under an enabled table, 20 corrupt tables (no
+  read outside the regions, the frame counter never stops, the state
+  bits as the model's) and a good table after them, 640x480 at
+  25.175 MHz (the status checksum is the frame's that just ended), an
+  8 bpp framebuffer without a table and followed by a table's UI. The
+  bench fails on any read outside the descriptor's page and the
+  regions. **All pass with 0 mismatching pixels.**
 * **DDR stress** (`MST_BUSY`, `MST_GAP`, `MST_LAT`), the 1:1 1080p UI +
   720p video case: no underrun up to 50 % wait states, 25 % read gaps and
   300 clocks (2.3 us) of latency; with 400 clocks the 3-burst limit no
   longer covers the latency and lines go missing (counted). Real f2sdram
   latencies are in the tens of clocks; the limit is a deliberate
   trade-off for the other masters.
-* **Arbiter** (`make -C sim arb`, Icarus Verilog): passes.
-* **`ascal`'s load** (`sim/tb_ascal_load.vhd`, GHDL 6): `ascal` in
+* **Arbiter** (`make -C sim arb`): random Avalon masters (Icarus
+  Verilog), and the menu's DDR clearing through the arbiter with the
+  real `rtl/ddram.sv` (Verilator): as many writes as the official
+  wiring (933 in 30,000 clocks) with the compositor idle or loaded; 0
+  before the 2026-11-16 fix. Passes.
+* **`ascal`'s load** (`make -C sim ascal`, `sim/tb_ascal_load.vhd`, GHDL 6): `ascal` in
   framebuffer mode, nearest, 1080p60 timing, Avalon slave counting the
   bytes read: 8,192 bytes per output line for a 1920x1080 framebuffer
   (7,680 rounded to 2 KB bursts: 530 MB/s), 2,048 per output line for
   960x540 (each source line once for two output lines: 132 MB/s). A
-  simulation-only copy wraps two expressions that GHDL's range checks
-  reject at reset.
-* Lint: `make -C sim lint` is clean.
+  simulation-only copy (`sim/ascal-sim.patch` applied to
+  `sys/ascal.vhd`) wraps two expressions that GHDL's range checks reject
+  at reset.
+* Lint: `make -C sim lint` is clean (unused bit slices aside).
+* Every `make` target fails when its bench fails. A CI runs
+  `make -C model test`, `make -C sim lint`, `make -C sim run`,
+  `make -C sim arb`, `make -C sim ascal` and `make -C tools`; the core
+  itself needs Quartus (`tools/build.sh`).
 
 ## Build results
 
-Quartus Prime Lite 17.0.2, `quartus_sh --flow compile menu`, fitter seed 1
-(`menu.qsf`), about 8 minutes, `output_files/menu.rbf`:
+Quartus Prime Lite 17.0.2, `tools/build.sh` (`quartus_sh --flow compile
+menu`, fitter seed 1 in `menu.qsf`, about 8 minutes on an idle machine),
+`output_files/menu.rbf`; the script keeps the timing summary of each
+bitstream with its MD5 in `output_files/menu.timing.txt` and analyses
+the HDMI clock at Main's mode clocks (`tools/sta-hdmi.tcl`).
+
+Build of the 2026-11-16 review fixes (ABI 1.2, commit `f81dcd2`,
+`menu.rbf` MD5 `6a9c41cf914b2330130374bffbaad093`, not tested on the
+board):
 
 | | Whole core | Compositor |
 |---|---|---|
-| ALMs | 10,362 / 41,910 (25 %) | about 3,200 |
-| M10K blocks | 170 / 553 (31 %) | 112 |
-| DSP blocks | 61 / 112 (54 %) | 28 |
-| Registers | 17,448 | |
+| ALMs | 10,996 / 41,910 (26 %) | 3,724 |
+| M10K blocks | 163 / 553 (29 %) | 103 |
+| DSP blocks | 62 / 112 (55 %) | 29 |
+| Registers | 19,570 | 8,057 |
 
-Timing, slow 1100 mV 100 C model, all clocks met (build of the CRC-32
-checksum, ABI 1.1, 2026-11-15): worst setup slack +0.357 ns on the HDMI
-clock (148.5 MHz; +0.185 ns before the CRC-32), +0.361 ns on `clk_mem`
-(133.33 MHz; +0.442 ns before), +1.466 ns on the 100 MHz `ascal` clock,
-+3.755 ns on the HPS clock; worst hold +0.237 ns, recovery +4.382 ns,
-removal +0.916 ns. The 24-bit-per-clock CRC-32 is a few XOR levels
-between two registers and costs no measurable area; the slack moves
-with the placement, not with it. The path that decides between seeds is `ascal`'s polyphase
-output (framework code at the 1080p HDMI clock): seed 2 missed it by
-0.32 ns, seed 1 meets it. The compositor's own paths meet with margin
-after pipelining (blend in five stages, registered job selection and
-line events, the blend's delays kept out of RAM-based shift registers).
+The compositor grew by about 500 ALMs (tag search, bounds check,
+palette, the pipelining below) and lost 9 M10K blocks (its blend
+delays are registers now, no RAM-based shift registers).
+
+Timing, slow 1100 mV 100 C model, all clocks met at the build's
+frequencies: worst setup slack +0.099 ns on the HDMI clock (148.5 MHz;
+`ascal`'s output counter, framework code; the compositor's own paths
++0.816 ns), +0.415 ns on `clk_mem` (133.33 MHz), +1.094 ns on the
+100 MHz clock, +4.396 ns on the HPS clock; worst hold +0.199 ns,
+recovery +3.942 ns, removal +1.035 ns. The first build of the review
+fixes missed `clk_mem` by 2.98 ns (the bounds check's multiplier, the
+slot search, the fetch state machine's comparisons) and had a RAM-based
+delay line feeding a blend; they are pipelined (`f81dcd2`).
+
+The HDMI clock at Main's other mode clocks, on the same netlist
+(`tools/sta-hdmi.tcl`: the project's constraints with the HDMI clock
+generated at that frequency):
+
+| HDMI clock | Worst setup slack | Compositor's paths | Worst path |
+|---|---|---|---|
+| 148.5 MHz (1080p60, the build's) | +0.101 ns | +0.816 ns | `ascal` |
+| 185.203 MHz (mode 12, 1920x1440@60) | -1.234 ns | -0.519 ns | `ascal` (`o_vcpt_pre3`) |
+| 209.318 MHz (mode 13, 2048x1536@60) | -1.856 ns | -1.141 ns | `ascal`; compositor: UI layer's line address into its 32 M10K blocks |
+
+Hold does not depend on the frequency (+0.199 ns). At modes 12 and 13
+the Template's own `ascal` misses the slow-corner analysis by more than
+the compositor: the official menu, with the same `ascal` at the same
+clocks, is in the same situation, and the slow 100 C corner is
+pessimistic. Options, not taken without a board test: pipeline the RGB
+layers' line address one more stage (latency 8, about 1 ns on the
+compositor's worst path), other fitter seeds, or a timing-driven
+placement of `ascal`'s output counters. The board test of modes 12 and
+13 (`mstctl verify` MATCH) decides (section 12).
+
+Build of the CRC-32 checksum (ABI 1.1, 2026-11-15, the board-tested
+bitstream, MD5 `0b449bcb...`): 10,362 ALMs, 170 M10K, 61 DSP, 17,448
+registers; HDMI +0.357 ns, `clk_mem` +0.361 ns; its reports were not
+kept with it (now done by `tools/build.sh`).
 
 # 7. Answers to the study's open questions
 
@@ -305,18 +395,28 @@ second design (this document) sends `ascal` only the menu's small video.
 * The analog console of the official menu (`console_out`, for
   `fb_terminal=2` on a CRT) is not kept: on the VGA output without
   `vga_scaler=1` the menu shows its noise.
-* Video downscaling: bilinear only (no prefilter); beyond 2x vertically
-  the fetcher's lookahead shrinks.
+* Video downscaling: bilinear only (no prefilter): beyond 2x it skips
+  source lines and columns (aliasing), at any factor.
 * A crashed MiSTerStation leaves its table enabled: `LFB_GUARD` limits
   the damage, and MiSTerStation must clear `ENABLE` when it exits.
-* 8 bpp and 24 bpp framebuffers are not composed (the UI layer is off).
+* 24 bpp framebuffers are not composed (the UI layer is off); 8 bpp
+  ones are, through their palette, since 2026-11-16.
 * HDMI modes whose vertical blank is shorter than about 50 us between
   the vertical sync and the first line (none of MiSTer's standard modes)
   would see line 0 without layers.
+* HDMI timing is met at 148.5 MHz; at Main's modes 12 (185.2 MHz) and
+  13 (209.3 MHz) neither the Template's `ascal` nor the compositor meet
+  the slow-corner analysis (section 6): to test on the board.
 
 # 10. Board test plan
 
-Tools: `make -C tools` (`mstctl`, `devmem_bw`), static ARMv7.
+Tools: `make -C tools` (`mstctl`, `devmem_bw`), static ARMv7. Their
+test layers and benchmark go in the tools' region (the last 4 MiB of
+BUF1, `0x23C00000`), out of MiSTerStation's video ring; `devmem_bw`
+refuses other ranges without `--force` and restores what it overwrote,
+so step 7 can run while MiSTerStation plays a video. MiSTerStation
+rewrites the table whenever its picture changes: keep it still (or
+stopped) during steps 5 and 6.
 
 1. Read only, before anything: `devmem 0xFFC250AC` and `0xFFC250B0` -
    `0xFFC250BC` (port priorities and weights).
@@ -405,6 +505,71 @@ Found on the way:
   region, scaled by the core.
 * Fades and transitions: the opacities.
 * On exit: clear `ENABLE` (sequence lock).
+
+# 12. Fixes of the 2026-11-16 review (built, not tested on the board)
+
+A review of the core on 2026-11-16 found the following; all are fixed in
+the RTL, the model and the benches, built (section 6), and pass the
+model tests and simulations, but **none is tested on the board yet**.
+
+| Finding | Fix |
+|---|---|
+| Vertical shrinks beyond 2x (3x for the RGB layers) dropped every line whose source lines were more than 3 lines below the previous one's (96 of 192 at 2.5x, 159 of 160 at 3x): slot = line % 4 | slots found by tag, freed when no output line from the displayed one needs them (section 4, "Line fetching"): any shrink |
+| An underrun blanked every layer of the line, the UI included | one readiness per layer: the late layer is left out of the line |
+| The official menu's DDR clearing never wrote (`ddram.sv` waits for a free port, the arbiter held its busy until it requested) | an idle clearing sees a free port |
+| An 8 bpp framebuffer was black with `ENABLE` cleared | the palette read as `sys_top` does, the UI layer decodes 8-bit pixels |
+| Main read `FB_EN` = 0 back while its framebuffer was shown | command `0x40` reports Main's framebuffer while `LFB_EN` |
+| A corrupt table made the core read anywhere in DDR at the port's full rate | layers bounded to the regions (state bits 8 - 10, ABI 1.2), line bursts spaced (at most 853 MB/s) |
+| The HDMI timing was analysed at 148.5 MHz only | `tools/sta-hdmi.tcl` at 148.5, 185.2 and 209.3 MHz (section 6) |
+| The second `seq` read could, in principle, be executed before the table's burst | issued once the burst has landed |
+| The status checksum was the previous frame's at SD pixel clocks | the checksum word waits for the frame's checksum |
+| The board tools wrote MiSTerStation's video ring; `mstctl` wrote `seq` byte by byte; `verify` trusted DDR sizes | the tools' region, 32-bit stores, bounded sizes, `devmem_bw` guarded and restoring |
+
+## To test on the board
+
+With the new `menu.rbf` (`output_files/menu.timing.txt` gives its MD5)
+copied to `/media/fat/misterstation/misterstation-menu.rbf`, MiSTerStation
+as found, the TV at 1920x1080 unless said otherwise:
+
+1. **Loading**: MiSTerStation loads the core by itself when the official
+   menu runs (its first board test): `CORENAME` `MENU`, the status
+   block's version `0x00010002`, the frame counter running.
+2. **`ENABLE` cleared = the official menu** (`mstctl clear`, or
+   MiSTerStation stopped): the console at 1920x1080 and 960x540, the OSD
+   and F12 over the noise, the same picture as `menu.rbf` (webcam
+   comparison as on 2026-11-15).
+3. **8 bpp framebuffer**: with the official menu, then with this core,
+   `echo fb_cmd1 8 0 320 240 > /dev/MiSTer_cmd` and a test palette written
+   4 KiB below the framebuffer: the same picture on both;
+   `fb_cmd1 8888 1 ...` back.
+4. **`FB_EN` read back**: Main's `video_info` pop-up and log show the
+   framebuffer's size while it is shown, as on the official menu.
+5. **DDR clearing**: with the core loaded and the framebuffer shown,
+   write a marker (`devmem 0x24000000 32 0x12345678`, and one at
+   `0x24100000`); `misterstation.sh --stop` (framebuffer off): the
+   clearing's counter goes through 512 Mi byte addresses, one every 32
+   clocks (about 2 minutes per round, writing only from `0x24000000`
+   up): both markers read back 0 within about two minutes, as with the
+   official `menu.rbf` (0 writes before the fix).
+6. **Shrinks**: MiSTerStation with its pre-scaling of pictures shrunk
+   more than 2x turned off (MiSTerStation side, once it can rely on the
+   core): videos and theme pictures shrunk 2.5x to 8x vertically show
+   every line, the theme sweep's first-start black lines are gone,
+   `mstctl status` underruns stay 0.
+7. **Underruns**: under `devmem_bw --force` on BUF0 plus a video, any
+   late line shows its UI (no black stripe across the width); underruns
+   counted.
+8. **Bounds**: a table with a layer outside the regions (`mstctl` and
+   a hand-edited base): the layer is left out, state bit 8 / 9 / 10 set,
+   the rest drawn; nothing else on screen moves.
+9. **`mstctl verify` MATCH** at 1920x1080, 1280x720 and 640x480 (the
+   checksum at an SD pixel clock), and in Main's modes 12 (1920x1440,
+   185.2 MHz) and 13 (2048x1536, 209.3 MHz) if the TV takes them
+   (`video_mode=12` / `13` in `MiSTer.ini`): no corrupted pixel, MATCH.
+10. **The board plan of section 10**, steps 1 - 9, with the tools in their
+    new region while MiSTerStation plays a video (step 7): no
+    corruption of MiSTerStation's video, `devmem_bw` leaves the region
+    as it found it; audio as on 2026-11-15.
 
 [^menu]: Menu_MiSTer
 [^template]: Template_MiSTer
