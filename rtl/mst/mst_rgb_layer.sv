@@ -10,7 +10,7 @@
 //   i      = clamp(acc >> 16, 0, src_w - 1) (acc < 0 gives 0)
 //
 // The vertical position (which source line sits in the slot) is the
-// fetcher's business. Output latency: RGB_LAT clocks after hc.
+// fetcher's business. Output latency: 7 clocks after the pixel's stage 0.
 //
 // Formats (fmt): 0 XRGB8888, 1 ARGB8888, 2 ARGB8888 premultiplied,
 // 3 RGB565, 4 ARGB1555. swap = 0: red in the high bits (0xAARRGGBB,
@@ -56,23 +56,20 @@ module mst_rgb_layer #(
 	input       [1:0] slot,
 	input       [2:0] poff,       // pixel offset of the line start in its first word
 
-	// pixel position (stage 0) and the next one
-	input      [11:0] hc,
+	// position of the next pixel (0 when it starts a line)
 	input      [11:0] hc_n,
 
-	// pixel out, RGB_LAT clocks after hc
+	// pixel out, 7 clocks after stage 0
 	output reg  [7:0] o_r,
 	output reg  [7:0] o_g,
 	output reg  [7:0] o_b,
 	output reg  [7:0] o_a
 );
 
-// RGB_LAT = 7
-
 wire pal8  = (PAL != 0) && pal;
 wire bpp32 = ~pal8 & ~fmt[2] & ~(fmt[1] & fmt[0]); // 0, 1, 2
 
-// stage 0: horizontal DDA (the comparisons with hc are registered from hc_n)
+// stage 0: horizontal DDA (the comparisons are registered from hc_n)
 reg         first = 0, inx = 0;
 reg  [31:0] acc_r;
 wire [31:0] acc = first ? offs_x : acc_r;

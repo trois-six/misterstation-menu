@@ -16,7 +16,7 @@
 // (video and UI swap places with the VIDEO_ABOVE_UI flag), each with an
 // opacity, in HDMI pixels. The layers are described by a 256-byte
 // descriptor table in DDR at DESC_ADDR, read once per frame after the
-// vertical sync (sequence lock); the core writes a 32-byte status block
+// vertical sync (sequence lock); the core writes a 40-byte status block
 // at DESC_ADDR + 0x100. See docs/compositor-abi.md.
 //
 // Without a valid, enabled descriptor (or while Main does not show the
@@ -79,10 +79,7 @@ module mst_compositor #(
 	output reg        o_de = 0,
 	output reg        o_hs = 0,
 	output reg        o_vs = 0,
-	output reg        o_brd = 0,
-
-	// for LEDs / debug
-	output reg        desc_mode = 0
+	output reg        o_brd = 0
 );
 
 localparam [31:0] MAGIC      = 32'h4354534D; // "MSTC"
@@ -95,6 +92,8 @@ localparam [28:0] DESC_W     = DESC_ADDR[31:3];
 localparam [28:0] STAT_W     = DESC_W + 29'd32;   // DESC_ADDR + 0x100
 localparam        BURST      = 64;
 localparam        PIPE       = 31;                // stage of the video output
+
+reg               desc_mode = 0;                  // the table's configuration is in use
 
 assign ddr_be = 8'hFF;
 
@@ -144,7 +143,10 @@ end
 
 ////////////////////////////  memory side: events  ////////////////////////////
 
-reg [2:0] ld_s = 0, fr_s = 0, ck_s = 0;
+// toggle synchronizers (the data they announce is stable by then)
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg [2:0] ld_s = 0;
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg [2:0] fr_s = 0;
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg [2:0] ck_s = 0;
 reg [31:0] chk_m = 0;
 reg       line_done = 0, frame_ev = 0;
 reg [11:0] W_m = 0, H_m = 0;
@@ -1289,7 +1291,7 @@ end
 
 ////////////////////////////  pixel side: per-line state  ////////////////////////////
 
-reg  [2:0] pub_s = 0;
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg [2:0] pub_s = 0;
 reg [11:0] p_line = 12'hFFF;
 reg        p_ok_ui = 0, p_ok_bg = 0, p_ok_v = 0, p_ui = 0, p_bg = 0, p_v = 0;
 reg  [1:0] p_su = 0, p_sb = 0, p_yst = 0, p_ysb = 0, p_cst = 0, p_csb = 0;
@@ -1357,7 +1359,7 @@ mst_rgb_layer #(.PAL(1)) layer_ui
 	.fmt(cl_fmt[0]), .pal(cl_pal), .swap(cl_swap[0]), .src_w(cl_sw[0]),
 	.dst_x(cl_dx[0]), .dst_xe(cl_dxe[0]), .offs_x(cl_ox[0]), .step_x(cl_sx[0]),
 	.line_ok(ln_ui), .slot(ln_su), .poff(ln_pui),
-	.hc(hc), .hc_n(hc_n),
+	.hc_n(hc_n),
 	.o_r(ui_r), .o_g(ui_g), .o_b(ui_b), .o_a(ui_a)
 );
 
@@ -1369,7 +1371,7 @@ mst_rgb_layer layer_bg
 	.fmt(cl_fmt[1]), .pal(1'b0), .swap(cl_swap[1]), .src_w(cl_sw[1]),
 	.dst_x(cl_dx[1]), .dst_xe(cl_dxe[1]), .offs_x(cl_ox[1]), .step_x(cl_sx[1]),
 	.line_ok(ln_bg), .slot(ln_sb), .poff(ln_pbg),
-	.hc(hc), .hc_n(hc_n),
+	.hc_n(hc_n),
 	.o_r(bg_r), .o_g(bg_g), .o_b(bg_b), .o_a(bg_a)
 );
 
@@ -1391,7 +1393,7 @@ mst_yuv_layer layer_v
 	.ys_top(ln_ys_t), .ys_bot(ln_ys_b), .cs_top(ln_cs_t), .cs_bot(ln_cs_b),
 	.off_yt(ln_pv[0]), .off_yb(ln_pv[1]), .off_ut(ln_pv[2]), .off_ub(ln_pv[3]), .off_vt(ln_pv[4]), .off_vb(ln_pv[5]),
 	.fy(ln_fy), .cfy(ln_cfy),
-	.hc(hc), .hc_n(hc_n),
+	.hc_n(hc_n),
 	.o_r(v_r), .o_g(v_g), .o_b(v_b), .o_in(v_in)
 );
 

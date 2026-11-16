@@ -521,9 +521,7 @@ mst_compositor compositor
 	.o_de(HDMI_O_DE),
 	.o_hs(HDMI_O_HS),
 	.o_vs(HDMI_O_VS),
-	.o_brd(HDMI_O_BRD),
-
-	.desc_mode()
+	.o_brd(HDMI_O_BRD)
 );
 
 endmodule

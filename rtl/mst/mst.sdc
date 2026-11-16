@@ -11,9 +11,11 @@
 # taken twice, about a microsecond apart, and kept only when both agree;
 # the DDR clearing's control bits are double-registered.
 
+# (CLK_VIDEO is clk_sys: Quartus merges the PLL's two 100 MHz outputs into
+# one counter, [0].)
 set_clock_groups -asynchronous \
    -group [get_clocks {*|pll|pll_inst|altera_pll_i|*[2].*|divclk}] \
-   -group [get_clocks {*|pll|pll_inst|altera_pll_i|*[0].*|divclk *|pll|pll_inst|altera_pll_i|*[1].*|divclk}]
+   -group [get_clocks {*|pll|pll_inst|altera_pll_i|*[0].*|divclk}]
 
 set_false_path -to [get_registers {*|mst_compositor:*|lfb_meta[*]}]
 set_false_path -to [get_registers {*|mst_compositor:*|fbs_meta[0]}]

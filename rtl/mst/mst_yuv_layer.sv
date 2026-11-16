@@ -10,8 +10,8 @@
 //   y' = Y - y_off, u' = U - 128, v' = V - 128
 //   R  = clamp((c_ry*y' + c_ru*u' + c_rv*v' + 4096) >> 13, 0, 255)  (and G, B)
 //
-// The coefficients are signed Q13 (8192 = 1.0). Output latency: YUV_LAT
-// clocks after hc.
+// The coefficients are signed Q13 (8192 = 1.0). Output latency: 15 clocks
+// after the pixel's stage 0.
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
@@ -49,20 +49,17 @@ module mst_yuv_layer
 	input       [7:0] fy,
 	input       [7:0] cfy,
 
-	// pixel position (stage 0) and the next one
-	input      [11:0] hc,
+	// position of the next pixel (0 when it starts a line)
 	input      [11:0] hc_n,
 
-	// pixel out, YUV_LAT clocks after hc
+	// pixel out, 15 clocks after stage 0
 	output reg  [7:0] o_r,
 	output reg  [7:0] o_g,
 	output reg  [7:0] o_b,
 	output reg        o_in
 );
 
-localparam YUV_LAT = 15;
-
-// stage 0: horizontal DDAs (the comparisons with hc are registered from hc_n)
+// stage 0: horizontal DDAs (the comparisons are registered from hc_n)
 reg         first = 0, inx = 0;
 reg  [31:0] acc_r, cacc_r;
 wire [31:0] acc0  = first ? offs_x  : acc_r;
@@ -141,8 +138,8 @@ mst_bilin_plane #(.WW(7)) plane_v
 );
 
 // inside flag: stage 2 -> stage 15
-reg [12:0] in_d;
-always @(posedge clk) in_d <= {in_d[11:0], in1};   // in_d[k] = stage k + 3
+reg [11:0] in_d;
+always @(posedge clk) in_d <= {in_d[10:0], in1};   // in_d[k] = stage k + 3
 
 // stage 12: centred components
 reg signed [8:0] ys, us, vs;

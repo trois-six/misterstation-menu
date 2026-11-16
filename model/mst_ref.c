@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
  * MiSTerStation menu core: bit-exact reference model of the compositor.
- * See mst_ref.h and doc/compositor-abi.md.
+ * See mst_ref.h and docs/compositor-abi.md.
  *
  * Copyright (C) 2026 MiSTerStation contributors
  */
