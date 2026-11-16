@@ -8,6 +8,11 @@
 // withdrawn before it is accepted: the grant changes only when the owner
 // presents nothing or its command is accepted in that cycle.
 //
+// An idle master B sees a free port (b_busy low): the menu's rtl/ddram.sv
+// only samples a new request in a cycle where DDRAM_BUSY is low, so a busy
+// held while it is idle would keep it from ever requesting (the official
+// menu's DDR clearing would never run).
+//
 // Copyright (C) 2026 MiSTerStation contributors
 
 module mst_ddr_arb
@@ -61,6 +66,6 @@ assign ddr_din   = sel_b ? b_din   : a_din;
 assign ddr_be    = sel_b ? b_be    : a_be;
 
 assign a_busy    = ddr_busy |  sel_b;
-assign b_busy    = ddr_busy | ~sel_b;
+assign b_busy    = b_req & (ddr_busy | ~sel_b);
 
 endmodule

@@ -2,7 +2,9 @@
 #
 #   make -C sim          build and run the testbench
 #   make -C sim lint     Verilator lint of the RTL only
-#   make -C sim arb      DDR port arbiter testbench (Icarus Verilog)
+#   make -C sim arb      DDR port arbiter testbenches: random Avalon masters
+#                        (Icarus Verilog) and the menu's DDR clearing with
+#                        the real rtl/ddram.sv (Verilator)
 #
 # Needs the Debian packages verilator and iverilog.
 
@@ -41,7 +43,12 @@ arb:
 	@command -v iverilog >/dev/null || { echo "iverilog is not installed (Debian package: iverilog)"; exit 1; }
 	@mkdir -p $(BUILD)
 	iverilog -g2012 -o $(BUILD)/tb_ddr_arb tb_ddr_arb.v $(RTL)/mst_ddr_arb.sv
-	vvp -n $(BUILD)/tb_ddr_arb | grep -v finish
+	vvp -n $(BUILD)/tb_ddr_arb | grep -v finish | tee $(BUILD)/tb_ddr_arb.log
+	grep -q '^PASSED' $(BUILD)/tb_ddr_arb.log
+	$(VERILATOR) --binary --timing -Wno-fatal -Wno-lint -Wno-style --top-module tb_ddr_clear \
+		-Mdir $(BUILD)/clear tb_ddr_clear.sv ../rtl/ddram.sv $(RTL)/mst_ddr_arb.sv -o tb_ddr_clear >/dev/null
+	$(BUILD)/clear/tb_ddr_clear | grep -v -e '^- ' -e finish | tee $(BUILD)/tb_ddr_clear.log
+	grep -q '^PASSED' $(BUILD)/tb_ddr_clear.log
 
 clean:
 	rm -rf $(BUILD)
