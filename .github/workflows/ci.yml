@@ -1,0 +1,84 @@
+# Checks of pull requests (`just ci`): the C model with sanitizers,
+# Verilator lint, the DDR arbiter and compositor testbenches (the
+# compositor also with the DDR under stress), the board tools' ARMv7
+# build, and the documentation. No Quartus: the core is compiled on the
+# owner's PC and released with `just publish-rbf` (docs/ci.md).
+#
+# A pull request that changes only docs/ or markdown files runs the
+# documentation check alone. Budget (GitHub Free, 2,000 minutes a month
+# for the account's private repositories): about 5 runner minutes per run,
+# see docs/ci.md.
+name: ci
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  JUST_VERSION: "1.40.0"
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      # pull requests: the changed files come from the API, no checkout
+      - uses: actions/checkout@v4
+        if: github.event_name != 'pull_request'
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - '**'
+              - '!docs/**'
+              - '!**/*.md'
+
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: extractions/setup-just@v3
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+      - run: just docs
+
+  checks:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: extractions/setup-just@v3
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+      # Ubuntu 24.04's Verilator is 5.020 (the testbench is developed with
+      # 5.048): if it rejects the testbench, build Verilator from source in
+      # a cached step (docs/ci.md).
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential verilator iverilog
+          # python-zig, as on the development machine (pipx: the system
+          # Python is externally managed)
+          pipx install "ziglang==$ZIG_VERSION"
+      - run: just ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: board-tools
+          path: build/tools/
+          retention-days: 7
