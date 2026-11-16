@@ -225,6 +225,72 @@ static void test_checksum(void)
 	free(b);
 }
 
+/* layers read from the table must lie in the regions (1.2) */
+static uint8_t bounds_raw[MST_DESC_SIZE];
+
+static uint8_t bounds_rd(void *ctx, uint32_t a)
+{
+	(void)ctx;
+	return a >= MST_DESC_ADDR && a < MST_DESC_ADDR + MST_DESC_SIZE ? bounds_raw[a - MST_DESC_ADDR] : 0;
+}
+
+static uint32_t bounds_state(const struct mst_desc *d, struct mst_config *cfg)
+{
+	struct mst_frame f;
+	memset(&f, 0, sizeof(f));
+	f.out_w = 1920;
+	f.out_h = 1080;
+	f.lfb.en = 1;
+	f.lfb.fmt = 0x16;
+	f.lfb.base = 0x22001000u;
+	f.lfb.width = 960;
+	f.lfb.height = 540;
+	f.lfb.stride = 3840;
+	f.lfb.hmax = 1919;
+	f.lfb.vmax = 1079;
+	f.fb_shown = 1;
+	f.rd = bounds_rd;
+	mst_desc_pack(d, bounds_raw);
+	mst_ref_config(&f, NULL, cfg);
+	return cfg->state & (MST_ST_REJ_UI | MST_ST_REJ_BG | MST_ST_REJ_VIDEO);
+}
+
+static void test_bounds(void)
+{
+	struct mst_desc d, t;
+	struct mst_config cfg;
+
+	memset(&d, 0, sizeof(d));
+	d.seq = 2;
+	d.flags = MST_FLAG_ENABLE;
+	d.ui.enable = 1; d.ui.fmt = MST_FMT_ARGB8888; d.ui.base = MST_BUF0_ADDR; d.ui.stride = 3840;
+	d.ui.src_w = 960; d.ui.src_h = 540;
+	d.bg.enable = 1; d.bg.fmt = MST_FMT_RGB565; d.bg.base = 0x24000000u - 480 * 270 * 2; d.bg.stride = 960;
+	d.bg.src_w = 480; d.bg.src_h = 270;
+	d.video.enable = 1; d.video.base_y = MST_BUF1_ADDR; d.video.base_u = MST_BUF1_ADDR + 0x40000;
+	d.video.base_v = 0x24000000u - 320 * 180; d.video.stride_y = 640; d.video.stride_c = 320;
+	d.video.src_w = 640; d.video.src_h = 360;
+	CHECK(bounds_state(&d, &cfg) == 0 && cfg.layer[0].enable && cfg.layer[1].enable && cfg.video.enable,
+	      "layers inside the regions, up to their end, are kept (%x)", cfg.state);
+
+	t = d; t.ui.base = MST_BUF0_ADDR - 4;
+	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_UI && !cfg.layer[0].enable, "UI below the regions");
+	t = d; t.bg.base += 2;
+	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_BG && !cfg.layer[1].enable, "background past the end");
+	t = d; t.bg.src_h = 0;
+	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_BG, "background of no line");
+	t = d; t.ui.base = MST_BUF1_ADDR; t.ui.stride = 0xFFFF;
+	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_UI, "UI's last line past the end");
+	t = d; t.video.base_v += 1;
+	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_VIDEO && !cfg.video.enable, "a video plane past the end");
+	t = d; t.video.src_w = 0;
+	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_VIDEO, "video of no column");
+	t = d; t.ui.follow_lfb = 1; t.ui.base = 0x1000;
+	CHECK(bounds_state(&t, &cfg) == 0 && cfg.layer[0].enable, "FOLLOW_LFB takes Main's framebuffer, not base");
+	t = d; t.bg.enable = 0; t.bg.base = 0;
+	CHECK(bounds_state(&t, &cfg) == 0, "a disabled layer is not checked");
+}
+
 int main(void)
 {
 	test_blend();
@@ -233,6 +299,7 @@ int main(void)
 	test_index();
 	test_pack();
 	test_checksum();
+	test_bounds();
 	printf("%s (%d failures)\n", failures ? "FAILED" : "ok", failures);
 	return failures ? 1 : 0;
 }

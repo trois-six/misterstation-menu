@@ -56,6 +56,7 @@ static uint8_t model_rd(void *, uint32_t a) { return mem.rd(a); }
 struct Mode { uint32_t hact, hfp, hsw, htot, vact, vfp, vsw, vtot, px_ps; };
 static const Mode M1080 = { 1920, 88, 44, 2200, 1080, 4, 5, 1125, 6734 };   // 148.5 MHz
 static const Mode M720  = { 1280, 110, 40, 1650, 720, 5, 5, 750, 13468 };   // 74.25 MHz
+static const Mode M480  = { 640, 16, 96, 800, 480, 10, 2, 525, 39722 };      // 25.175 MHz
 static const uint64_t MEM_PS = 7500;                                         // 133.33 MHz
 
 // the scaler's picture (the core's noise in the real thing)
@@ -75,6 +76,8 @@ struct Bench {
 	std::deque<Read> reads;
 	int busy_pct = 25, gap_pct = 15, lat_min = 10, lat_max = 60;
 	uint64_t stall_every = 0, stall_len = 0;   // the port refuses commands for stall_len clocks every stall_every
+	uint64_t reads_out = 0;               // read commands outside the descriptor's page and the regions
+	bool bump_seq = false;                // the writer changes seq between the core's two reads of it
 	int inflight = 0, max_inflight = 0;   // read beats in flight (port load)
 	uint64_t beats = 0, frame_beats = 0;  // read beats delivered, in the last frame
 	Mode mode = M1080;
@@ -130,7 +133,14 @@ struct Bench {
 			uint64_t lat = lat_min + rnd() % (lat_max - lat_min + 1);
 			uint64_t t = mcyc + lat;
 			if (!reads.empty() && reads.back().ready_at > t) t = reads.back().ready_at;
-			reads.push_back({ (uint32_t)dut->ddr_addr << 3, dut->ddr_burst, t });
+			uint32_t a = (uint32_t)dut->ddr_addr << 3;
+			if (a < MST_DESC_ADDR || (uint64_t)a + 8u * dut->ddr_burst > MST_LAYER_END) {
+				if (!reads_out) printf("ERROR: read of %u words at %08x, outside the regions\n", dut->ddr_burst, a);
+				reads_out++;
+			}
+			if (bump_seq && a == MST_DESC_ADDR + 8 && dut->ddr_burst == 1)
+				mem.wr32(MST_DESC_ADDR + MST_OFF_SEQ, mem.rd32(MST_DESC_ADDR + MST_OFF_SEQ) + 2);
+			reads.push_back({ a, dut->ddr_burst, t });
 			inflight += dut->ddr_burst;
 			if (inflight > max_inflight) max_inflight = inflight;
 		}
@@ -229,6 +239,10 @@ static int total_fail = 0;
 // underrun count when the last frame started (see run_frames), or -1
 static int64_t g_u0 = -1;
 
+// the core is expected to have seen a torn table (its two reads of seq
+// differed): the model sees an odd seq
+static bool g_torn = false;
+
 // run n frames; the last one is the one check() compares, and no line of
 // it may be late (underrun)
 static void run_frames(Bench &b, int n)
@@ -270,7 +284,10 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 	f.scaler = model_scaler;
 
 	mst_config cfg;
+	uint32_t seq = mem.rd32(MST_DESC_ADDR + MST_OFF_SEQ);
+	if (g_torn) mem.wr32(MST_DESC_ADDR + MST_OFF_SEQ, seq | 1);
 	mst_ref_config(&f, prev, &cfg);
+	mem.wr32(MST_DESC_ADDR + MST_OFF_SEQ, seq);
 	std::vector<uint8_t> ref(f.out_w * f.out_h * 3);
 	mst_ref_compose(&f, &cfg, ref.data());
 
@@ -313,8 +330,8 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		printf("[%s] FAIL status magic/version\n", name);
 		bad++;
 	}
-	if ((mem.rd32(st + MST_S_STATE) & 0xFF) != cfg.state) {
-		printf("[%s] FAIL status state %02x, expected %02x\n", name, mem.rd32(st + MST_S_STATE) & 0xFF, cfg.state);
+	if ((mem.rd32(st + MST_S_STATE) & 0x7FF) != cfg.state) {
+		printf("[%s] FAIL status state %03x, expected %03x\n", name, mem.rd32(st + MST_S_STATE) & 0x7FF, cfg.state);
 		bad++;
 	}
 	if (mem.rd32(st + MST_S_OUT_SIZE) != (f.out_w | f.out_h << 16)) {
@@ -384,6 +401,7 @@ static int check_late(Bench &b, const char *name, const mst_lfb &lfb, uint32_t h
 int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
+	setvbuf(stdout, nullptr, _IOLBF, 0);
 	Bench b;
 
 	const uint32_t LFB = 0x22001000u;
@@ -643,6 +661,136 @@ int main(int argc, char **argv)
 		b.frames(2);
 		check_late(b, "late video lines", lfb, hw, hh, &prev);
 		b.stall_every = b.stall_len = 0;
+
+		// 19. a table with ENABLE cleared (what MiSTerStation writes when a
+		//     game starts and when it quits): the official menu's picture,
+		//     with Main's window not at the origin (960x540 1:1, centred)
+		lfb.hmin = 480; lfb.hmax = 1439; lfb.vmin = 270; lfb.vmax = 809;
+		b.set_lfb(lfb, 1);
+		fill_random(LFB, 960 * 540 * 4);
+		d.seq += 2;
+		d.flags = 0;
+		write_desc(d);
+		run_frames(b, 2);
+		prev = check(b, "enable cleared, window centred", lfb, 1, hw, hh, &prev);
+
+		// 20. enabled again: the UI follows Main's window off the origin,
+		//     over a video window
+		d.seq += 2;
+		d.flags = MST_FLAG_ENABLE;
+		d.ui.enable = 1; d.ui.follow_lfb = 1; d.ui.dst_w = d.ui.dst_h = 0; d.ui.opacity = 230;
+		v.src_w = 640; v.src_h = 360; v.stride_y = 640; v.stride_c = 320;
+		v.dst_x = 200; v.dst_y = 100; v.dst_w = 960; v.dst_h = 540;
+		mst_scale_centered(640, 960, &v.step_x, &v.offs_x);
+		mst_scale_centered(360, 540, &v.step_y, &v.offs_y);
+		v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2 - 16384;
+		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
+		write_desc(d);
+		run_frames(b, 2);
+		prev = check(b, "ui in Main's centred window", lfb, 1, hw, hh, &prev);
+
+		// 21. a new table whose seq changes between the core's two reads
+		//     (the writer finished another table meanwhile): torn, the
+		//     previous configuration stays
+		{
+			mst_desc t = d;
+			t.seq += 2;
+			t.bg_color = 0xFF00FF;
+			t.video.dst_x = 10;
+			write_desc(t);
+			b.bump_seq = true;
+			run_frames(b, 2);
+			g_torn = true;
+			prev = check(b, "seq changed between the two reads", lfb, 1, hw, hh, &prev);
+			g_torn = false;
+			b.bump_seq = false;
+			d.seq = mem.rd32(MST_DESC_ADDR + MST_OFF_SEQ);
+		}
+
+		// 22. Main turns its framebuffer off under the enabled table: the
+		//     menu's noise, as the official menu
+		d.seq += 2;
+		write_desc(d);
+		lfb.en = 0;
+		b.set_lfb(lfb, 0);
+		run_frames(b, 2);
+		prev = check(b, "framebuffer off under a table", lfb, 0, hw, hh, &prev);
+		lfb.en = 1;
+		b.set_lfb(lfb, 1);
+
+		// 23. corrupt tables: a valid header, random layers. Nothing is read
+		//     outside the regions (layers outside are left out, their
+		//     state bit set), the frame counter keeps moving
+		{
+			uint8_t raw[MST_DESC_SIZE];
+			int stuck = 0, wrong = 0;
+			for (int t = 0; t < 20; t++) {
+				for (uint32_t i = 0; i < MST_DESC_SIZE; i++) raw[i] = (uint8_t)rnd();
+				uint32_t h[6] = { MST_MAGIC, MST_VERSION, d.seq += 2, MST_FLAG_ENABLE | (rnd() & 2), 0, 0 };
+				memcpy(raw, h, sizeof(h));
+				if (t & 1) {
+					// half of them with bases inside the regions (sizes random)
+					for (uint32_t o : { MST_OFF_UI + MST_L_BASE, MST_OFF_BG + MST_L_BASE, MST_OFF_VIDEO + MST_V_BASE_Y,
+					                    MST_OFF_VIDEO + MST_V_BASE_U, MST_OFF_VIDEO + MST_V_BASE_V }) {
+						uint32_t base = MST_LAYER_MIN + rnd() % (MST_LAYER_END - MST_LAYER_MIN);
+						memcpy(raw + o, &base, 4);
+					}
+				}
+				b.safe_point();
+				for (uint32_t i = 0; i < MST_DESC_SIZE; i++) mem.wr(MST_DESC_ADDR + i, raw[i]);
+				uint32_t f0 = mem.rd32(MST_STAT_ADDR + MST_S_FRAME);
+				b.frames(3);
+				for (int i = 0; i < 20000; i++) b.step();
+				uint32_t f1 = mem.rd32(MST_STAT_ADDR + MST_S_FRAME);
+				if (f1 - f0 < 2) stuck++;
+				mst_frame f;
+				memset(&f, 0, sizeof(f));
+				f.out_w = hw; f.out_h = hh; f.lfb = lfb; f.fb_shown = 1; f.rd = model_rd;
+				mst_config c;
+				mst_ref_config(&f, nullptr, &c);
+				if ((mem.rd32(MST_STAT_ADDR + MST_S_STATE) & 0x7FF) != c.state) {
+					if (wrong < 5) printf("[corrupt %d] state %03x, expected %03x\n", t,
+					                      mem.rd32(MST_STAT_ADDR + MST_S_STATE) & 0x7FF, c.state);
+					wrong++;
+				}
+			}
+			bool bad = stuck || wrong || b.reads_out;
+			printf("[corrupt tables] %s: 20 tables, %d stopped the frame counter, %d wrong states, %llu reads outside the regions\n",
+			       bad ? "FAIL" : "ok", stuck, wrong, (unsigned long long)b.reads_out);
+			total_fail += bad ? 1 : 0;
+		}
+
+		// 24. a good table again
+		d.seq += 2;
+		write_desc(d);
+		run_frames(b, 3);
+		prev = check(b, "recovery after corrupt tables", lfb, 1, hw, hh, &prev);
+
+		// 25. 640x480 at 25.175 MHz: the status block's checksum is the
+		//     frame's that just ended, although it arrives after the other
+		//     words at this pixel clock
+		b.set_mode(M480);
+		hw = 640; hh = 480;
+		lfb.width = 640; lfb.height = 480; lfb.stride = 640 * 4;
+		lfb.hmin = 0; lfb.hmax = 639; lfb.vmin = 0; lfb.vmax = 479;
+		b.set_lfb(lfb, 1);
+		fill_random(LFB, 640 * 480 * 4);
+		d.seq += 2;
+		d.lfb_guard = 0;
+		v.dst_x = 40; v.dst_y = 30; v.dst_w = 320; v.dst_h = 180;
+		mst_scale_centered(640, 320, &v.step_x, &v.offs_x);
+		mst_scale_centered(360, 180, &v.step_y, &v.offs_y);
+		v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2 - 16384;
+		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
+		write_desc(d);
+		run_frames(b, 3);
+		prev = check(b, "640x480, checksum of the frame", lfb, 1, hw, hh, &prev);
+
+	}
+
+	if (b.reads_out) {
+		printf("FAIL: %llu read commands outside the regions\n", (unsigned long long)b.reads_out);
+		total_fail++;
 	}
 
 	printf("%s: %d failing scenario(s), %llu memory and %llu pixel clocks, at most %d read beats in flight\n",

@@ -88,7 +88,9 @@ module mst_compositor #(
 localparam [31:0] MAGIC      = 32'h4354534D; // "MSTC"
 localparam [31:0] ST_MAGIC   = 32'h5354534D; // "MSTS"
 localparam [15:0] VER_MAJOR  = 16'd1;
-localparam [31:0] VERSION    = 32'h00010001;   // 1.1: CRC-32 frame checksum
+localparam [31:0] VERSION    = 32'h00010002;   // 1.2: layers outside the regions rejected
+localparam [32:0] LAYER_MIN  = 33'h021801000;  // layers lie in 0x21801000 - 0x23FFFFFF
+localparam [32:0] LAYER_END  = 33'h024000000;
 localparam [28:0] DESC_W     = DESC_ADDR[31:3];
 localparam [28:0] STAT_W     = DESC_W + 29'd32;   // DESC_ADDR + 0x100
 localparam        BURST      = 64;
@@ -428,7 +430,7 @@ reg [63:0] wr_data;
 reg [31:0] frame_cnt = 0;
 reg [31:0] applied_seq = 0;
 reg [31:0] underruns = 0;
-reg  [7:0] st_bits = 0;
+reg [10:0] st_bits = 0;
 reg [31:0] seq2 = 0;
 reg        started = 0;
 reg        und = 0;
@@ -456,7 +458,7 @@ localparam S_WAITVBL = 5'd0,
            S_DIV0    = 5'd7,
            S_DIV1    = 5'd8,
            S_DIV2    = 5'd9,
-           S_DIV3    = 5'd10,
+           S_CHK     = 5'd10,
            S_APPLY   = 5'd11,
            S_STAT    = 5'd12,
            S_FWAIT   = 5'd13,
@@ -474,6 +476,24 @@ reg  [5:0] k;
 reg [63:0] w0, w1;
 reg        need_div;
 reg  [2:0] stat_i;
+
+// bounds check of the table's layers (S_CHK): layer ck_i, phase ck_ph
+reg  [2:0] ck_i;
+reg  [1:0] ck_ph;
+reg        ck_on;
+reg [31:0] ck_base;
+reg [11:0] ck_w, ck_h;
+reg [15:0] ck_stride;
+reg [13:0] ck_bytes;
+reg [27:0] ck_prod;
+reg [32:0] ck_end;
+
+// the frame's checksum has arrived since the vertical sync (S_STAT)
+reg        ck_new = 0;
+reg [11:0] ck_to = 0;
+
+// line bursts: at most 4 beats for every 5 clocks on average
+reg  [6:0] thr = 0;
 
 // current job
 reg  [2:0] j;
@@ -686,6 +706,14 @@ always @(posedge clk) begin : ctl
 	end
 
 	if(und) underruns <= underruns + 1'd1;
+	if(thr) thr <= thr - 1'd1;
+
+	if(frame_ev) begin
+		ck_new <= 0;
+		ck_to  <= 0;
+	end
+	else if(~&ck_to) ck_to <= ck_to + 1'd1;
+	if(ck_s[2] ^ ck_s[1]) ck_new <= 1;
 
 	if(frame_ev) fr_pend <= 1;
 
@@ -713,11 +741,15 @@ always @(posedge clk) begin : ctl
 				st <= S_DESC1;
 			end
 
+		// once the table's burst has landed, so that the second read of seq
+		// is executed after the first whatever the controller's ordering
 		S_DESC1:
 			if(!ddr_rd) begin
-				ddr_addr  <= DESC_W + 29'd1;
-				ddr_burst <= 8'd1;
-				ddr_rd    <= 1;
+				if(!ff_n) begin
+					ddr_addr  <= DESC_W + 29'd1;
+					ddr_burst <= 8'd1;
+					ddr_rd    <= 1;
+				end
 			end
 			else if(!ddr_busy) begin
 				ddr_rd <= 0;
@@ -877,7 +909,59 @@ always @(posedge clk) begin : ctl
 					need_div <= 1;
 				end
 			end
-			st <= S_DIV0;
+			ck_i  <= 0;
+			ck_ph <= 0;
+			st    <= S_CHK;
+		end
+
+		// every enabled layer of the table read from DDR (not Main's
+		// framebuffer) must lie in the regions: from base to the end of
+		// its last line, with a source size; else it is left out
+		S_CHK: begin
+			ck_ph <= ck_ph + 1'd1;
+			case(ck_ph)
+				2'd0: begin
+					case(ck_i)
+						3'd0, 3'd1: begin
+							ck_on     <= cl_en[ck_i[0]] && !cl_follow[ck_i[0]];
+							ck_base   <= cl_base[ck_i[0]];
+							ck_w      <= cl_sw[ck_i[0]];
+							ck_h      <= cl_sh[ck_i[0]];
+							ck_stride <= cl_stride[ck_i[0]];
+							ck_bytes  <= cl_b32[ck_i[0]] ? {cl_sw[ck_i[0]], 2'b00} : {1'b0, cl_sw[ck_i[0]], 1'b0};
+						end
+						3'd2: begin
+							ck_on     <= cv_en;
+							ck_base   <= cv_by;
+							ck_w      <= cv_sw;
+							ck_h      <= cv_sh;
+							ck_stride <= cv_sty;
+							ck_bytes  <= {2'b00, cv_sw};
+						end
+						default: begin
+							ck_on     <= cv_en;
+							ck_base   <= ck_i[0] ? cv_bv : cv_bu;
+							ck_w      <= cv_cw;
+							ck_h      <= cv_ch;
+							ck_stride <= cv_stc;
+							ck_bytes  <= {2'b00, cv_cw};
+						end
+					endcase
+				end
+				2'd1: ck_prod <= (ck_h - 1'd1) * ck_stride;
+				2'd2: ck_end  <= {1'b0, ck_base} + {5'd0, ck_prod} + {19'd0, ck_bytes};
+				2'd3: begin
+					if(ck_on && (!ck_w || !ck_h || {1'b0, ck_base} < LAYER_MIN || ck_end > LAYER_END)) begin
+						case(ck_i)
+							3'd0: begin cl_en[0] <= 0; st_bits[8] <= 1; end
+							3'd1: begin cl_en[1] <= 0; st_bits[9] <= 1; end
+							default: begin cv_en <= 0; st_bits[10] <= 1; end
+						endcase
+					end
+					ck_i <= ck_i + 1'd1;
+					if(ck_i == 3'd4) st <= S_DIV0;
+				end
+			endcase
 		end
 
 		// default: the official menu's behaviour
@@ -960,13 +1044,15 @@ always @(posedge clk) begin : ctl
 		// status block: five single-beat writes
 		S_STAT:
 			if(!ddr_we) begin
+				// the checksum of the frame that just ended: at low pixel
+				// clocks it arrives after the other words are written
+				if(stat_i != 3'd4 || ck_new || &ck_to) ddr_we <= 1;
 				ddr_addr  <= STAT_W + stat_i;
 				ddr_burst <= 8'd1;
-				ddr_we    <= 1;
 				case(stat_i)
 					3'd0: ddr_din <= {VERSION, ST_MAGIC};
 					3'd1: ddr_din <= {applied_seq, frame_cnt};
-					3'd2: ddr_din <= {underruns, 24'd0, st_bits};
+					3'd2: ddr_din <= {underruns, 21'd0, st_bits};
 					3'd3: ddr_din <= {4'd0, s_h, 4'd0, s_w, 4'd0, H_cfg, 4'd0, W_cfg};
 					default: ddr_din <= {32'd0, chk_m};
 				endcase
@@ -1076,10 +1162,14 @@ always @(posedge clk) begin : ctl
 					if(j_dest != 3'd3) sl_v[{j_grp, j_slot}] <= 1;
 					st <= S_FNEXT;
 				end
-				else if(ff_n < INFLIGHT[3:0]) begin
+				else if(ff_n < INFLIGHT[3:0] && !thr) begin
 					ddr_addr  <= j_addr;
 					ddr_burst <= (j_left > BURST) ? BURST[7:0] : j_left[7:0];
 					ddr_rd    <= 1;
+					// the next burst no earlier than 1.25 clocks per beat
+					// from now: whatever a table asks, the compositor
+					// leaves a fifth of its port's peak to the controller
+					thr       <= (j_left > BURST) ? 7'd80 : j_left[6:0] + {2'b00, j_left[6:2]};
 				end
 			end
 			else if(!ddr_busy) begin

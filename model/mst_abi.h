@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
- * MiSTerStation menu core: compositor descriptor ABI, version 1.1.
+ * MiSTerStation menu core: compositor descriptor ABI, version 1.2.
  *
  * The descriptor table is 256 bytes at physical address MST_DESC_ADDR,
  * little-endian 32-bit fields. The core reads it once per frame during its
- * vertical blank and writes a 32-byte status block at MST_STAT_ADDR. See
- * doc/compositor-abi.md for the rules (sequence lock, alignment, limits).
+ * vertical blank and writes a 40-byte status block at MST_STAT_ADDR. See
+ * docs/compositor-abi.md for the rules (sequence lock, alignment, limits).
  *
  * Copyright (C) 2026 MiSTerStation contributors
  */
@@ -25,9 +25,20 @@
 #define MST_BUF1_ADDR      0x237BB000u                 /* to 0x23FFFFFF */
 #define MST_BUF1_SIZE      (0x24000000u - 0x237BB000u)
 
+/* Where a layer read from the table may lie: the two free regions and
+ * Main's framebuffers between them. A layer outside is left out (1.2). */
+#define MST_LAYER_MIN      MST_BUF0_ADDR
+#define MST_LAYER_END      0x24000000u
+
+/* The board tools' scratch region (mstctl setup, devmem_bw): the end of
+ * BUF1, after MiSTerStation's video ring (8 x 512 KiB from MST_BUF1_ADDR,
+ * to 0x23BBAFFF). MiSTerStation keeps its buffers out of it. */
+#define MST_TEST_ADDR      0x23C00000u
+#define MST_TEST_SIZE      0x00400000u
+
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
-#define MST_VERSION        0x00010001u   /* major 1, minor 1 (1.1: CRC-32 checksum) */
+#define MST_VERSION        0x00010002u   /* major 1, minor 2 (1.1: CRC-32 checksum, 1.2: layers bounded) */
 
 /* header */
 #define MST_OFF_MAGIC      0x000
@@ -114,6 +125,9 @@ enum mst_rgb_fmt {
 #define MST_ST_BAD_MAGIC   (1u << 5)
 #define MST_ST_DISABLED    (1u << 6)
 #define MST_ST_NOISE       (1u << 7)
+#define MST_ST_REJ_UI      (1u << 8)    /* 1.2: the UI layer lies outside the regions */
+#define MST_ST_REJ_BG      (1u << 9)    /* 1.2: the background layer, likewise */
+#define MST_ST_REJ_VIDEO   (1u << 10)   /* 1.2: a video plane, likewise */
 
 /* limits */
 #define MST_MAX_OUT_W      2048   /* the HDMI mode's active size */

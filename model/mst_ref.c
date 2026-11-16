@@ -276,6 +276,14 @@ static void lfb_follow(const struct mst_lfb *s, struct mst_rgb_layer *l)
 		l->fmt = MST_FMT_XRGB8888;
 }
 
+/* a layer read from the table (not Main's framebuffer) lies in the
+ * regions: from base to the end of its last line, with a source size */
+static int layer_bounded(uint32_t base, uint32_t w, uint32_t h, uint32_t stride, uint32_t bytes)
+{
+	uint64_t end = (uint64_t)base + (uint64_t)((h - 1) & 0xFFF) * stride + bytes;
+	return w && h && base >= MST_LAYER_MIN && end <= MST_LAYER_END;
+}
+
 void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, struct mst_config *cfg)
 {
 	uint8_t raw[MST_DESC_SIZE];
@@ -351,6 +359,23 @@ void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, st
 			ui->enable = 0;
 		if (!ui->dst_w || !ui->dst_h) {
 			lfb_window(s, ui);
+		}
+	}
+	for (int i = 0; i < 2; i++) {
+		struct mst_rgb_layer *l = &cfg->layer[i];
+		if (l->enable && !l->follow_lfb &&
+		    !layer_bounded(l->base, l->src_w, l->src_h, l->stride, l->src_w * (l->fmt <= 2 ? 4 : 2))) {
+			l->enable = 0;
+			cfg->state |= i ? MST_ST_REJ_BG : MST_ST_REJ_UI;
+		}
+	}
+	if (cfg->video.enable) {
+		const struct mst_video_layer *v = &cfg->video;
+		uint32_t cw = (v->src_w + 1) >> 1, ch = (v->src_h + 1) >> 1;
+		if (!layer_bounded(v->base_y, v->src_w, v->src_h, v->stride_y, v->src_w) ||
+		    !layer_bounded(v->base_u, cw, ch, v->stride_c, cw) || !layer_bounded(v->base_v, cw, ch, v->stride_c, cw)) {
+			cfg->video.enable = 0;
+			cfg->state |= MST_ST_REJ_VIDEO;
 		}
 	}
 }
