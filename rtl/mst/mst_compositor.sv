@@ -321,7 +321,6 @@ mst_div #(.NW(28), .DW(12)) div
 localparam K_LINE = 2'd0, K_DESC = 2'd1, K_SEQ = 2'd2;
 
 // read FIFO: one entry per burst in flight
-localparam G_UI = 2'd0, G_Y = 2'd1, G_C = 2'd2, G_BG = 2'd3;
 reg  [1:0] ff_kind[0:7];
 reg  [2:0] ff_dest[0:7];    // 0 UI, 1 background, 2 Y, 3 U, 4 V
 reg  [1:0] ff_grp[0:7];     // slot group counting the burst
@@ -331,26 +330,39 @@ reg  [6:0] ff_beats[0:7];
 reg  [2:0] ff_w = 0, ff_r = 0;
 reg  [3:0] ff_n = 0;
 
-// every layer keeps source line n in slot n % 4 and fetches it once, even
-// when several output lines use it (upscaling): UI, background, luma,
-// chroma (U and V together)
-reg [11:0] tu[0:3], tb[0:3];   // UI / background source line held by the slot
-reg  [3:0] tu_v = 0, tb_v = 0;
-reg  [3:0] cnt_u[0:3], cnt_b[0:3];
-
-reg [11:0] ty[0:3], tc[0:3];   // luma / chroma source line held by the slot
-reg  [3:0] ty_v = 0, tc_v = 0;  // tag valid
-reg  [3:0] cnt_y[0:3], cnt_c[0:3];
+// Line slots: four per slot group (UI, luma, chroma with U and V together,
+// background). A slot holds one source line (its tag), fetched once even
+// when several output lines use it (upscaling). Lines are looked up by
+// their tag. A missing line goes into a free slot: one that no output line
+// from the displayed line Ld onwards needs any more (sl_u, the last output
+// line that needed the slot, is below Ld). The displayed line holds at most
+// two slots of a group and the fetcher's lines ahead the others, so any
+// vertical scale works: when the source moves by two lines or more per
+// output line, the fetcher runs one output line ahead of the display
+// instead of three.
+localparam G_UI = 2'd0, G_Y = 2'd1, G_C = 2'd2, G_BG = 2'd3;
+reg [11:0] sl_tag[0:15];   // index {group, slot}: the source line held
+reg [11:0] sl_u[0:15];     // the last output line that needs it
+reg [15:0] sl_v = 0;       // tag valid: every burst of the line issued
+reg [15:0] sl_a = 0;       // allocated since the frame started (sl_u valid)
+reg  [3:0] sl_cnt[0:15];   // bursts in flight
 
 initial begin : cnt_init
 	integer i;
-	for(i = 0; i < 4; i = i + 1) begin
-		cnt_u[i] = 0;
-		cnt_b[i] = 0;
-		cnt_y[i] = 0;
-		cnt_c[i] = 0;
-	end
+	for(i = 0; i < 16; i = i + 1) sl_cnt[i] = 0;
 end
+
+// {found, slot} of a source line in a group
+function [2:0] find;
+	input  [1:0] g;
+	input [11:0] line;
+	integer s;
+	begin
+		find = 0;
+		for(s = 3; s >= 0; s = s - 1)
+			if(sl_v[{g, s[1:0]}] && sl_tag[{g, s[1:0]}] == line) find = {1'b1, s[1:0]};
+	end
+endfunction
 
 // per-slot offsets of the line start in its first word
 reg  [1:0] m_ui[0:3], m_bg[0:3];
@@ -363,48 +375,46 @@ reg [31:0] fa_ui, fa_bg, fa_vy, fa_vc;
 // display side: line Ld and its vertical DDAs
 reg [11:0] Ld = 12'hFFF;
 reg [31:0] da_ui, da_bg, da_vy, da_vc;
-reg [11:0] disp_done = 0;
 
-// display: source lines of the next line's video, lowest lines in use
-// (registered: the DDAs change at line_done, a few clocks before the line's
-// state is published)
+// display: source lines of line Ld (registered: the DDAs change at
+// line_done, a few clocks before the line's state is published)
 reg  [11:0] na, nb, nca, ncb, nu, nbg;
-reg  [12:0] na3, nca3, nu3, nbg3;
 always @(posedge clk) begin
 	nu   <= nclamp(da_ui, cl_sh[0]);
 	nbg  <= nclamp(da_bg, cl_sh[1]);
-	nu3  <= {1'b0, nu}  + 13'd3;
-	nbg3 <= {1'b0, nbg} + 13'd3;
 	na   <= bclamp0(da_vy, cv_sh);
 	nb   <= bclamp1(da_vy, cv_sh);
 	nca  <= bclamp0(da_vc, cv_ch);
 	ncb  <= bclamp1(da_vc, cv_ch);
-	na3  <= {1'b0, na}  + 13'd3;
-	nca3 <= {1'b0, nca} + 13'd3;
 end
 
-function slot_ok;
-	input        tv;
-	input [11:0] tag;
-	input  [3:0] n;
-	input [11:0] line;
-	begin
-		slot_ok = tv && tag == line && n == 0;
-	end
-endfunction
+// the slots of line Ld's source lines and whether each layer's lines have
+// landed, registered: a line becomes ready one clock late (its data can
+// only land), and the slots it uses are not taken back before it is shown
+// (they are not free while Ld needs them)
+wire [2:0] f_u  = find(G_UI, nu);
+wire [2:0] f_bg = find(G_BG, nbg);
+wire [2:0] f_ya = find(G_Y,  na);
+wire [2:0] f_yb = find(G_Y,  nb);
+wire [2:0] f_ca = find(G_C,  nca);
+wire [2:0] f_cb = find(G_C,  ncb);
 
-// registered: a line becomes ready one clock late (its data can only
-// land), and the slots it uses are not taken back before it is shown
-reg v_need = 0, line_rdy = 0;
+reg       v_need = 0, rdy_ui = 0, rdy_bg = 0, rdy_v = 0;
+reg [1:0] d_su = 0, d_sb = 0, d_ya = 0, d_yb = 0, d_ca = 0, d_cb = 0;
+wire      line_rdy = rdy_ui && rdy_bg && rdy_v;
 always @(posedge clk) begin
-	v_need   <= cv_en && in_rng(Ld, cv_dy, cv_dye);
-	line_rdy <= (!(cl_en[0] && in_rng(Ld, cl_dy[0], cl_dye[0])) || slot_ok(tu_v[nu[1:0]], tu[nu[1:0]], cnt_u[nu[1:0]], nu)) &&
-	            (!(cl_en[1] && in_rng(Ld, cl_dy[1], cl_dye[1])) || slot_ok(tb_v[nbg[1:0]], tb[nbg[1:0]], cnt_b[nbg[1:0]], nbg)) &&
-	            (!(cv_en && in_rng(Ld, cv_dy, cv_dye)) ||
-	             (slot_ok(ty_v[na[1:0]],  ty[na[1:0]],  cnt_y[na[1:0]],  na)
-	           && slot_ok(ty_v[nb[1:0]],  ty[nb[1:0]],  cnt_y[nb[1:0]],  nb)
-	           && slot_ok(tc_v[nca[1:0]], tc[nca[1:0]], cnt_c[nca[1:0]], nca)
-	           && slot_ok(tc_v[ncb[1:0]], tc[ncb[1:0]], cnt_c[ncb[1:0]], ncb)));
+	v_need <= cv_en && in_rng(Ld, cv_dy, cv_dye);
+	rdy_ui <= !(cl_en[0] && in_rng(Ld, cl_dy[0], cl_dye[0])) || (f_u[2]  && !sl_cnt[{G_UI, f_u[1:0]}]);
+	rdy_bg <= !(cl_en[1] && in_rng(Ld, cl_dy[1], cl_dye[1])) || (f_bg[2] && !sl_cnt[{G_BG, f_bg[1:0]}]);
+	rdy_v  <= !(cv_en && in_rng(Ld, cv_dy, cv_dye)) ||
+	          (f_ya[2] && !sl_cnt[{G_Y, f_ya[1:0]}] && f_yb[2] && !sl_cnt[{G_Y, f_yb[1:0]}] &&
+	           f_ca[2] && !sl_cnt[{G_C, f_ca[1:0]}] && f_cb[2] && !sl_cnt[{G_C, f_cb[1:0]}]);
+	d_su   <= f_u[1:0];
+	d_sb   <= f_bg[1:0];
+	d_ya   <= f_ya[1:0];
+	d_yb   <= f_yb[1:0];
+	d_ca   <= f_ca[1:0];
+	d_cb   <= f_cb[1:0];
 end
 
 // line memory writes
@@ -430,7 +440,7 @@ reg  [2:0] pub_dly = 0;
 // line state bundle (memory side, read by the pixel side after pub_t)
 reg        pub_t = 0;
 reg [11:0] b_line = 12'hFFF;
-reg        b_ok = 0, b_ui = 0, b_bg = 0, b_v = 0;
+reg        b_ok_ui = 0, b_ok_bg = 0, b_ok_v = 0, b_ui = 0, b_bg = 0, b_v = 0;
 reg  [1:0] b_su = 0, b_sb = 0, b_yst = 0, b_ysb = 0, b_cst = 0, b_csb = 0, b_pui = 0, b_pbg = 0;
 reg [17:0] b_pv = 0;
 reg  [7:0] b_fy = 0, b_cfy = 0;
@@ -472,6 +482,7 @@ reg  [2:0] j_dest;
 reg  [1:0] j_grp;
 reg  [1:0] j_slot;
 reg        c_fetch;
+reg  [1:0] c_slot;
 reg [31:0] j_base;
 reg [15:0] j_stride;
 reg [13:0] j_bytes;
@@ -485,11 +496,12 @@ reg  [9:0] j_word;
 // job parameters for job j of line P:
 //   0 UI line, 1 background line, 2 / 3 luma top / bottom line,
 //   4 / 5 U / V top chroma line, 6 / 7 U / V bottom chroma line.
-// A video line already in its slot (or on its way) is not fetched again;
-// a new one waits until its slot is free (no more than 3 lines above the
-// lowest line the display uses).
+// A line already in a slot (or on its way) is not fetched again, but the
+// slot is kept for line P (jp_mark); a new one goes into a free slot of
+// its group, or waits until one is free. V goes into the slot U took.
 reg        jp_need;
 reg        jp_wait;
+reg        jp_mark;
 reg [11:0] jp_line;
 reg [31:0] jp_base;
 reg [15:0] jp_stride;
@@ -515,9 +527,13 @@ always @(posedge clk) begin
 	pl_bg <= nclamp(fa_bg, cl_sh[1]);
 end
 
-always @(*) begin
-	jp_need   = 0;
-	jp_wait   = 0;
+always @(*) begin : jobp
+	reg       in_p;
+	reg [2:0] hit;
+	reg       fr;
+	reg [1:0] fs;
+	integer   s;
+
 	jp_line   = 0;
 	jp_base   = 0;
 	jp_stride = 0;
@@ -525,14 +541,11 @@ always @(*) begin
 	jp_maxw   = 0;
 	jp_dest   = j;
 	jp_grp    = G_UI;
-	jp_slot   = 0;
+	in_p      = 0;
 	case(j)
 		3'd0, 3'd1: begin
 			jp_line   = j[0] ? pl_bg : pl_ui;
-			jp_slot   = jp_line[1:0];
-			jp_need   = j[0] ? bin_p && !(tb_v[jp_slot] && tb[jp_slot] == jp_line)
-			                 : uin_p && !(tu_v[jp_slot] && tu[jp_slot] == jp_line);
-			jp_wait   = jp_need && ({1'b0, jp_line} > (j[0] ? nbg3 : nu3));
+			in_p      = j[0] ? bin_p : uin_p;
 			jp_grp    = j[0] ? G_BG : G_UI;
 			jp_base   = cl_base[j[0]];
 			jp_stride = cl_stride[j[0]];
@@ -541,9 +554,7 @@ always @(*) begin
 		end
 		3'd2, 3'd3: begin
 			jp_line   = j[0] ? pb : pa;
-			jp_slot   = jp_line[1:0];
-			jp_need   = vin_p && !(ty_v[jp_slot] && ty[jp_slot] == jp_line);
-			jp_wait   = jp_need && ({1'b0, jp_line} > na3);
+			in_p      = vin_p;
 			jp_base   = cv_by;
 			jp_stride = cv_sty;
 			jp_bytes  = {2'b00, cv_sw};
@@ -553,9 +564,7 @@ always @(*) begin
 		end
 		default: begin
 			jp_line   = j[1] ? pcb : pca;
-			jp_slot   = jp_line[1:0];
-			jp_need   = j[0] ? c_fetch : vin_p && !(tc_v[jp_slot] && tc[jp_slot] == jp_line);
-			jp_wait   = !j[0] && jp_need && ({1'b0, jp_line} > nca3);
+			in_p      = vin_p;
 			jp_base   = j[0] ? cv_bv : cv_bu;
 			jp_stride = cv_stc;
 			jp_bytes  = {2'b00, cv_cw};
@@ -564,9 +573,33 @@ always @(*) begin
 			jp_grp    = G_C;
 		end
 	endcase
+
+	// the line in a slot of its group, or a free slot
+	hit = find(jp_grp, jp_line);
+	fr  = 0;
+	fs  = 0;
+	for(s = 3; s >= 0; s = s - 1)
+		if(!sl_a[{jp_grp, s[1:0]}] || sl_u[{jp_grp, s[1:0]}] < Ld) begin
+			fr = 1;
+			fs = s[1:0];
+		end
+
+	if(jp_dest == 3'd4) begin
+		// V: U's slot, fetched when U was
+		jp_need = c_fetch;
+		jp_wait = 0;
+		jp_mark = 0;
+		jp_slot = c_slot;
+	end
+	else begin
+		jp_need = in_p && !hit[2];
+		jp_wait = jp_need && !fr;
+		jp_mark = in_p && hit[2];
+		jp_slot = hit[2] ? hit[1:0] : fs;
+	end
 end
 
-reg        jr_need, jr_wait;
+reg        jr_need, jr_wait, jr_mark;
 reg [11:0] jr_line;
 reg [31:0] jr_base;
 reg [15:0] jr_stride;
@@ -578,6 +611,7 @@ reg  [1:0] jr_slot;
 always @(posedge clk) begin
 	jr_need   <= jp_need;
 	jr_wait   <= jp_wait;
+	jr_mark   <= jp_mark;
 	jr_line   <= jp_line;
 	jr_base   <= jp_base;
 	jr_stride <= jp_stride;
@@ -646,7 +680,6 @@ always @(posedge clk) begin : ctl
 	//////// display side: per-line state
 	if(line_done && Ld < H_cfg) begin
 		Ld        <= Ld + 1'd1;
-		disp_done <= disp_done + 1'd1;
 		if(in_rng(Ld, cl_dy[0], cl_dye[0])) da_ui <= da_ui + cl_sy[0];
 		if(in_rng(Ld, cl_dy[1], cl_dye[1])) da_bg <= da_bg + cl_sy[1];
 		if(in_rng(Ld, cv_dy,    cv_dye))    begin da_vy <= da_vy + cv_sy; da_vc <= da_vc + cv_csy; end
@@ -914,11 +947,8 @@ always @(posedge clk) begin : ctl
 				da_bg     <= cl_oy[1];
 				da_vy     <= cv_oy;
 				da_vc     <= cv_coy;
-				disp_done <= 0;
-				tu_v      <= 0;
-				tb_v      <= 0;
-				ty_v      <= 0;
-				tc_v      <= 0;
+				sl_v      <= 0;
+				sl_a      <= 0;
 				frame_cnt <= frame_cnt + 1'd1;
 				started   <= 1;
 				pub0      <= 1;
@@ -955,8 +985,16 @@ always @(posedge clk) begin : ctl
 					st      <= S_DESC0;
 				end
 			end
+			else if(P < Ld && Ld <= H_cfg) begin
+				// behind the display: its lines are shown (or missed) already
+				P     <= Ld;
+				fa_ui <= da_ui;
+				fa_bg <= da_bg;
+				fa_vy <= da_vy;
+				fa_vc <= da_vc;
+			end
 			else if(P < H_cfg) begin
-				if({1'b0, P} < {1'b0, disp_done} + 13'd4) begin
+				if({1'b0, P} < {1'b0, Ld} + 13'd4) begin
 					j         <= 0;
 					fsel_wait <= 1;
 					st        <= S_FSEL;
@@ -970,7 +1008,13 @@ always @(posedge clk) begin : ctl
 		// jr_* are the job's parameters registered: wait one clock for them
 		S_FSEL:
 			if(fsel_wait) fsel_wait <= 0;
-			else if(!jr_wait) begin
+			else if(jr_wait) begin
+				// no free slot until the display moves on; give up the
+				// frame's fetching at the vertical sync
+				if(fr_pend) st <= S_FWAIT;
+			end
+			else begin
+				if(jr_mark) sl_u[{jr_grp, jr_slot}] <= P;
 				j_line   <= jr_line;
 				j_base   <= jr_base;
 				j_stride <= jr_stride;
@@ -979,7 +1023,10 @@ always @(posedge clk) begin : ctl
 				j_dest   <= jr_dest;
 				j_grp    <= jr_grp;
 				j_slot   <= jr_slot;
-				if(j == 3'd4 || j == 3'd6) c_fetch <= jr_need;
+				if(j == 3'd4 || j == 3'd6) begin
+					c_fetch <= jr_need;
+					c_slot  <= jr_slot;
+				end
 				st       <= jr_need ? S_FMUL : S_FNEXT;
 			end
 
@@ -1010,22 +1057,23 @@ always @(posedge clk) begin : ctl
 				3'd3: m_u[j_slot] <= a[2:0];
 				default: m_v[j_slot] <= a[2:0];
 			endcase
-			// the slot's old line is not in use any more (see jp_wait)
-			if(j_dest == 3'd0) tu_v[j_slot] <= 0;
-			if(j_dest == 3'd1) tb_v[j_slot] <= 0;
-			if(j_dest == 3'd2) ty_v[j_slot] <= 0;
-			if(j_dest == 3'd3) tc_v[j_slot] <= 0;
+			// the slot's old line is not needed any more (see jobp); V
+			// lands in the slot U took
+			if(j_dest != 3'd4) begin
+				sl_a[{j_grp, j_slot}]   <= 1;
+				sl_v[{j_grp, j_slot}]   <= 0;
+				sl_tag[{j_grp, j_slot}] <= j_line;
+				sl_u[{j_grp, j_slot}]   <= P;
+			end
 			st <= S_FISSUE;
 		end
 
 		S_FISSUE:
 			if(!ddr_rd) begin
 				if(!j_left) begin
-					// all bursts counted: the line is ready once they have landed
-					if(j_dest == 3'd0) begin tu[j_slot] <= j_line; tu_v[j_slot] <= 1; end
-					if(j_dest == 3'd1) begin tb[j_slot] <= j_line; tb_v[j_slot] <= 1; end
-					if(j_dest == 3'd2) begin ty[j_slot] <= j_line; ty_v[j_slot] <= 1; end
-					if(j_dest == 3'd4) begin tc[j_slot] <= j_line; tc_v[j_slot] <= 1; end
+					// all bursts counted: the line is ready once they have
+					// landed (chroma once V's are counted too)
+					if(j_dest != 3'd3) sl_v[{j_grp, j_slot}] <= 1;
 					st <= S_FNEXT;
 				end
 				else if(ff_n < INFLIGHT[3:0]) begin
@@ -1081,42 +1129,37 @@ always @(posedge clk) begin : ctl
 		pub_t    <= ~pub_t;
 		und      <= started && !line_rdy;
 		b_line   <= Ld;
-		b_ok     <= line_rdy;
+		b_ok_ui  <= rdy_ui;
+		b_ok_bg  <= rdy_bg;
+		b_ok_v   <= rdy_v;
 		b_ui     <= cl_en[0] && in_rng(Ld, cl_dy[0], cl_dye[0]);
 		b_bg     <= cl_en[1] && in_rng(Ld, cl_dy[1], cl_dye[1]);
 		b_v      <= v_need;
-		b_su     <= nu[1:0];
-		b_sb     <= nbg[1:0];
-		b_yst    <= na[1:0];
-		b_ysb    <= nb[1:0];
-		b_cst    <= nca[1:0];
-		b_csb    <= ncb[1:0];
-		b_pui    <= m_ui[nu[1:0]];
-		b_pbg    <= m_bg[nbg[1:0]];
-		b_pv     <= {m_v[ncb[1:0]], m_v[nca[1:0]], m_u[ncb[1:0]], m_u[nca[1:0]], m_y[nb[1:0]], m_y[na[1:0]]};
+		b_su     <= d_su;
+		b_sb     <= d_sb;
+		b_yst    <= d_ya;
+		b_ysb    <= d_yb;
+		b_cst    <= d_ca;
+		b_csb    <= d_cb;
+		b_pui    <= m_ui[d_su];
+		b_pbg    <= m_bg[d_sb];
+		b_pv     <= {m_v[d_cb], m_v[d_ca], m_u[d_cb], m_u[d_ca], m_y[d_yb], m_y[d_ya]};
 		b_fy     <= da_vy[15:8];
 		b_cfy    <= da_vc[15:8];
 	end
 
 	//////// FIFO and slot counters
 	ff_n <= ff_n + (push ? 4'd1 : 4'd0) - (h_pop ? 4'd1 : 4'd0);
-	for(i = 0; i < 4; i = i + 1) begin
-		cnt_u[i] <= cnt_u[i] + ((push_line && push_grp == G_UI  && push_slot == i) ? 4'd1 : 4'd0)
-		                     - ((pop_line  && h_grp    == G_UI  && h_slot    == i) ? 4'd1 : 4'd0);
-		cnt_b[i] <= cnt_b[i] + ((push_line && push_grp == G_BG  && push_slot == i) ? 4'd1 : 4'd0)
-		                     - ((pop_line  && h_grp    == G_BG  && h_slot    == i) ? 4'd1 : 4'd0);
-		cnt_y[i] <= cnt_y[i] + ((push_line && push_grp == G_Y   && push_slot == i) ? 4'd1 : 4'd0)
-		                     - ((pop_line  && h_grp    == G_Y   && h_slot    == i) ? 4'd1 : 4'd0);
-		cnt_c[i] <= cnt_c[i] + ((push_line && push_grp == G_C   && push_slot == i) ? 4'd1 : 4'd0)
-		                     - ((pop_line  && h_grp    == G_C   && h_slot    == i) ? 4'd1 : 4'd0);
-	end
+	for(i = 0; i < 16; i = i + 1)
+		sl_cnt[i] <= sl_cnt[i] + ((push_line && {push_grp, push_slot} == i) ? 4'd1 : 4'd0)
+		                       - ((pop_line  && {h_grp,    h_slot}    == i) ? 4'd1 : 4'd0);
 end
 
 ////////////////////////////  pixel side: per-line state  ////////////////////////////
 
 reg  [2:0] pub_s = 0;
 reg [11:0] p_line = 12'hFFF;
-reg        p_ok = 0, p_ui = 0, p_bg = 0, p_v = 0;
+reg        p_ok_ui = 0, p_ok_bg = 0, p_ok_v = 0, p_ui = 0, p_bg = 0, p_v = 0;
 reg  [1:0] p_su = 0, p_sb = 0, p_yst = 0, p_ysb = 0, p_cst = 0, p_csb = 0, p_pui = 0, p_pbg = 0;
 reg [17:0] p_pv = 0;
 reg  [7:0] p_fy = 0, p_cfy = 0;
@@ -1133,7 +1176,7 @@ always @(posedge clk_px) begin : lnstate
 	pub_s <= {pub_s[1:0], pub_t};
 	if(pub_s[2] ^ pub_s[1]) begin
 		p_line <= b_line;
-		{p_ok, p_ui, p_bg, p_v} <= {b_ok, b_ui, b_bg, b_v};
+		{p_ok_ui, p_ok_bg, p_ok_v, p_ui, p_bg, p_v} <= {b_ok_ui, b_ok_bg, b_ok_v, b_ui, b_bg, b_v};
 		{p_su, p_sb, p_yst, p_ysb, p_cst, p_csb, p_pui, p_pbg} <= {b_su, b_sb, b_yst, b_ysb, b_cst, b_csb, b_pui, b_pbg};
 		p_pv  <= b_pv;
 		p_fy  <= b_fy;
@@ -1142,9 +1185,11 @@ always @(posedge clk_px) begin : lnstate
 
 	// a line starts: its pixel reaches stage 0 next clock
 	if(i_de && !de0) begin
-		ln_ui    <= (p_line == yl) && p_ok && p_ui;
-		ln_bg    <= (p_line == yl) && p_ok && p_bg;
-		ln_v     <= (p_line == yl) && p_ok && p_v;
+		// a layer whose lines are late is left out of the line, the
+		// others are drawn
+		ln_ui    <= (p_line == yl) && p_ok_ui && p_ui;
+		ln_bg    <= (p_line == yl) && p_ok_bg && p_bg;
+		ln_v     <= (p_line == yl) && p_ok_v  && p_v;
 		ln_su    <= p_su;
 		ln_sb    <= p_sb;
 		ln_ys_t  <= p_yst;

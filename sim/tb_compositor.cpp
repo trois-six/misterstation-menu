@@ -74,6 +74,7 @@ struct Bench {
 	uint64_t mcyc = 0, pcyc = 0, t_mem = 0, t_px = 0;
 	std::deque<Read> reads;
 	int busy_pct = 25, gap_pct = 15, lat_min = 10, lat_max = 60;
+	uint64_t stall_every = 0, stall_len = 0;   // the port refuses commands for stall_len clocks every stall_every
 	int inflight = 0, max_inflight = 0;   // read beats in flight (port load)
 	uint64_t beats = 0, frame_beats = 0;  // read beats delivered, in the last frame
 	Mode mode = M1080;
@@ -109,7 +110,7 @@ struct Bench {
 	}
 
 	void mem_edge() {
-		bool busy = (int)(rnd() % 100) < busy_pct;
+		bool busy = (int)(rnd() % 100) < busy_pct || (stall_every && mcyc % stall_every < stall_len);
 		dut->clk = 0;
 		dut->eval();
 		dut->ddr_busy = busy;
@@ -225,6 +226,19 @@ struct Bench {
 
 static int total_fail = 0;
 
+// underrun count when the last frame started (see run_frames), or -1
+static int64_t g_u0 = -1;
+
+// run n frames; the last one is the one check() compares, and no line of
+// it may be late (underrun)
+static void run_frames(Bench &b, int n)
+{
+	if (n > 1) b.frames(n - 1);
+	for (int i = 0; i < 20000; i++) b.step();   // the status block of that vertical sync
+	g_u0 = mem.rd32(MST_STAT_ADDR + MST_S_UNDERRUNS);
+	b.frames(1);
+}
+
 static void fill_random(uint32_t a, uint32_t n)
 {
 	for (uint32_t i = 0; i < n; i++) mem.wr(a + i, (uint8_t)rnd());
@@ -307,11 +321,64 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		printf("[%s] FAIL status output size %08x\n", name, mem.rd32(st + MST_S_OUT_SIZE));
 		bad++;
 	}
+	if (g_u0 >= 0 && mem.rd32(st + MST_S_UNDERRUNS) != (uint32_t)g_u0) {
+		printf("[%s] FAIL %u underrun lines in the frame\n", name, mem.rd32(st + MST_S_UNDERRUNS) - (uint32_t)g_u0);
+		bad++;
+	}
+	g_u0 = -1;
 	printf("[%s] %s: %ux%u, %d mismatches, checksum %08x, frame %u, underruns %u, state %02x, DDR reads %.0f MB/s at 60 Hz\n",
 	       name, bad ? "FAIL" : "ok", f.out_w, f.out_h, bad, mem.rd32(st + MST_S_CHECKSUM), mem.rd32(st + MST_S_FRAME),
 	       mem.rd32(st + MST_S_UNDERRUNS), mem.rd32(st + MST_S_STATE) & 0xFF, b.frame_beats * 8 * 60 / 1e6);
 	total_fail += bad ? 1 : 0;
 	return cfg;
+}
+
+// late lines: with lines missing (underruns), each output row of the last
+// frame must be the model's row, or the model's row without the layers
+// that were late; a row where only the video was late must still show the
+// UI and the background (one readiness per layer). Returns the rows
+// drawn without their video but with the UI.
+static int check_late(Bench &b, const char *name, const mst_lfb &lfb, uint32_t hdmi_w, uint32_t hdmi_h,
+                      const mst_config *prev)
+{
+	mst_frame f;
+	memset(&f, 0, sizeof(f));
+	f.out_w = hdmi_w;
+	f.out_h = hdmi_h;
+	f.lfb = lfb;
+	f.fb_shown = 1;
+	f.rd = model_rd;
+	f.scaler = model_scaler;
+
+	mst_config cfg, c;
+	mst_ref_config(&f, prev, &cfg);
+	std::vector<uint8_t> ref[4];
+	for (int k = 0; k < 4; k++) {   // bit 0: no video, bit 1: no UI
+		c = cfg;
+		if (k & 1) c.video.enable = 0;
+		if (k & 2) c.layer[0].enable = 0;
+		ref[k].resize(f.out_w * f.out_h * 3);
+		mst_ref_compose(&f, &c, ref[k].data());
+	}
+	int bad = 0, late[4] = { 0, 0, 0, 0 };
+	for (uint32_t y = 0; y < f.out_h; y++) {
+		int k;
+		for (k = 0; k < 4; k++) {
+			bool same = true;
+			for (uint32_t x = 0; x < f.out_w && same; x++)
+				same = !memcmp(&ref[k][3 * (y * f.out_w + x)], &b.last[3 * (y * MST_MAX_OUT_W + x)], 3);
+			if (same) break;
+		}
+		if (k == 4) {
+			if (bad < 5) printf("[%s] row %u is none of the model's rows\n", name, y);
+			bad++;
+		}
+		else late[k]++;
+	}
+	printf("[%s] %s: rows as the model %d, without the video %d, without the UI %d, without both %d\n", name,
+	       bad || !late[1] ? "FAIL" : "ok", late[0], late[1], late[2], late[3]);
+	total_fail += (bad || !late[1]) ? 1 : 0;
+	return late[1];
 }
 
 int main(int argc, char **argv)
@@ -334,14 +401,14 @@ int main(int argc, char **argv)
 	b.set_lfb(lfb, 1);
 
 	// 1. no descriptor: Main's framebuffer, opaque, x3
-	b.frames(3);
+	run_frames(b, 3);
 	mst_config prev = check(b, "default x3", lfb, 1, hw, hh, nullptr);
 
 	// 2. Main's framebuffer off: the noise background
 	b.safe_point();
 	lfb.en = 0;
 	b.set_lfb(lfb, 0);
-	b.frames(2);
+	run_frames(b, 2);
 	prev = check(b, "noise", lfb, 0, hw, hh, nullptr);
 
 	// 3. descriptor: UI over video over background over a colour
@@ -378,7 +445,7 @@ int main(int argc, char **argv)
 		fill_random(BUF0 + 0x10000, 80 * 60);
 		fill_random(BUF0 + 0x20000, 80 * 60);
 		write_desc(d);
-		b.frames(2);
+		run_frames(b, 2);
 		prev = check(b, "layers", lfb, 1, hw, hh, nullptr);
 
 		// 4. video above a premultiplied UI, odd strides and offsets,
@@ -407,7 +474,7 @@ int main(int argc, char **argv)
 		v.csc = mst_csc_bt709_limited;
 		fill_random(BUF0, 0x30000);
 		write_desc(d);
-		b.frames(2);
+		run_frames(b, 2);
 		prev = check(b, "premul, video above, odd strides", lfb, 1, hw, hh, &prev);
 
 		// 5. torn descriptor (odd sequence): the previous configuration stays
@@ -417,7 +484,7 @@ int main(int argc, char **argv)
 		t.bg_color = 0xFF00FF;
 		t.video.dst_x = 10;
 		write_desc(t);
-		b.frames(2);
+		run_frames(b, 2);
 		// the model sees the torn table too and keeps prev
 		prev = check(b, "torn", lfb, 1, hw, hh, &prev);
 
@@ -426,7 +493,7 @@ int main(int argc, char **argv)
 		d.seq = 6;
 		d.lfb_guard = 1280 | 720u << 16;
 		write_desc(d);
-		b.frames(2);
+		run_frames(b, 2);
 		prev = check(b, "guard", lfb, 1, hw, hh, &prev);
 
 		// 7. 720p output, Main's 1280x720 RGB565 framebuffer 1:1, UI follows
@@ -452,7 +519,7 @@ int main(int argc, char **argv)
 		fill_random(BUF0, 0xC0000);
 		fill_random(LFB, 1280 * 720 * 2);
 		write_desc(d);
-		b.frames(3);
+		run_frames(b, 3);
 		prev = check(b, "720p rgb565 ui", lfb, 1, hw, hh, &prev);
 
 		// 8. full HD, 1:1 ARGB UI and a 1280x720 video: the bandwidth case
@@ -480,7 +547,7 @@ int main(int argc, char **argv)
 		if (getenv("MST_LAT")) b.lat_max = atoi(getenv("MST_LAT"));
 		b.frames(3);
 		uint32_t u0 = mem.rd32(MST_STAT_ADDR + MST_S_UNDERRUNS);
-		b.frames(2);
+		run_frames(b, 2);
 		prev = check(b, "1080p argb ui + 720p video", lfb, 1, hw, hh, &prev);
 		uint32_t u1 = mem.rd32(MST_STAT_ADDR + MST_S_UNDERRUNS);
 		if (u1 != u0) {
@@ -504,7 +571,7 @@ int main(int argc, char **argv)
 		v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2 - 16384;
 		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
 		write_desc(d);
-		b.frames(2);
+		run_frames(b, 2);
 		prev = check(b, "1080p, 960x540 ui x2 + 640x360 video", lfb, 1, hw, hh, &prev);
 
 		// 10. the same UI alone: every line and column twice, the frame
@@ -512,8 +579,70 @@ int main(int argc, char **argv)
 		d.seq = 14;
 		v.enable = 0;
 		write_desc(d);
-		b.frames(2);
+		run_frames(b, 2);
 		prev = check(b, "1080p, 960x540 ui x2 alone", lfb, 1, hw, hh, &prev);
+
+		// 11 - 16. vertical downscales beyond 2x, where each output line's
+		//     source lines are more than 3 lines below the previous one's:
+		//     a 640x480 video into 256x192 (2.5x) ... 80x60 (8x), and a
+		//     1920x1080 video into 480x135 (4x by 8x), under the UI with
+		//     partly transparent pixels
+		for (uint32_t i = 0; i < 960 * 540; i++) mem.wr(LFB + 4 * i + 3, (uint8_t)(rnd() & 0x7F));
+		static const struct { uint32_t sw, sh, dw, dh; const char *name; } shr[] = {
+			{ 640, 480, 256, 192, "video shrunk 2.5x" },
+			{ 640, 480, 213, 160, "video shrunk 3x" },
+			{ 640, 480, 160, 120, "video shrunk 4x" },
+			{ 640, 480, 107, 80, "video shrunk 6x" },
+			{ 640, 480, 80, 60, "video shrunk 8x" },
+			{ 1920, 1080, 480, 135, "1080p video shrunk 4x by 8x" },
+		};
+		fill_random(BUF0, 0x300000);
+		for (const auto &c : shr) {
+			d.seq += 2;
+			v.enable = 1; v.opacity = 255;
+			v.src_w = c.sw; v.src_h = c.sh; v.stride_y = c.sw; v.stride_c = (c.sw + 1) / 2;
+			v.base_y = BUF0; v.base_u = BUF0 + 0x200000; v.base_v = BUF0 + 0x280000;
+			v.dst_x = 300; v.dst_y = 200; v.dst_w = c.dw; v.dst_h = c.dh;
+			mst_scale_centered(c.sw, c.dw, &v.step_x, &v.offs_x);
+			mst_scale_centered(c.sh, c.dh, &v.step_y, &v.offs_y);
+			v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2;
+			v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
+			write_desc(d);
+			run_frames(b, 2);
+			prev = check(b, c.name, lfb, 1, hw, hh, &prev);
+		}
+
+		// 17. a background shrunk 8x vertically (nearest: each output line
+		//     is 8 source lines below the previous one) under the video
+		d.seq += 2;
+		d.bg.enable = 1; d.bg.fmt = MST_FMT_RGB565; d.bg.swap_rb = 0; d.bg.opacity = 255;
+		d.bg.base = BUF1; d.bg.stride = 480 * 2; d.bg.src_w = 480; d.bg.src_h = 1080;
+		d.bg.dst_x = 0; d.bg.dst_y = 500; d.bg.dst_w = 1920; d.bg.dst_h = 135;
+		mst_scale_nearest(480, 1920, &d.bg.step_x, &d.bg.offs_x);
+		mst_scale_nearest(1080, 135, &d.bg.step_y, &d.bg.offs_y);
+		fill_random(BUF1, 480 * 1080 * 2);
+		write_desc(d);
+		run_frames(b, 2);
+		prev = check(b, "background shrunk 8x", lfb, 1, hw, hh, &prev);
+
+		// 18. late video lines: a 1280x720 video full screen, and the port
+		//     refusing every command for 7,000 clocks (three and a half lines)
+		//     every 60,000; the UI's lines (fetched first for each line)
+		//     are there more often than the video's
+		d.seq += 2;
+		d.bg.enable = 0;
+		v.src_w = 1280; v.src_h = 720; v.stride_y = 1280; v.stride_c = 640;
+		v.base_y = BUF0; v.base_u = BUF0 + 0x100000; v.base_v = BUF0 + 0x180000;
+		v.dst_x = 0; v.dst_y = 0; v.dst_w = 1920; v.dst_h = 1080;
+		mst_scale_centered(1280, 1920, &v.step_x, &v.offs_x);
+		mst_scale_centered(720, 1080, &v.step_y, &v.offs_y);
+		v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2;
+		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
+		write_desc(d);
+		b.stall_every = 60000; b.stall_len = 7000;
+		b.frames(2);
+		check_late(b, "late video lines", lfb, hw, hh, &prev);
+		b.stall_every = b.stall_len = 0;
 	}
 
 	printf("%s: %d failing scenario(s), %llu memory and %llu pixel clocks, at most %d read beats in flight\n",
