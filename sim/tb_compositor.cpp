@@ -783,8 +783,22 @@ int main(int argc, char **argv)
 		v.cstep_x = v.step_x / 2; v.coffs_x = v.offs_x / 2 - 16384;
 		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
 		write_desc(d);
+		// a fast port: the other status words are written well before the
+		// frame's checksum crosses over (about 82 clocks + latency, against
+		// 32 pixel clocks = 170 memory clocks)
+		int busy = b.busy_pct, gap = b.gap_pct, lmin = b.lat_min, lmax = b.lat_max;
+		b.busy_pct = 0; b.gap_pct = 0; b.lat_min = 2; b.lat_max = 8;
 		run_frames(b, 3);
-		prev = check(b, "640x480, checksum of the frame", lfb, 1, hw, hh, &prev);
+		prev = check(b, "640x480", lfb, 1, hw, hh, &prev);
+		// a frame unlike the one before it (another colour under the UI):
+		// the status block must carry its checksum, not the previous one's
+		b.safe_point();
+		d.seq += 2;
+		d.bg_color ^= 0x5A3C0F;
+		write_desc(d);
+		run_frames(b, 2);
+		prev = check(b, "640x480, checksum of a new frame", lfb, 1, hw, hh, &prev);
+		b.busy_pct = busy; b.gap_pct = gap; b.lat_min = lmin; b.lat_max = lmax;
 
 		// 26. Main's 8 bpp framebuffer (fb_cmd format 8), 320x240 x2, its
 		//     palette 4 KiB below it, without a table: shown as the
