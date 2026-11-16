@@ -7,9 +7,9 @@ BUILD  ?= ../build/tools
 .PHONY: all clean
 all: $(BUILD)/devmem_bw $(BUILD)/mstctl
 
-$(BUILD)/devmem_bw: devmem_bw.c
+$(BUILD)/devmem_bw: devmem_bw.c ../model/mst_abi.h
 	@mkdir -p $(BUILD)
-	$(ZIGCC) $(CFLAGS) -o $@ $<
+	$(ZIGCC) $(CFLAGS) -I../model -o $@ $<
 
 $(BUILD)/mstctl: mstctl.c ../model/mst_ref.c ../model/mst_ref.h ../model/mst_abi.h
 	@mkdir -p $(BUILD)

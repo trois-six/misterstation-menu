@@ -16,7 +16,11 @@
  *                                      frame (status block) with the model's
  *   mstctl check                       are the test layers still intact in DDR
  *   mstctl enable UI BG VIDEO          switch layers (0 / 1 each)
- *   mstctl wipe                        zero the free regions used by setup
+ *   mstctl wipe                        zero the test region used by setup
+ *
+ * The test layers live in the tools' region (MST_TEST_ADDR, the end of
+ * BUF1), out of MiSTerStation's video ring. Stop MiSTerStation first
+ * (misterstation.sh --stop): it rewrites the descriptor at every change.
  *
  * Copyright (C) 2026 MiSTerStation contributors
  */
@@ -47,7 +51,10 @@ static uint8_t *map(uint32_t addr, uint32_t size)
 	return p;
 }
 
-static uint32_t rd32(const volatile uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+/* one 32-bit access (the core writes the status block meanwhile; the
+ * mappings are 4-byte aligned) */
+static uint32_t rd32(const volatile uint8_t *p) { return *(const volatile uint32_t *)(const volatile void *)p; }
+static void wr32(volatile uint8_t *p, uint32_t v) { *(volatile uint32_t *)(volatile void *)p = v; }
 
 static void dmb(void) { __sync_synchronize(); }
 
@@ -64,40 +71,51 @@ static void status(void)
 	       rd32(s + MST_S_CHECKSUM));
 }
 
-/* write a descriptor under the sequence lock */
+/* raw table word i, little-endian */
+static uint32_t raw32(const uint8_t *raw, int i)
+{
+	return raw[4 * i] | raw[4 * i + 1] << 8 | raw[4 * i + 2] << 16 | (uint32_t)raw[4 * i + 3] << 24;
+}
+
+/* write a descriptor under the sequence lock, seq with single 32-bit
+ * stores (a byte-wise even seq could be seen half written) */
 static void publish(struct mst_desc *d)
 {
 	volatile uint8_t *p = desc_page();
 	uint8_t raw[MST_DESC_SIZE];
 	uint32_t seq = rd32(p + MST_OFF_SEQ);
 	seq = (seq | 1) + 1;              /* next even */
-	d->seq = seq - 1;                 /* odd while writing */
-	mst_desc_pack(d, raw);
-	for (int i = 8; i < 12; i++) p[i] = raw[i];
+	wr32(p + MST_OFF_SEQ, seq - 1);   /* odd while writing */
 	dmb();
-	for (int i = 0; i < (int)MST_DESC_SIZE; i++) if (i < 8 || i >= 12) p[i] = raw[i];
+	d->seq = seq - 1;
+	mst_desc_pack(d, raw);
+	for (int i = 0; i < (int)MST_DESC_SIZE / 4; i++)
+		if (4 * i != MST_OFF_SEQ) wr32(p + 4 * i, raw32(raw, i));
+	dmb();
+	wr32(p + MST_OFF_SEQ, seq);
 	dmb();
 	d->seq = seq;
-	mst_desc_pack(d, raw);
-	for (int i = 8; i < 12; i++) p[i] = raw[i];
-	dmb();
 }
 
 static void read_desc(struct mst_desc *d)
 {
 	volatile uint8_t *p = desc_page();
 	uint8_t raw[MST_DESC_SIZE];
-	for (int i = 0; i < (int)MST_DESC_SIZE; i++) raw[i] = p[i];
+	for (int i = 0; i < (int)MST_DESC_SIZE; i += 4) {
+		uint32_t w = rd32(p + i);
+		raw[i] = (uint8_t)w; raw[i + 1] = (uint8_t)(w >> 8); raw[i + 2] = (uint8_t)(w >> 16); raw[i + 3] = (uint8_t)(w >> 24);
+	}
 	mst_desc_unpack(raw, d);
 }
 
-/* test images */
+/* test images, in the tools' region */
 #define VW 320
 #define VH 240
-#define V_Y  (MST_BUF1_ADDR)
-#define V_U  (MST_BUF1_ADDR + 0x20000)
-#define V_V  (MST_BUF1_ADDR + 0x30000)
-#define BGI  (MST_BUF0_ADDR)
+#define V_Y  (MST_TEST_ADDR)
+#define V_U  (MST_TEST_ADDR + 0x20000)
+#define V_V  (MST_TEST_ADDR + 0x30000)
+#define BGI  (MST_TEST_ADDR + 0x40000)
+#define TEST_USED 0x80000u              /* setup writes below TEST + 0x80000 */
 
 static void bars(uint32_t x, uint32_t y, uint8_t *Y, uint8_t *U, uint8_t *V)
 {
@@ -157,7 +175,7 @@ static void setup(unsigned vop, unsigned uiop, int above)
 
 /* local copies of the DDR regions the model reads */
 struct region { uint32_t addr, size; uint8_t *data; };
-static struct region regions[4];
+static struct region regions[3];
 
 static void snap(int i, uint32_t addr, uint32_t size)
 {
@@ -165,6 +183,7 @@ static void snap(int i, uint32_t addr, uint32_t size)
 	regions[i].addr = addr;
 	regions[i].size = size;
 	regions[i].data = malloc(size);
+	if (!regions[i].data) { fprintf(stderr, "out of memory (%u bytes)\n", size); exit(1); }
 	memcpy(regions[i].data, m, size);
 	munmap(m, size);
 }
@@ -172,7 +191,7 @@ static void snap(int i, uint32_t addr, uint32_t size)
 static uint8_t model_rd(void *ctx, uint32_t a)
 {
 	(void)ctx;
-	for (int i = 0; i < 4; i++)
+	for (int i = 0; i < 3; i++)
 		if (regions[i].data && a >= regions[i].addr && a - regions[i].addr < regions[i].size)
 			return regions[i].data[a - regions[i].addr];
 	return 0;
@@ -194,18 +213,26 @@ static int verify(void)
 	struct mst_frame f;
 	struct mst_config cfg;
 	uint32_t sw, sh, stride, lw = rd32(st + MST_S_LFB_SIZE) & 0xFFFF, lh = rd32(st + MST_S_LFB_SIZE) >> 16;
+	uint32_t ver = rd32(st + MST_S_VERSION);
 	uint8_t *ref;
 	uint32_t want, got[3];
 
-	if (rd32(st + MST_S_VERSION) != MST_VERSION) {
+	if (ver >> 16 != MST_VERSION >> 16 || (ver & 0xFFFF) < 1) {
 		/* 1.0 cores computed another checksum (rotate-xor) */
 		printf("verify: the core reports ABI version %08x, this tool %08x: checksums not comparable\n",
-		       rd32(st + MST_S_VERSION), MST_VERSION);
+		       ver, MST_VERSION);
 		return 2;
 	}
 	memset(&f, 0, sizeof(f));
 	f.out_w = rd32(st + MST_S_OUT_SIZE) & 0xFFFF;
 	f.out_h = rd32(st + MST_S_OUT_SIZE) >> 16;
+	/* sizes from DDR: the core's 12-bit fields, a status block of the
+	 * right version but bogus sizes must not overrun the buffers */
+	if (!f.out_w || !f.out_h || f.out_w > MST_MAX_OUT_W || f.out_h > MST_MAX_OUT_H || lw > 4095 || lh > 4095) {
+		printf("verify: implausible sizes in the status block (output %ux%u, framebuffer %ux%u)\n", f.out_w, f.out_h,
+		       lw, lh);
+		return 2;
+	}
 	f.fb_shown = (rd32(st + MST_S_STATE) & MST_ST_FB_SHOWN) != 0;
 	f.lfb.en = (rd32(st + MST_S_STATE) & MST_ST_LFB_EN) != 0;
 	f.lfb.fmt = 0x16;
@@ -224,9 +251,8 @@ static int verify(void)
 	f.rd = model_rd;
 
 	snap(0, MST_DESC_ADDR, 4096);
-	snap(1, MST_BUF0_ADDR & ~0xFFFu, 0x100000);
-	snap(2, MST_BUF1_ADDR, 0x40000);
-	snap(3, LFB_ADDR, lw * lh * 4 + 4096);
+	snap(1, MST_TEST_ADDR, TEST_USED);
+	snap(2, LFB_ADDR, (uint32_t)((size_t)lw * lh * 4 + 4096));
 	mst_ref_config(&f, NULL, &cfg);
 	if (cfg.noise) {
 		printf("verify: the base is the scaler's picture (Main's framebuffer off): not checkable\n");
@@ -234,7 +260,8 @@ static int verify(void)
 	}
 	if (cfg.layer[0].enable && cfg.layer[0].opacity)
 		printf("verify: the UI layer is visible; MiSTerStation must not draw meanwhile\n");
-	ref = malloc(f.out_w * f.out_h * 3);
+	ref = malloc((size_t)f.out_w * f.out_h * 3);
+	if (!ref) { fprintf(stderr, "out of memory\n"); return 1; }
 	mst_ref_compose(&f, &cfg, ref);
 	want = mst_frame_checksum(ref, f.out_w, f.out_h);
 	for (int i = 0; i < 3; i++) {
@@ -251,7 +278,7 @@ int main(int argc, char **argv)
 {
 	if (argc < 2) { fprintf(stderr, "usage: see the source\n"); return 2; }
 	if (!strcmp(argv[1], "status")) status();
-	else if (!strcmp(argv[1], "clear")) { volatile uint8_t *p = desc_page(); for (int i = 0; i < 0x128; i++) p[i] = 0; dmb(); }
+	else if (!strcmp(argv[1], "clear")) { volatile uint8_t *p = desc_page(); for (int i = 0; i < 0x128; i += 4) wr32(p + i, 0); dmb(); }
 	else if (!strcmp(argv[1], "setup") && argc >= 4) setup(atoi(argv[2]), atoi(argv[3]), argc > 4);
 	else if (!strcmp(argv[1], "opacity") && argc >= 4) {
 		struct mst_desc d;
@@ -292,8 +319,8 @@ int main(int argc, char **argv)
 		printf("video luma: %ld bad pixels\n", bad);
 	}
 	else if (!strcmp(argv[1], "wipe")) {
-		uint8_t *a = map(MST_BUF0_ADDR, 0x100000), *b = map(MST_BUF1_ADDR, 0x40000);
-		memset(a, 0, 0x100000); memset(b, 0, 0x40000); dmb();
+		uint8_t *a = map(MST_TEST_ADDR, TEST_USED);
+		memset(a, 0, TEST_USED); dmb();
 	}
 	else { fprintf(stderr, "unknown command\n"); return 2; }
 	return 0;
