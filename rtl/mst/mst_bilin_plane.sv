@@ -4,7 +4,8 @@
 // bilinearly from two source lines (top and bottom) held in four line
 // slots.
 //
-// Source line n is stored in slot n % 4, as 64-bit words (8 samples), even
+// A source line is stored in the slot the fetcher chose (mst_compositor
+// finds slots by tag), as 64-bit words (8 samples), even
 // words in bank E and odd words in bank O, so that the two horizontal
 // neighbours i and i + 1 are always read in the same clock (they are either
 // in the same word or in two consecutive words, one even and one odd). Each
