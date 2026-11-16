@@ -1,0 +1,43 @@
+# Weekly check for a new Menu_MiSTer release: an issue per release, and a
+# pull request when it merges without conflicts (tools/upstream-sync.sh,
+# docs/upstream.md).
+name: Menu_MiSTer upstream
+
+on:
+  schedule:
+    - cron: "23 5 * * 1" # Mondays, 05:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check the token
+        env:
+          UPSTREAM_TOKEN: ${{ secrets.UPSTREAM_TOKEN }}
+        run: |
+          if [ -z "$UPSTREAM_TOKEN" ]; then
+            echo "::error::The UPSTREAM_TOKEN secret is missing (docs/upstream.md)."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # the personal token, so that the pull request runs the other
+          # workflows (a GITHUB_TOKEN push does not)
+          token: ${{ secrets.UPSTREAM_TOKEN }}
+      - name: Merge a new release
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_TOKEN }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: tools/upstream-sync.sh

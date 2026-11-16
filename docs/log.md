@@ -1,5 +1,8 @@
 # Directory Update Log
 
+## 2026-11-16
+* **Creation**: [Following Menu_MiSTer's releases](upstream.md): the fork's history continues upstream's, the weekly workflow (issue per release, pull request on a clean merge), the token, the checks before merging.
+
 ## 2026-11-15
 * **Update**: [Compositor menu core design](design.md) 10.1: the CRC-32 checksum confirmed on the board (MATCH, non-zero, for the cases that gave 0 with ABI 1.0).
 * **Update**: [Compositor menu core design](design.md): the frame checksum is a CRC-32 (fixed, 10.1), the model and testbench checks of it (ten scenarios), build results of the rebuilt core (HDMI clock +0.357 ns, `clk_mem` +0.361 ns, all clocks met with seed 1).
