@@ -34,9 +34,11 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
     steps:
       # pull requests: the changed files come from the API, no checkout
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: github.event_name != 'pull_request'
-      - uses: dorny/paths-filter@v3
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         id: filter
         with:
           predicate-quantifier: every
@@ -50,8 +52,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: extractions/setup-just@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3
         with:
           just-version: ${{ env.JUST_VERSION }}
       - run: just docs
@@ -62,8 +66,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: extractions/setup-just@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3
         with:
           just-version: ${{ env.JUST_VERSION }}
       # Ubuntu 24.04's Verilator is 5.020 (the testbench is developed with
@@ -77,7 +83,7 @@ jobs:
           # Python is externally managed)
           pipx install "ziglang==$ZIG_VERSION"
       - run: just ci
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: board-tools
           path: build/tools/

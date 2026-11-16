@@ -27,7 +27,7 @@ jobs:
             echo "::error::The UPSTREAM_TOKEN secret is missing (docs/upstream.md)."
             exit 1
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           # the personal token, so that the pull request runs the other

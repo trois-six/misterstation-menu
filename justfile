@@ -62,7 +62,7 @@ release-rbf:
     rbf=output_files/menu.rbf
     sta=output_files/menu.sta.summary
     for f in "$rbf" "$sta"; do
-      [ -s "$f" ] || { echo "no $f: compile the core first (quartus_sh --flow compile menu)" >&2; exit 1; }
+      [ -s "$f" ] || { echo "no $f: compile the core first (tools/build.sh)" >&2; exit 1; }
     done
     stale=$(find menu.sv menu.qsf files.qip rtl sys -newer "$rbf" -type f | head -5)
     if [ -n "$stale" ]; then
