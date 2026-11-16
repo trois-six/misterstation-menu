@@ -17,7 +17,11 @@
 #   UPSTREAM_BRANCH  default master
 #   GH_TOKEN         for gh (issues, pull requests) and the push
 #   DRY_RUN=1        print the issue and pull request instead of creating
-#                    them, push nothing (local tests)
+#                    them: no remote, branch or commit is created, nothing
+#                    is pushed, the checkout is left as it was (local tests)
+#
+# The merge is made in a temporary worktree, so the checkout the script
+# runs from is never touched.
 set -euo pipefail
 
 UPSTREAM_URL=${UPSTREAM_URL:-https://github.com/MiSTer-devel/Menu_MiSTer.git}
@@ -25,13 +29,8 @@ UPSTREAM_BRANCH=${UPSTREAM_BRANCH:-master}
 DRY_RUN=${DRY_RUN:-0}
 LABEL=upstream
 
-if git remote get-url upstream >/dev/null 2>&1; then
-	git remote set-url upstream "$UPSTREAM_URL"
-else
-	git remote add upstream "$UPSTREAM_URL"
-fi
-git fetch -q upstream "$UPSTREAM_BRANCH"
-up=$(git rev-parse "upstream/$UPSTREAM_BRANCH")
+git fetch -q "$UPSTREAM_URL" "$UPSTREAM_BRANCH"
+up=$(git rev-parse FETCH_HEAD)
 head=$(git rev-parse HEAD)
 base=$(git merge-base "$head" "$up")
 if [ "$base" = "$up" ]; then
@@ -65,25 +64,42 @@ up_files=$(git diff --name-only "$base" "$up" -- . ':(exclude)releases')
 fork_files=$(git diff --name-only "$base" "$head")
 overlap=$(comm -12 <(sort <<<"$up_files") <(sort <<<"$fork_files") | sed '/^$/d')
 
-# The merge, in a branch from the followed one.
+# The merge, in a temporary worktree: on a new branch from the followed
+# one, or (dry run) on a detached HEAD that is never committed.
 target=$(git rev-parse --abbrev-ref HEAD)
-git switch -q -c "$branch"
+wt=$(mktemp -d)
+cleanup() {
+	git worktree remove --force "$wt" >/dev/null 2>&1 || true
+	rm -rf "$wt"
+	# no branch left behind when nothing is pushed
+	if [ "$DRY_RUN" != 1 ] && [ "${merged:-0}" != 1 ]; then git branch -q -D "$branch" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+if [ "$DRY_RUN" = 1 ]; then
+	git worktree add -q --detach "$wt" "$head"
+else
+	git worktree add -q -B "$branch" "$wt" "$head"
+fi
 merged=1
-git merge -q --no-ff --no-commit "$up" >/dev/null 2>&1 || merged=0
+git -C "$wt" merge -q --no-ff --no-commit "$up" >/dev/null 2>&1 || merged=0
 # The release bitstreams stay out of the fork.
-git rm -r -q --cached --ignore-unmatch releases >/dev/null
-rm -rf releases
-conflicts=$(git diff --name-only --diff-filter=U)
+git -C "$wt" rm -r -q --cached --ignore-unmatch releases >/dev/null
+rm -rf "$wt/releases"
+conflicts=$(git -C "$wt" diff --name-only --diff-filter=U)
 if [ -n "$conflicts" ]; then
 	merged=0
-	git merge --abort
-elif [ "$merged" = 0 ] && ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+	git -C "$wt" merge --abort
+elif [ "$merged" = 0 ] && ! git -C "$wt" rev-parse -q --verify MERGE_HEAD >/dev/null; then
 	echo "The merge failed before any conflict." >&2
 	exit 1
 else
 	merged=1
-	git commit -q -m "chore(upstream): merge menu_mister $release" \
-		-m "Menu_MiSTer $(git rev-parse --short "$up") ($UPSTREAM_URL), its releases/ left out."
+	if [ "$DRY_RUN" = 1 ]; then
+		git -C "$wt" merge --abort
+	else
+		git -C "$wt" commit -q -m "chore(upstream): merge menu_mister $release" \
+			-m "Menu_MiSTer $(git rev-parse --short "$up") ($UPSTREAM_URL), its releases/ left out."
+	fi
 fi
 
 list() { if [ -n "$1" ]; then sed 's/^/* `/; s/$/`/' <<<"$1"; else echo "(none)"; fi; }

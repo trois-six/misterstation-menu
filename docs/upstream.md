@@ -4,7 +4,7 @@ title: Following Menu_MiSTer's releases
 description: "How the fork follows Menu_MiSTer: its history continues upstream's, a weekly workflow opens an issue per upstream release and a pull request when it merges without conflicts, the token it needs, and what to check before merging."
 tags: [upstream, menu_mister, github-actions, playbook]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-16T12:12:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-16T13:04:33Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer", title: "Menu_MiSTer (master, releases/menu_*.rbf)" }
   - { id: gh-token, resource: "https://docs.github.com/en/actions/security-for-github-actions/security-guides/automatic-token-authentication", title: "GitHub Actions: GITHUB_TOKEN events do not trigger workflows" }
@@ -44,11 +44,25 @@ a release the fork has not merged:
 Upstream commits without a new release are left for the next release.
 Cost: about a minute of Actions per week.
 
-Local dry run (prints the issue, creates nothing):
+The merge runs in a temporary worktree: the checkout the script runs
+from is never touched. Local dry run (prints the issue and whether the
+merge is clean; adds no remote, creates no branch or commit, pushes
+nothing):
 
 ```sh
 DRY_RUN=1 tools/upstream-sync.sh
 ```
+
+## Line endings
+
+Menu_MiSTer's files mix CRLF and LF line endings, some within one file
+(`rtl/lfsr.v`, `sys/mt32pi.sv`). The fork keeps every file byte for byte
+as upstream has it (`.gitattributes`: `* -text`, no conversion), so that
+an upstream change of a file conflicts only where the fork changed it:
+lines the fork adds to a CRLF file end in CRLF too (`menu.sv`,
+`files.qip`, `menu.qsf`, `sys/emu_ports.vh`). Quartus Lite rewrites
+`LAST_QUARTUS_VERSION` in `menu.qsf` at each build; `tools/build.sh`
+restores it.
 
 ## The token
 

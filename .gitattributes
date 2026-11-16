@@ -1,0 +1,4 @@
+# Keep every file's line endings byte for byte. Menu_MiSTer's files mix
+# CRLF and LF (some within one file): a conversion would make every line
+# differ from upstream and every upstream change conflict.
+* -text
