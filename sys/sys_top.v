@@ -505,12 +505,23 @@ always@(posedge clk_sys) begin
 				case(cnt[3:0])
 					0: io_dout_sys <= {arxy, arx};
 					1: io_dout_sys <= {arxy, ary};
+`ifdef MISTER_COMPOSITOR
+					// what the official menu reports: Main's framebuffer
+					// while LFB_EN (the core shows it), not ascal's input
+					2: io_dout_sys <= {LFB_EN, LFB_EN | fb_en, LFB_EN ? LFB_FMT : fb_fmt};
+					3: io_dout_sys <= LFB_EN ? LFB_WIDTH : fb_width;
+					4: io_dout_sys <= LFB_EN ? LFB_HEIGHT : fb_height;
+					5: io_dout_sys <= LFB_EN ? LFB_BASE[15:0] : fb_base[15:0];
+					6: io_dout_sys <= LFB_EN ? LFB_BASE[31:16] : fb_base[31:16];
+					7: io_dout_sys <= LFB_EN ? LFB_STRIDE : fb_stride;
+`else
 					2: io_dout_sys <= {LFB_EN, FB_EN, FB_FMT};
 					3: io_dout_sys <= FB_WIDTH;
 					4: io_dout_sys <= FB_HEIGHT;
 					5: io_dout_sys <= FB_BASE[15:0];
 					6: io_dout_sys <= FB_BASE[31:16];
 					7: io_dout_sys <= FB_STRIDE;
+`endif
 				endcase
 			end
 `endif
