@@ -395,33 +395,40 @@ always @(posedge clk) begin
 	ncb  <= bclamp1(da_vc, cv_ch);
 end
 
-// the slots of line Ld's source lines and whether each layer's lines have
-// landed, registered: a line becomes ready one clock late (its data can
-// only land), and the slots it uses are not taken back before it is shown
-// (they are not free while Ld needs them)
-wire [2:0] f_u  = find(G_UI, nu);
-wire [2:0] f_bg = find(G_BG, nbg);
-wire [2:0] f_ya = find(G_Y,  na);
-wire [2:0] f_yb = find(G_Y,  nb);
-wire [2:0] f_ca = find(G_C,  nca);
-wire [2:0] f_cb = find(G_C,  ncb);
+// line Ld inside each layer, and Ld below the frame's height, registered
+// (Ld changes at line_done, at least four clocks before they are used)
+reg dr_ui = 0, dr_bg = 0, dr_v = 0, ld_lt_h = 0;
+always @(posedge clk) begin
+	dr_ui   <= in_rng(Ld, cl_dy[0], cl_dye[0]);
+	dr_bg   <= in_rng(Ld, cl_dy[1], cl_dye[1]);
+	dr_v    <= in_rng(Ld, cv_dy,    cv_dye);
+	ld_lt_h <= Ld < H_cfg;
+end
+
+// the slots of line Ld's source lines (registered), then whether each
+// layer's lines have landed (registered again): a line becomes ready late
+// (its data can only land), and the slots it uses are not taken back
+// before it is shown (they are not free while Ld needs them)
+reg [2:0] f_u = 0, f_bg = 0, f_ya = 0, f_yb = 0, f_ca = 0, f_cb = 0;
+always @(posedge clk) begin
+	f_u  <= find(G_UI, nu);
+	f_bg <= find(G_BG, nbg);
+	f_ya <= find(G_Y,  na);
+	f_yb <= find(G_Y,  nb);
+	f_ca <= find(G_C,  nca);
+	f_cb <= find(G_C,  ncb);
+end
 
 reg       v_need = 0, rdy_ui = 0, rdy_bg = 0, rdy_v = 0;
-reg [1:0] d_su = 0, d_sb = 0, d_ya = 0, d_yb = 0, d_ca = 0, d_cb = 0;
 wire      line_rdy = rdy_ui && rdy_bg && rdy_v;
+wire [1:0] d_su = f_u[1:0], d_sb = f_bg[1:0], d_ya = f_ya[1:0], d_yb = f_yb[1:0], d_ca = f_ca[1:0], d_cb = f_cb[1:0];
 always @(posedge clk) begin
-	v_need <= cv_en && in_rng(Ld, cv_dy, cv_dye);
-	rdy_ui <= !(cl_en[0] && in_rng(Ld, cl_dy[0], cl_dye[0])) || (f_u[2]  && !sl_cnt[{G_UI, f_u[1:0]}]);
-	rdy_bg <= !(cl_en[1] && in_rng(Ld, cl_dy[1], cl_dye[1])) || (f_bg[2] && !sl_cnt[{G_BG, f_bg[1:0]}]);
-	rdy_v  <= !(cv_en && in_rng(Ld, cv_dy, cv_dye)) ||
+	v_need <= cv_en && dr_v;
+	rdy_ui <= !(cl_en[0] && dr_ui) || (f_u[2]  && !sl_cnt[{G_UI, f_u[1:0]}]);
+	rdy_bg <= !(cl_en[1] && dr_bg) || (f_bg[2] && !sl_cnt[{G_BG, f_bg[1:0]}]);
+	rdy_v  <= !(cv_en && dr_v) ||
 	          (f_ya[2] && !sl_cnt[{G_Y, f_ya[1:0]}] && f_yb[2] && !sl_cnt[{G_Y, f_yb[1:0]}] &&
 	           f_ca[2] && !sl_cnt[{G_C, f_ca[1:0]}] && f_cb[2] && !sl_cnt[{G_C, f_cb[1:0]}]);
-	d_su   <= f_u[1:0];
-	d_sb   <= f_bg[1:0];
-	d_ya   <= f_ya[1:0];
-	d_yb   <= f_yb[1:0];
-	d_ca   <= f_ca[1:0];
-	d_cb   <= f_cb[1:0];
 end
 
 // palette writes
@@ -443,6 +450,7 @@ reg [31:0] applied_seq = 0;
 reg [31:0] underruns = 0;
 reg [10:0] st_bits = 0;
 reg [31:0] seq2 = 0;
+reg        seq_we = 0;
 reg        started = 0;
 reg        und = 0;
 reg        fr_pend = 0;
@@ -484,22 +492,25 @@ localparam S_WAITVBL = 5'd0,
            S_PAL     = 5'd21;
 
 reg  [4:0] st = S_WAITVBL;
-reg        fsel_wait;
+reg  [1:0] fsel_wait;
+reg        fw_settle;
 reg  [5:0] k;
 reg [63:0] w0, w1;
+reg        hd_bad, hd_torn, hd_guard;   // the header's checks (k = 3, used at k = 4)
+reg [23:0] hd_bg;
 reg        need_div;
 reg  [2:0] stat_i;
 
 // bounds check of the table's layers (S_CHK): layer ck_i, phase ck_ph
 reg  [2:0] ck_i;
-reg  [1:0] ck_ph;
-reg        ck_on;
+reg  [2:0] ck_ph;
+reg        ck_on, ck_zero, ck_bad;
 reg [31:0] ck_base;
-reg [11:0] ck_w, ck_h;
+reg [11:0] ck_h1;
 reg [15:0] ck_stride;
 reg [13:0] ck_bytes;
 reg [27:0] ck_prod;
-reg [32:0] ck_end;
+reg [32:0] ck_sum, ck_end;
 
 // the frame's checksum has arrived since the vertical sync (S_STAT)
 reg        ck_new = 0;
@@ -546,12 +557,21 @@ reg  [1:0] jp_slot;
 
 // line P's source lines, registered (P and the DDAs change in S_FNEXT,
 // one S_FWAIT clock before S_FSEL)
-reg        vin_p, uin_p, bin_p;
+reg        vin_p, uin_p, bin_p, pr_ui, pr_bg, pr_v;
 reg [11:0] pa, pb, pca, pcb, pl_ui, pl_bg;
+// S_FWAIT's decisions, registered: behind the display, a line left, room
+// ahead (P changes in S_FNEXT and S_FWAIT, which then wait a clock)
+reg        f_behind, f_more, f_room;
 always @(posedge clk) begin
+	pr_ui <= in_rng(P, cl_dy[0], cl_dye[0]);
+	pr_bg <= in_rng(P, cl_dy[1], cl_dye[1]);
+	pr_v  <= in_rng(P, cv_dy,    cv_dye);
 	vin_p <= cv_en    && in_rng(P, cv_dy,    cv_dye);
 	uin_p <= cl_en[0] && in_rng(P, cl_dy[0], cl_dye[0]);
 	bin_p <= cl_en[1] && in_rng(P, cl_dy[1], cl_dye[1]);
+	f_behind <= P < Ld && Ld <= H_cfg;
+	f_more   <= P < H_cfg;
+	f_room   <= {1'b0, P} < {1'b0, Ld} + 13'd4;
 	pa    <= bclamp0(fa_vy, cv_sh);
 	pb    <= bclamp1(fa_vy, cv_sh);
 	pca   <= bclamp0(fa_vc, cv_ch);
@@ -560,13 +580,9 @@ always @(posedge clk) begin
 	pl_bg <= nclamp(fa_bg, cl_sh[1]);
 end
 
+// stage 1: the job's line and memory parameters
+reg        jp_in;
 always @(*) begin : jobp
-	reg       in_p;
-	reg [2:0] hit;
-	reg       fr;
-	reg [1:0] fs;
-	integer   s;
-
 	jp_line   = 0;
 	jp_base   = 0;
 	jp_stride = 0;
@@ -574,11 +590,11 @@ always @(*) begin : jobp
 	jp_maxw   = 0;
 	jp_dest   = j;
 	jp_grp    = G_UI;
-	in_p      = 0;
+	jp_in     = 0;
 	case(j)
 		3'd0, 3'd1: begin
 			jp_line   = j[0] ? pl_bg : pl_ui;
-			in_p      = j[0] ? bin_p : uin_p;
+			jp_in     = j[0] ? bin_p : uin_p;
 			jp_grp    = j[0] ? G_BG : G_UI;
 			jp_base   = cl_base[j[0]];
 			jp_stride = cl_stride[j[0]];
@@ -588,7 +604,7 @@ always @(*) begin : jobp
 		end
 		3'd2, 3'd3: begin
 			jp_line   = j[0] ? pb : pa;
-			in_p      = vin_p;
+			jp_in     = vin_p;
 			jp_base   = cv_by;
 			jp_stride = cv_sty;
 			jp_bytes  = {2'b00, cv_sw};
@@ -598,7 +614,7 @@ always @(*) begin : jobp
 		end
 		default: begin
 			jp_line   = j[1] ? pcb : pca;
-			in_p      = vin_p;
+			jp_in     = vin_p;
 			jp_base   = j[0] ? cv_bv : cv_bu;
 			jp_stride = cv_stc;
 			jp_bytes  = {2'b00, cv_cw};
@@ -608,17 +624,52 @@ always @(*) begin : jobp
 		end
 	endcase
 
-	// the line in a slot of its group, or a free slot
-	hit = find(jp_grp, jp_line);
+end
+
+reg        jq_in;
+reg [11:0] jq_line;
+reg [31:0] jq_base;
+reg [15:0] jq_stride;
+reg [13:0] jq_bytes;
+reg [10:0] jq_maxw;
+reg  [2:0] jq_dest;
+reg  [1:0] jq_grp;
+always @(posedge clk) begin
+	jq_in     <= jp_in;
+	jq_line   <= jp_line;
+	jq_base   <= jp_base;
+	jq_stride <= jp_stride;
+	jq_bytes  <= jp_bytes;
+	jq_maxw   <= jp_maxw;
+	jq_dest   <= jp_dest;
+	jq_grp    <= jp_grp;
+end
+
+// which slots are free (registered: the fetcher changes them at least
+// three clocks before its next decision, the display only frees more)
+reg [15:0] sl_free = '1;
+always @(posedge clk) begin : slfree
+	integer i;
+	for(i = 0; i < 16; i = i + 1) sl_free[i] <= !sl_a[i] || sl_u[i] < Ld;
+end
+
+// stage 2: the line in a slot of its group, or a free slot
+always @(*) begin : jobs
+	reg [2:0] hit;
+	reg       fr;
+	reg [1:0] fs;
+	integer   s;
+
+	hit = find(jq_grp, jq_line);
 	fr  = 0;
 	fs  = 0;
 	for(s = 3; s >= 0; s = s - 1)
-		if(!sl_a[{jp_grp, s[1:0]}] || sl_u[{jp_grp, s[1:0]}] < Ld) begin
+		if(sl_free[{jq_grp, s[1:0]}]) begin
 			fr = 1;
 			fs = s[1:0];
 		end
 
-	if(jp_dest == 3'd4) begin
+	if(jq_dest == 3'd4) begin
 		// V: U's slot, fetched when U was
 		jp_need = c_fetch;
 		jp_wait = 0;
@@ -626,9 +677,9 @@ always @(*) begin : jobp
 		jp_slot = c_slot;
 	end
 	else begin
-		jp_need = in_p && !hit[2];
+		jp_need = jq_in && !hit[2];
 		jp_wait = jp_need && !fr;
-		jp_mark = in_p && hit[2];
+		jp_mark = jq_in && hit[2];
 		jp_slot = hit[2] ? hit[1:0] : fs;
 	end
 end
@@ -646,13 +697,13 @@ always @(posedge clk) begin
 	jr_need   <= jp_need;
 	jr_wait   <= jp_wait;
 	jr_mark   <= jp_mark;
-	jr_line   <= jp_line;
-	jr_base   <= jp_base;
-	jr_stride <= jp_stride;
-	jr_bytes  <= jp_bytes;
-	jr_maxw   <= jp_maxw;
-	jr_dest   <= jp_dest;
-	jr_grp    <= jp_grp;
+	jr_line   <= jq_line;
+	jr_base   <= jq_base;
+	jr_stride <= jq_stride;
+	jr_bytes  <= jq_bytes;
+	jr_maxw   <= jq_maxw;
+	jr_dest   <= jq_dest;
+	jr_grp    <= jq_grp;
 	jr_slot   <= jp_slot;
 end
 
@@ -688,6 +739,12 @@ always @(posedge clk) begin : ctl
 	div_start <= 0;
 
 	//////// data path: read data into line slots / descriptor
+	// the read data, registered for whichever memory takes it
+	wr_data <= ddr_dout;
+	desc_wd <= ddr_dout;
+	pal_wd  <= {ddr_dout[55:32], ddr_dout[23:0]};   // two 0x00RRGGBB palette entries
+	seq_we  <= 0;
+	if(seq_we) seq2 <= desc_wd[31:0];
 	if(ddr_dout_ready) begin
 		case(h_kind)
 			K_LINE: begin
@@ -695,19 +752,15 @@ always @(posedge clk) begin : ctl
 				wr_dest <= ff_dest[ff_r];
 				wr_slot <= ff_slot[ff_r];
 				wr_word <= ff_word[ff_r];
-				wr_data <= ddr_dout;
 			end
 			K_DESC: begin
 				desc_we <= 1;
 				desc_wa <= ff_word[ff_r][4:0];
-				desc_wd <= ddr_dout;
 			end
-			K_SEQ: seq2 <= ddr_dout[31:0];
+			K_SEQ: seq_we <= 1;
 			default: begin
-				// two 0x00RRGGBB palette entries per word
 				pal_we <= 1;
 				pal_wa <= ff_word[ff_r][6:0];
-				pal_wd <= {ddr_dout[55:32], ddr_dout[23:0]};
 			end
 		endcase
 		ff_word[ff_r]  <= ff_word[ff_r] + 1'd1;
@@ -719,11 +772,11 @@ always @(posedge clk) begin : ctl
 	end
 
 	//////// display side: per-line state
-	if(line_done && Ld < H_cfg) begin
+	if(line_done && ld_lt_h) begin
 		Ld        <= Ld + 1'd1;
-		if(in_rng(Ld, cl_dy[0], cl_dye[0])) da_ui <= da_ui + cl_sy[0];
-		if(in_rng(Ld, cl_dy[1], cl_dye[1])) da_bg <= da_bg + cl_sy[1];
-		if(in_rng(Ld, cv_dy,    cv_dye))    begin da_vy <= da_vy + cv_sy; da_vc <= da_vc + cv_csy; end
+		if(dr_ui) da_ui <= da_ui + cl_sy[0];
+		if(dr_bg) da_bg <= da_bg + cl_sy[1];
+		if(dr_v)  begin da_vy <= da_vy + cv_sy; da_vc <= da_vc + cv_csy; end
 	end
 
 	if(und) underruns <= underruns + 1'd1;
@@ -803,14 +856,20 @@ always @(posedge clk) begin : ctl
 				6'd2: w1 <= desc_q;
 				6'd3: begin
 					// w0 = {version, magic}, w1 = {flags, seq}, desc_q = {lfb_guard, bg_color}
+					hd_bad   <= w0[31:0] != MAGIC || w0[63:48] != VER_MAJOR;
+					hd_torn  <= w1[0] || w1[31:0] != seq2;
+					hd_guard <= hi && (hi[11:0] != s_w || hi[27:16] != s_h);
+					hd_bg    <= lo[23:0];
+				end
+				6'd4: begin
 					st_bits <= 0;
 					st_bits[1] <= fbs_meta[1];
 					st_bits[2] <= s_en;
-					if(w0[31:0] != MAGIC || w0[63:48] != VER_MAJOR) begin
+					if(hd_bad) begin
 						st_bits[5] <= 1;
 						st <= S_DEFAULT;
 					end
-					else if(w1[0] || w1[31:0] != seq2) begin
+					else if(hd_torn) begin
 						// torn read: keep the current configuration
 						st_bits[3] <= 1;
 						st_bits[0] <= desc_mode;
@@ -823,7 +882,7 @@ always @(posedge clk) begin : ctl
 					else if(!fbs_meta[1] || !s_en) begin
 						st <= S_DEFAULT;
 					end
-					else if(hi && (hi[11:0] != s_w || hi[27:16] != s_h)) begin
+					else if(hd_guard) begin
 						st_bits[4] <= 1;
 						st <= S_DEFAULT;
 					end
@@ -832,7 +891,7 @@ always @(posedge clk) begin : ctl
 						desc_mode   <= 1;
 						applied_seq <= w1[31:0];
 						cf_vabove   <= w1[33];
-						cf_bg       <= lo[23:0];
+						cf_bg       <= hd_bg;
 						cf_noise    <= 0;
 					end
 				end
@@ -943,45 +1002,48 @@ always @(posedge clk) begin : ctl
 		S_CHK: begin
 			ck_ph <= ck_ph + 1'd1;
 			case(ck_ph)
-				2'd0: begin
+				3'd0: begin
 					case(ck_i)
 						3'd0, 3'd1: begin
 							ck_on     <= cl_en[ck_i[0]] && !cl_follow[ck_i[0]];
+							ck_zero   <= !cl_sw[ck_i[0]] || !cl_sh[ck_i[0]];
 							ck_base   <= cl_base[ck_i[0]];
-							ck_w      <= cl_sw[ck_i[0]];
-							ck_h      <= cl_sh[ck_i[0]];
+							ck_h1     <= cl_sh[ck_i[0]] - 1'd1;
 							ck_stride <= cl_stride[ck_i[0]];
 							ck_bytes  <= cl_b32[ck_i[0]] ? {cl_sw[ck_i[0]], 2'b00} : {1'b0, cl_sw[ck_i[0]], 1'b0};
 						end
 						3'd2: begin
 							ck_on     <= cv_en;
+							ck_zero   <= !cv_sw || !cv_sh;
 							ck_base   <= cv_by;
-							ck_w      <= cv_sw;
-							ck_h      <= cv_sh;
+							ck_h1     <= cv_sh - 1'd1;
 							ck_stride <= cv_sty;
 							ck_bytes  <= {2'b00, cv_sw};
 						end
 						default: begin
 							ck_on     <= cv_en;
+							ck_zero   <= !cv_cw || !cv_ch;
 							ck_base   <= ck_i[0] ? cv_bv : cv_bu;
-							ck_w      <= cv_cw;
-							ck_h      <= cv_ch;
+							ck_h1     <= cv_ch - 1'd1;
 							ck_stride <= cv_stc;
 							ck_bytes  <= {2'b00, cv_cw};
 						end
 					endcase
 				end
-				2'd1: ck_prod <= (ck_h - 1'd1) * ck_stride;
-				2'd2: ck_end  <= {1'b0, ck_base} + {5'd0, ck_prod} + {19'd0, ck_bytes};
-				2'd3: begin
-					if(ck_on && (!ck_w || !ck_h || {1'b0, ck_base} < LAYER_MIN || ck_end > LAYER_END)) begin
+				3'd1: ck_prod <= ck_h1 * ck_stride;
+				3'd2: ck_sum  <= {1'b0, ck_base} + {5'd0, ck_prod};
+				3'd3: ck_end  <= ck_sum + {19'd0, ck_bytes};
+				3'd4: ck_bad  <= ck_on && (ck_zero || {1'b0, ck_base} < LAYER_MIN || ck_end > LAYER_END);
+				default: begin
+					if(ck_bad) begin
 						case(ck_i)
 							3'd0: begin cl_en[0] <= 0; st_bits[8] <= 1; end
 							3'd1: begin cl_en[1] <= 0; st_bits[9] <= 1; end
 							default: begin cv_en <= 0; st_bits[10] <= 1; end
 						endcase
 					end
-					ck_i <= ck_i + 1'd1;
+					ck_ph <= 0;
+					ck_i  <= ck_i + 1'd1;
 					if(ck_i == 3'd4) st <= S_DIV0;
 				end
 			endcase
@@ -1046,6 +1108,7 @@ always @(posedge clk) begin : ctl
 				W_cfg     <= W_m;
 				H_cfg     <= H_m;
 				P         <= 0;
+				fw_settle <= 1;
 				fa_ui     <= cl_oy[0];
 				fa_bg     <= cl_oy[1];
 				fa_vy     <= cv_oy;
@@ -1108,6 +1171,7 @@ always @(posedge clk) begin : ctl
 			end
 
 		//////// line fetching
+		// the f_* flags are registered from P: a clock after P changed
 		S_FWAIT:
 			if(fr_pend) begin
 				if(!ff_n) begin
@@ -1115,29 +1179,26 @@ always @(posedge clk) begin : ctl
 					st      <= S_DESC0;
 				end
 			end
-			else if(P < Ld && Ld <= H_cfg) begin
+			else if(fw_settle) fw_settle <= 0;
+			else if(f_behind) begin
 				// behind the display: its lines are shown (or missed) already
-				P     <= Ld;
-				fa_ui <= da_ui;
-				fa_bg <= da_bg;
-				fa_vy <= da_vy;
-				fa_vc <= da_vc;
+				P         <= Ld;
+				fa_ui     <= da_ui;
+				fa_bg     <= da_bg;
+				fa_vy     <= da_vy;
+				fa_vc     <= da_vc;
+				fw_settle <= 1;
 			end
-			else if(P < H_cfg) begin
-				if({1'b0, P} < {1'b0, Ld} + 13'd4) begin
-					j         <= 0;
-					fsel_wait <= 1;
-					st        <= S_FSEL;
-				end
-			end
-			else if(fr_pend && !ff_n) begin
-				fr_pend <= 0;
-				st      <= S_DESC0;
+			else if(f_more && f_room) begin
+				j         <= 0;
+				fsel_wait <= 2'd2;
+				st        <= S_FSEL;
 			end
 
-		// jr_* are the job's parameters registered: wait one clock for them
+		// jr_* are the job's parameters, two registered stages from j:
+		// wait two clocks for them
 		S_FSEL:
-			if(fsel_wait) fsel_wait <= 0;
+			if(fsel_wait) fsel_wait <= fsel_wait - 1'd1;
 			else if(jr_wait) begin
 				// no free slot until the display moves on; give up the
 				// frame's fetching at the vertical sync
@@ -1237,15 +1298,16 @@ always @(posedge clk) begin : ctl
 		S_FNEXT:
 			if(j != 3'd7 && !fr_pend) begin
 				j         <= j + 1'd1;
-				fsel_wait <= 1;
+				fsel_wait <= 2'd2;
 				st        <= S_FSEL;
 			end
 			else begin
-				if(in_rng(P, cl_dy[0], cl_dye[0])) fa_ui <= fa_ui + cl_sy[0];
-				if(in_rng(P, cl_dy[1], cl_dye[1])) fa_bg <= fa_bg + cl_sy[1];
-				if(in_rng(P, cv_dy,    cv_dye))    begin fa_vy <= fa_vy + cv_sy; fa_vc <= fa_vc + cv_csy; end
-				P  <= P + 1'd1;
-				st <= S_FWAIT;
+				if(pr_ui) fa_ui <= fa_ui + cl_sy[0];
+				if(pr_bg) fa_bg <= fa_bg + cl_sy[1];
+				if(pr_v)  begin fa_vy <= fa_vy + cv_sy; fa_vc <= fa_vc + cv_csy; end
+				P         <= P + 1'd1;
+				fw_settle <= 1;
+				st        <= S_FWAIT;
 			end
 
 		default: st <= S_WAITVBL;
@@ -1255,10 +1317,10 @@ always @(posedge clk) begin : ctl
 	//////// readiness have settled after line_done, line 0 once ready
 	//////// after the frame's configuration was applied (or on time-out)
 	und <= 0;
-	if(line_done && Ld < H_cfg) pub_dly <= 3'd4;
+	if(line_done && ld_lt_h) pub_dly <= 3'd5;
 	else if(pub_dly) pub_dly <= pub_dly - 1'd1;
 	if(pub0 && ~&pub0_to) pub0_to <= pub0_to + 1'd1;
-	if((pub_dly == 3'd1 && Ld < H_cfg) || (pub0 && pub0_to >= 16'd4 && (line_rdy || &pub0_to))) begin
+	if((pub_dly == 3'd1 && ld_lt_h) || (pub0 && pub0_to >= 16'd6 && (line_rdy || &pub0_to))) begin
 		pub0     <= 0;
 		pub_t    <= ~pub_t;
 		und      <= started && !line_rdy;
@@ -1266,8 +1328,8 @@ always @(posedge clk) begin : ctl
 		b_ok_ui  <= rdy_ui;
 		b_ok_bg  <= rdy_bg;
 		b_ok_v   <= rdy_v;
-		b_ui     <= cl_en[0] && in_rng(Ld, cl_dy[0], cl_dye[0]);
-		b_bg     <= cl_en[1] && in_rng(Ld, cl_dy[1], cl_dye[1]);
+		b_ui     <= cl_en[0] && dr_ui;
+		b_bg     <= cl_en[1] && dr_bg;
 		b_v      <= v_need;
 		b_su     <= d_su;
 		b_sb     <= d_sb;
@@ -1401,10 +1463,12 @@ mst_yuv_layer layer_v
 
 // align: RGB layers come out at stage 7, the video at stage 15, ascal's
 // pixel is at stage 0; blending starts at stage 15 (5 stages per blend).
-reg [31:0] ui_d[0:17];  // ui_d[i] = stage 8 + i
-reg [31:0] bg_d[0:7];   // bg_d[i] = stage 8 + i
-reg [24:0] v_d[0:9];    // v_d[i]  = stage 16 + i
-reg [23:0] rgb_d[0:14]; // rgb_d[i] = stage 1 + i
+// (registers, not RAM-based shift registers: a RAM's clock-to-output
+// would start the blends' paths)
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [31:0] ui_d[0:17];  // ui_d[i] = stage 8 + i
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [31:0] bg_d[0:7];   // bg_d[i] = stage 8 + i
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [24:0] v_d[0:9];    // v_d[i]  = stage 16 + i
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [23:0] rgb_d[0:14]; // rgb_d[i] = stage 1 + i
 
 always @(posedge clk_px) begin : align
 	integer i;
@@ -1467,7 +1531,7 @@ mst_blend blend_up
 );
 
 // sync: stage 0 -> stage 31
-reg [3:0] sync_d[0:PIPE-1];
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [3:0] sync_d[0:PIPE-1];
 always @(posedge clk_px) begin : syncd
 	integer i;
 	sync_d[0] <= {de0, hs0, vs0, brd0};

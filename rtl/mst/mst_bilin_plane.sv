@@ -63,8 +63,11 @@ wire [9:0] wb_t = pb_t[12:3];
 wire [9:0] wa_b = pa_b[12:3];
 wire [9:0] wb_b = pb_b[12:3];
 
-wire [9:0] wa_t1 = wa_t + 1'd1;
-wire [9:0] wa_b1 = wa_b + 1'd1;
+// the next word (off < 8, so off + 8 is {1, off}): one adder, not two
+wire [12:0] pa_t8 = {1'b0, i0} + {9'd0, 1'b1, off_top};
+wire [12:0] pa_b8 = {1'b0, i0} + {9'd0, 1'b1, off_bot};
+wire [9:0] wa_t1 = pa_t8[12:3];
+wire [9:0] wa_b1 = pa_b8[12:3];
 
 reg [AW-1:0] ra_te, ra_to, ra_be, ra_bo;
 reg    [3:0] sa_t2, sb_t2, sa_b2, sb_b2;   // {word parity, byte}
