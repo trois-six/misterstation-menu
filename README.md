@@ -53,6 +53,7 @@ and the [design notes](docs/design.md).
 | `model/` | bit-exact C reference model and ABI header, shared with MiSTerStation |
 | `sim/` | Verilator testbench comparing the RTL with the model, the DDR arbiter and clearing benches, the scaler's DDR load bench (GHDL) |
 | `.github/workflows/upstream.yml`, `tools/upstream-sync.sh` | weekly check for a new Menu_MiSTer release: an issue, and a pull request when it merges cleanly ([docs/upstream.md](docs/upstream.md)) |
+| `justfile`, `.github/workflows/ci.yml`, `scripts/check-docs.py` | the checks (`just ci`: model, lint, testbenches, tools, documentation), run on pull requests, and the release of a core compiled on the PC ([docs/ci.md](docs/ci.md)) |
 | `tools/` | board tools: `mstctl` (test layers, status, check of the composed frame against the model), `devmem_bw` (DDR copy bandwidth); `make -C tools`. `build.sh` (Quartus build and timing summary), `sta-hdmi.tcl` (HDMI timing at Main's mode clocks) |
 
 ## Building
@@ -61,11 +62,13 @@ and the [design notes](docs/design.md).
   `output_files/menu.rbf` and `output_files/menu.timing.txt` (timing
   summary, HDMI clock at 148.5, 185.2 and 209.3 MHz, the bitstream's
   MD5).
-* Model checks: `make -C model test`.
+* Model checks: `make -C model test` (`just model` adds the sanitizers).
 * Simulation: `make -C sim` (Debian package `verilator`), `make -C sim
   lint`, `make -C sim arb` (`iverilog`, `verilator`), `make -C sim ascal`
   (`ghdl`). Each target fails when its bench fails.
 * Board tools: `make -C tools` (`python-zig`).
+* Everything CI checks: `just ci` (Debian package `just`); a core release:
+  `just release-rbf`, `just publish-rbf <tag>` ([docs/ci.md](docs/ci.md)).
 
 ## Using it
 
