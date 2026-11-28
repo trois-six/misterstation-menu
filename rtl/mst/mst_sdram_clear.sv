@@ -31,8 +31,8 @@ module mst_sdram_clear
 	input             clk,
 	input             reset,
 
-	output reg [15:0] cfg = 0,
-	output reg        done = 0,
+	output     [15:0] cfg,
+	output            done,
 
 	// rtl/sdram.sv
 	output reg [26:0] sdram_addr,
@@ -43,6 +43,14 @@ module mst_sdram_clear
 	input             sdram_ready
 );
 
+// power-up values in the body: Quartus ignores those of "output reg x = 0"
+// port declarations under the project's ALLOW_POWER_UP_DONT_CARE
+// (mst_ddr_clear.sv)
+reg [15:0] cfg_r  = 0;
+reg        done_r = 0;
+assign cfg  = cfg_r;
+assign done = done_r;
+
 reg  [4:0] state = 0;
 reg [23:0] waddr = 0;   // word being cleared: byte address {waddr, 1'b0}
 
@@ -52,13 +60,13 @@ always @(posedge clk) begin
 
 	if(reset) begin
 		state <= 0;
-		cfg <= 0;
-		done <= 0;
+		cfg_r <= 0;
+		done_r <= 0;
 	end
 	else begin
 		case(state)
 			0: if(sdram_ready) begin
-					cfg <= 0;
+					cfg_r <= 0;
 					state      <= state+1'd1;
 				end
 			1: begin
@@ -96,22 +104,22 @@ always @(posedge clk) begin
 				end
 			10: state <= state+1'd1;
 			11: if(sdram_ready) begin
-					cfg[2]     <= (sdram_dout == 3128);
+					cfg_r[2]     <= (sdram_dout == 3128);
 					sdram_addr <= 'h2000000;
 					sdram_rd   <= 1;
 					state      <= state+1'd1;
 				end
 			12: state <= state+1'd1;
 			13: if(sdram_ready) begin
-					cfg[1]     <= (sdram_dout == 2064);
+					cfg_r[1]     <= (sdram_dout == 2064);
 					sdram_addr <= 'h0000000;
 					sdram_rd   <= 1;
 					state      <= state+1'd1;
 				end
 			14: state <= state+1'd1;
 			15: if(sdram_ready) begin
-					cfg[0]     <= (sdram_dout == 1032);
-					cfg[15]    <= 1;
+					cfg_r[0]     <= (sdram_dout == 1032);
+					cfg_r[15]    <= 1;
 					waddr      <= 0;
 					state      <= state+1'd1;
 				end
@@ -129,7 +137,7 @@ always @(posedge clk) begin
 					waddr      <= waddr + 1'd1;
 					state      <= &waddr ? 5'd18 : 5'd16;
 				end
-			18: if(sdram_ready) done <= 1;
+			18: if(sdram_ready) done_r <= 1;
 			default: ;
 		endcase
 	end

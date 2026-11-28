@@ -37,13 +37,13 @@ module mst_ddr_clear #(
 	input             clk,
 	input             hold,
 
-	output reg        done = 0,
-	output reg [31:0] cycles = 0,
+	output            done,
+	output     [31:0] cycles,
 
 	// master B of mst_ddr_arb (64-bit Avalon, in words of 8 bytes)
-	output reg [28:0] ddr_addr = START[31:3],
+	output     [28:0] ddr_addr,
 	output      [7:0] ddr_burst,
-	output reg        ddr_we = 0,
+	output            ddr_we,
 	output     [63:0] ddr_din,
 	output      [7:0] ddr_be,
 	input             ddr_busy
@@ -56,6 +56,21 @@ assign ddr_burst = BURST[7:0];
 assign ddr_din   = 64'd0;
 assign ddr_be    = 8'hFF;
 
+// Every register's power-up value is given here, in the module's body:
+// the project allows power-up don't care (ALLOW_POWER_UP_DONT_CARE), and
+// Quartus 17 ignores the initial value of an output declared as
+// "output reg x = 0" in the port list. With done powering up at 1 the
+// fitter removed the whole clear (it "was done" from the start).
+reg        done_r  = 0;
+reg [31:0] cyc_r   = 0;
+reg [28:0] addr_r  = FIRST;
+reg        we_r    = 0;
+
+assign done     = done_r;
+assign cycles   = cyc_r;
+assign ddr_addr = addr_r;
+assign ddr_we   = we_r;
+
 reg       over    = 1;   // start from FIRST (at configuration, after a hold)
 reg       started = 0;
 reg       fin     = 0;   // the last burst was written: done unless a hold follows
@@ -64,7 +79,7 @@ reg [7:0] beat    = 0;   // beats accepted in the burst under way
 reg [7:0] pace    = 0;   // clocks since the burst under way started, or since a hold
 
 always @(posedge clk) begin
-	if(started && !done && ~&cycles) cycles <= cycles + 1'd1;
+	if(started && !done_r && ~&cyc_r) cyc_r <= cyc_r + 1'd1;
 
 	// the hold reaches the terminator a clock earlier or later than here: a
 	// burst ending within a clock of it may not have been written (done
@@ -73,37 +88,37 @@ always @(posedge clk) begin
 	if(hold) pace <= 0;
 	else if(pace != PERIOD[7:0]) pace <= pace + 1'd1;
 
-	if(hold && !done) begin
+	if(hold && !done_r) begin
 		over <= 1;
 		fin  <= 0;
 	end
 	else if(fin) begin
 		fin_t <= fin_t + 1'd1;
-		if(&fin_t) done <= 1;
+		if(&fin_t) done_r <= 1;
 	end
 
-	if(ddr_we) begin
+	if(we_r) begin
 		if(!ddr_busy) begin
 			beat <= beat + 1'd1;
 			if(beat == BURST[7:0] - 1'd1) begin
-				ddr_we <= 0;
+				we_r <= 0;
 				// after a hold during the burst, the clear starts over anyway
 				if(!over && !hold) begin
-					if(ddr_addr == LAST) begin
+					if(addr_r == LAST) begin
 						fin   <= 1;
 						fin_t <= 0;
 					end
-					else ddr_addr <= ddr_addr + BURST[28:0];
+					else addr_r <= addr_r + BURST[28:0];
 				end
 			end
 		end
 	end
-	else if(!hold && !done && !fin && pace == PERIOD[7:0]) begin
+	else if(!hold && !done_r && !fin && pace == PERIOD[7:0]) begin
 		if(over) begin
-			ddr_addr <= FIRST;
-			over     <= 0;
+			addr_r  <= FIRST;
+			over    <= 0;
 		end
-		ddr_we  <= 1;
+		we_r    <= 1;
 		beat    <= 0;
 		pace    <= 1;
 		started <= 1;
