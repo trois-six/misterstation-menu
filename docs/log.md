@@ -1,5 +1,10 @@
 # Directory Update Log
 
+## 2026-11-28
+* **Update**: [Compositor menu core design](design.md): the memory clears at the core's load (section 4, "Memory clears"; section 13 with the board tests): the SDRAM's first 32 MiB and the DDR3 from `0x24000000` to `0x3FFFFFFF` cleared once at full speed whatever Main shows, the slow clear and its framebuffer pause removed, the arbiter's write bursts, the benches (DDR3 clear, SDRAM probe and clear, the compositor under the clear), the build's resources and timing.
+* **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.3: state bits 11 (DDR3 cleared) and 12 (SDRAM cleared), the DDR3 clear's length at `0x124`.
+* **Update**: [Checks, CI and core releases](ci.md): `just clear`, the benches' times, the budget.
+
 ## 2026-11-16
 * **Creation**: [Checks, CI and core releases](ci.md): the justfile recipes, the pull-request workflow (no Quartus), its minutes within GitHub Free, the release of a core compiled on the PC (`just release-rbf`, `just publish-rbf`).
 * **Update**: [Compositor menu core design](design.md): the fixes of the 2026-11-16 review (section 12, with what to test on the board): line slots found by tag (any vertical shrink), one readiness per layer, the DDR clearing's arbiter, 8 bpp framebuffers, `FB_EN` read back, layers bounded to the regions and line bursts spaced, `seq` re-read after the burst, the checksum of the frame that just ended; the benches added, the build and its HDMI timing at 148.5, 185.2 and 209.3 MHz, the board tools' region.

@@ -1,18 +1,19 @@
 ---
 type: Reference
 title: Compositor descriptor ABI
-description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.2), the regions its layers must lie in, the status block the core writes back, and the exact pixel formulas of every layer."
+description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.3), the regions its layers must lie in, the status block the core writes back (with the memory clears' status), and the exact pixel formulas of every layer."
 tags: [abi, compositor, descriptor, mister, fpga, video, yuv]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-16T14:37:25Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-28T21:00:00Z }
 sources:
   - { id: rtl, resource: ../rtl/mst/mst_compositor.sv, title: "Compositor RTL (descriptor parsing, fetcher, blending)" }
+  - { id: clear, resource: ../rtl/mst/mst_ddr_clear.sv, title: "The DDR3 clear at the core's load" }
   - { id: model, resource: ../model/mst_ref.c, title: "Bit-exact reference model" }
   - { id: abi-h, resource: ../model/mst_abi.h, title: "ABI constants (C header)" }
   - { id: main, resource: "https://github.com/MiSTer-devel/Main_MiSTer/blob/7912f7693a2328ef5b53ac83be74d5c99b932a47/video.cpp", title: "Main_MiSTer video.cpp (FB_ADDR, video_fb_enable, fb_cmd)" }
 ---
 
-# Compositor descriptor ABI (version 1.2)
+# Compositor descriptor ABI (version 1.3)
 
 The menu core composes up to three layers into the HDMI picture, after
 the scaler: a background image, a video (planar YUV 4:2:0) and the UI
@@ -35,9 +36,11 @@ block[^rtl]. The constants are in
 
 The scaler (`ascal`) uses `0x20000000` - `0x217FFFFF` (three 8 MiB
 buffers), Main's three framebuffers `0x22000000` - `0x237BAFFF`
-(`FB_ADDR`, three times 1920x1080x4 bytes)[^main], and the menu's DDR
-clearing `0x24000000` - `0x3FFFFFFF`. The two free regions are touched by
-nobody else while the menu core runs. They are reached through
+(`FB_ADDR`, three times 1920x1080x4 bytes)[^main], and the cores
+`0x24000000` - `0x3FFFFFFF`, which the menu core clears with zeros when it
+is loaded (1.3; the official menu core clears it while Main hides its
+framebuffer)[^clear]. The two free regions are touched by nobody else
+while the menu core runs. They are reached through
 `/dev/mem` (`mmap` of the physical address; the mapping is uncached,
 `O_SYNC` changes nothing for addresses outside Linux's RAM).
 
@@ -97,7 +100,7 @@ that region.
 | Offset | Field | |
 |---|---|---|
 | 0x000 | `MAGIC` | `0x4354534D` ("MSTC") |
-| 0x004 | `VERSION` | major 1 in the high half, minor in the low half (`0x00010002`; the core accepts any minor) |
+| 0x004 | `VERSION` | major 1 in the high half, minor in the low half (`0x00010003`; the core accepts any minor) |
 | 0x008 | `seq` | sequence lock, see above |
 | 0x00C | `flags` | bit 0 `ENABLE`, bit 1 `VIDEO_ABOVE_UI` |
 | 0x010 | `bg_color` | `0x00RRGGBB`, under every layer |
@@ -190,15 +193,15 @@ Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
 | Offset | Field | |
 |---|---|---|
 | 0x100 | magic | `0x5354534D` ("MSTS") |
-| 0x104 | version | `0x00010002` (the core's ABI version) |
+| 0x104 | version | `0x00010003` (the core's ABI version) |
 | 0x108 | frame | frames since the core started |
 | 0x10C | applied seq | `seq` of the table in use |
-| 0x110 | state | bit 0 table in use, 1 Main shows the framebuffer, 2 `LFB_EN`, 3 last read torn, 4 guard mismatch, 5 bad magic or version, 6 `ENABLE` clear, 7 noise background, 8 UI layer outside the regions, 9 background layer outside the regions, 10 video plane outside the regions (bits 8 - 10: 1.2) |
+| 0x110 | state | bit 0 table in use, 1 Main shows the framebuffer, 2 `LFB_EN`, 3 last read torn, 4 guard mismatch, 5 bad magic or version, 6 `ENABLE` clear, 7 noise background, 8 UI layer outside the regions, 9 background layer outside the regions, 10 video plane outside the regions (bits 8 - 10: 1.2), 11 the DDR3 from `0x24000000` to `0x3FFFFFFF` cleared since the core's load, 12 the SDRAM add-on's first 32 MiB cleared since the core's last reset (bits 11 - 12: 1.3) |
 | 0x114 | underruns | output lines shown before the data of one of their layers had arrived (that layer is left out of the line, the others are drawn) |
 | 0x118 | output size | the HDMI mode's active `W \| H << 16`, as measured |
 | 0x11C | Main's framebuffer size | `width \| height << 16` |
 | 0x120 | checksum | of the last composed frame (before the OSD): the CRC-32 of zlib / IEEE 802.3 (reflected, polynomial `0xEDB88320`, initial value and result inverted) of its active pixels in raster order as the bytes R, G, B, i.e. zlib's `crc32(0, frame, W * H * 3)` of the frame as packed RGB24 (`mst_frame_checksum`) |
-| 0x124 | reserved | |
+| 0x124 | clear length | 1.3: the DDR3 clear's length in 133.33 MHz clocks, from its first write; it counts while the clear runs and stays once bit 11 is set (about 73.4 M, 0.55 s, with a free port) |
 
 The block is written once per frame, after the table is read, a few
 microseconds after the HDMI vertical sync; the checksum is always the
@@ -212,8 +215,12 @@ checksummed to 0), and ignored the order of the lines[^rtl]. A tool
 compares checksums only with a core of version 1.1 or later. 1.2 leaves
 out the layers outside the regions (state bits 8 - 10) and composes
 Main's 8 bpp framebuffers; a table that kept to the rules is shown as
-by 1.1. The table's layout is unchanged, and the core accepts any table
-of major version 1.
+by 1.1. 1.3 changes only the status block: state bits 11 and 12 and the
+word at 0x124 report the memory clears the core makes when it is loaded
+(the design notes, "Memory clears"); a reader of 1.2 ignores them, and
+nothing has to wait for them (a game's launch does not, as with the
+official menu core). The table's layout is unchanged, and the core
+accepts any table of major version 1.
 
 ## Pixel formulas
 
@@ -272,6 +279,7 @@ out   = min(255, (s * ws + d * wd + 128) >> 8)
 (premultiplied pixels with `a = 0` must have `s = 0`).
 
 [^rtl]: Compositor RTL
+[^clear]: The DDR3 clear at the core's load
 [^model]: Bit-exact reference model
 [^abi-h]: ABI constants
 [^main]: Main_MiSTer video.cpp

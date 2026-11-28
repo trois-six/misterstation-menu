@@ -39,6 +39,13 @@ layers are read from DDR by the core itself.
   read back as on the official menu, the HDMI timing at Main's 185 and
   209 MHz modes) are built and pass the model tests and simulations,
   but are **not tested on the board yet** (design notes, section 12).
+* The memory clears at the core's load (ABI 1.3, 2026-11-28): what the
+  official menu clears (the SDRAM add-on's first 32 MiB, the DDR3 from
+  `0x24000000` to `0x3FFFFFFF`), once, at full speed, whatever Main
+  shows, instead of the official menu's slow clear that stops while the
+  framebuffer is shown: about 0.55 s for the DDR3, 1.7 s for the SDRAM.
+  Built, passing the simulations, **not tested on the board yet**
+  (design notes, section 13).
 
 See [docs/](docs/index.md): the [descriptor ABI](docs/compositor-abi.md)
 and the [design notes](docs/design.md).
@@ -51,7 +58,7 @@ and the [design notes](docs/design.md).
 | `rtl/mst/` | the compositor |
 | `sys/` | the Template's framework (Menu_MiSTer's copy, `fa83dc1`), with the `MISTER_COMPOSITOR` change |
 | `model/` | bit-exact C reference model and ABI header, shared with MiSTerStation |
-| `sim/` | Verilator testbench comparing the RTL with the model, the DDR arbiter and clearing benches, the scaler's DDR load bench (GHDL) |
+| `sim/` | Verilator testbench comparing the RTL with the model (under the DDR3 clear), the DDR arbiter bench, the memory clears' benches (DDR3, SDRAM probe and clear), the scaler's DDR load bench (GHDL) |
 | `.github/workflows/upstream.yml`, `tools/upstream-sync.sh` | weekly check for a new Menu_MiSTer release: an issue, and a pull request when it merges cleanly ([docs/upstream.md](docs/upstream.md)) |
 | `justfile`, `.github/workflows/ci.yml`, `scripts/check-docs.py` | the checks (`just ci`: model, lint, testbenches, tools, documentation), run on pull requests, and the release of a core compiled on the PC ([docs/ci.md](docs/ci.md)) |
 | `tools/` | board tools: `mstctl` (test layers, status, check of the composed frame against the model), `devmem_bw` (DDR copy bandwidth); `make -C tools`. `build.sh` (Quartus build and timing summary), `sta-hdmi.tcl` (HDMI timing at Main's mode clocks) |
@@ -64,8 +71,9 @@ and the [design notes](docs/design.md).
   MD5).
 * Model checks: `make -C model test` (`just model` adds the sanitizers).
 * Simulation: `make -C sim` (Debian package `verilator`), `make -C sim
-  lint`, `make -C sim arb` (`iverilog`, `verilator`), `make -C sim ascal`
-  (`ghdl`). Each target fails when its bench fails.
+  lint`, `make -C sim arb` (`iverilog`), `make -C sim clear`
+  (`verilator`), `make -C sim ascal` (`ghdl`). Each target fails when its
+  bench fails.
 * Board tools: `make -C tools` (`python-zig`).
 * Everything CI checks: `just ci` (Debian package `just`); a core release:
   `just release-rbf`, `just publish-rbf <tag>` ([docs/ci.md](docs/ci.md)).

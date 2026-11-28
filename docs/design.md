@@ -1,10 +1,10 @@
 ---
 type: Architecture
 title: Compositor menu core design
-description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review still to test on the board, and the answers to the FPGA study's open questions."
+description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, the memory clears at the core's load, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review and the fast clear still to test on the board, and the answers to the FPGA study's open questions."
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-16T14:37:25Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-28T21:00:00Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
@@ -12,6 +12,8 @@ sources:
   - { id: kernel-fb, resource: "https://github.com/MiSTer-devel/Linux-Kernel_MiSTer/blob/MiSTer-v6.18/drivers/video/fbdev/MiSTer_fb.c", title: "MiSTer_fb kernel framebuffer driver" }
   - { id: abi, resource: compositor-abi.md, title: "Compositor descriptor ABI" }
   - { id: study, resource: "https://github.com/trois-six/misterstation/blob/main/docs/research/mister-fpga-acceleration.md", title: "MiSTerStation FPGA acceleration study" }
+  - { id: clearing, resource: "https://github.com/trois-six/misterstation/blob/main/docs/research/mister-core-memory-clearing.md", title: "MiSTerStation: clearing the cores' memory under MiSTerStation (study, and the owner's decision of 2026-11-28)" }
+  - { id: terminator, resource: ../sys/f2sdram_safe_terminator.sv, title: "The framework's f2sdram_safe_terminator (bursts completed on the port during a reset)" }
 ---
 
 # Compositor menu core design
@@ -74,9 +76,9 @@ the macro; without it `sys` is the Template's.
 
 | Clock | Frequency | Runs |
 |---|---|---|
-| `clk_sys` | 100 MHz | `hps_io`, SDRAM clearing, LEDs (as the official menu) |
+| `clk_sys` | 100 MHz | `hps_io`, the SDRAM size probe and clear, LEDs (as the official menu) |
 | `CLK_VIDEO` | 100 MHz | the menu's noise generator (as the official menu) |
-| `clk_mem` | 133.33 MHz | the compositor's memory side and the DDRAM port, the DDR clearing |
+| `clk_mem` | 133.33 MHz | the compositor's memory side and the DDRAM port, the DDR3 clear |
 | HDMI clock | the HDMI mode's (148.5 MHz at 1080p) | the compositor's pixel side |
 
 `clk_mem` is a third output of the menu's PLL (800 MHz VCO). The pixel
@@ -93,7 +95,9 @@ at any mode up to the line memories' limits.
 | `mst_bilin_plane` | one 8-bit plane: 4 source-line slots in even / odd word banks, two copies (top / bottom line), bilinear interpolation |
 | `mst_blend` | source over destination with opacity, straight or premultiplied (latency 5) |
 | `mst_div` | sequential divider for the default UI placement |
-| `mst_ddr_arb` | the compositor and the menu's DDR clearing on the one DDRAM port |
+| `mst_ddr_arb` | the compositor and the DDR3 clear on the one DDRAM port: the clear only in the compositor's idle time, a write burst never split |
+| `mst_ddr_clear` | the DDR3 clear at the core's load: zeros over `0x24000000` - `0x3FFFFFFF` in paced 32-beat write bursts |
+| `mst_sdram_clear` | the official menu's SDRAM size probe (unchanged) and the clear of the SDRAM's first 32 MiB after it |
 | `mst_ram` | inferred simple dual-port M10K, separate write and read clocks |
 
 ## Pixel side (HDMI clock)
@@ -177,16 +181,68 @@ at any mode up to the line memories' limits.
   table asks, the compositor reads at most 853 MB/s (80 % of its
   port's peak) on average.
 
-## DDR clearing
+## Memory clears (at the core's load)
 
-The official menu clears `0x24000000` - `0x3FFFFFFF` (one single-beat
-write every 32 clocks) while Main does not show the framebuffer, for cores
-that need clean memory. It is kept on `clk_mem` behind `mst_ddr_arb`: the
-compositor has priority, the clearing gets the port for one write when
-the compositor presents no command. The menu's `rtl/ddram.sv` samples a
-new request only in a cycle where `DDRAM_BUSY` is low, so the arbiter
-shows an idle clearing a free port (until the 2026-11-16 fix it held the
-clearing's busy high until it requested: the clearing never wrote).
+The official menu clears what cores may expect to find clean, with
+zeros: the SDRAM add-on's first 32 MiB and the DDR3 from `0x24000000` to
+`0x3FFFFFFF`. It does so slowly (one write every 32 clocks, forever) and,
+since Menu_MiSTer #39, only while Main does not show framebuffer 0, which
+MiSTerStation shows whenever it owns the screen: under MiSTerStation the
+DDR3 was in practice never cleared[^clearing]. The owner decided on
+2026-11-28: the same ranges, cleared once at full speed when the core is
+loaded, whatever Main shows; the slow clear and its framebuffer pause are
+gone; nothing waits for the clear (a game's launch does not, as with the
+official menu core), and the status block reports it (ABI 1.3). When
+MiSTerStation falls back to the official menu core, that core behaves as
+it always did.
+
+* **DDR3** (`mst_ddr_clear`, `clk_mem`): 32-beat write bursts of zeros
+  (256 bytes, every byte enabled) on master B of `mst_ddr_arb`. A burst
+  starts at least 40 clocks after the previous one: at most 80 % of the
+  port (853 MB/s), the compositor's own cap; and only when the compositor
+  presents no command and waits for no read data (the arbiter counts its
+  read beats still to come): the clear only fills the compositor's idle
+  time, the vertical blank and the lines it has fetched ahead. The
+  arbiter keeps the grant through a burst, so a command of the
+  compositor waits for one burst at most (32 beats, 0.24 us plus the
+  port's waits), at a time when it had nothing in flight. The range is
+  1,835,008 bursts: 73.4 M clocks, **0.55 s** with a free port, more
+  when the CPU or the compositor load the DDR.
+* **When.** The DDR3 clear starts when the core's reset is released after
+  its configuration: Main holds the core in reset from the configuration
+  until it has restarted, and the framework's `f2sdram_safe_terminator`
+  passes commands through from then on[^terminator]. A reset before the
+  clear is done stops it starting bursts, lets the burst under way finish
+  (the terminator completes it on the port with no byte enabled: a burst
+  is never cut), and makes it start over from the first word once the
+  reset is released. A reset after it is done changes nothing (Main
+  asserts it again only to load another core). The reset is synchronized
+  as the terminator synchronizes it (two registers); for the clock of
+  skew between the two, no burst starts within 40 clocks of a reset and
+  done waits 4 clocks after the last burst.
+* **SDRAM** (`mst_sdram_clear`, `clk_sys`): the official size probe,
+  unchanged (`status_menumask`, which Main stores at `0x1FFFFF00`), then
+  the same 32 MiB as the official menu (`addr[24:0]`), each 16-bit word
+  written once (the official menu writes each byte address, so each word
+  twice), a new request as soon as the controller is ready: 9 clocks a
+  word, plus the controller's refreshes. Its 14-bit refresh counter wraps
+  below zero after each pair of refreshes, so it refreshes far more often
+  than needed (one command every 35 clocks while it writes): 10.15 clocks
+  a word, **1.70 s**. Never paused: the SDRAM is the menu core's alone.
+  It runs after each probe, so after each reset of the core, as the
+  probe; the probe's values at 0 and `0x1000000` are cleared with the
+  rest, those at `0x2000000` and `0x4000000` stay, as with the official
+  menu.
+* **Status** (ABI 1.3): state bit 11 (DDR3 cleared), bit 12 (SDRAM
+  cleared) and, at `0x124`, the DDR3 clear's length in `clk_mem` clocks.
+  For board tests: MiSTerStation does not wait on them.
+* **Removed**: both slow counters, the framebuffer pause, the instance of
+  the official `rtl/ddram.sv` (the file stays, unused, as upstream has
+  it).
+
+The clear writes while Main restarts after the core's load and before
+MiSTerStation's UI is back on screen: the compositor then shows the
+menu's noise or Main's framebuffer without a table and reads little.
 
 # 5. Budgets
 
@@ -215,6 +271,10 @@ current 960x540 UI with a video window costs about what the official menu
 costs for the framebuffer alone. A 960x540 ARGB background x2 adds
 124 MB/s; RGB565 halves it.
 
+The DDR3 clear adds at most 853 MB/s of writes on the core's port for
+about 0.55 s after each load of the core, behind the compositor's reads
+(section 4, "Memory clears").
+
 **Port priorities.** The HPS SDRAM controller arbitrates its ports by
 priority and weight registers (`mppriority`, `mpweight_*` in the
 controller's control group at `0xFFC25000`), set by the boot loader's
@@ -240,7 +300,9 @@ See section 6 for the build's figures. Line memories: UI and background
   (where 1.0's rotate-xor gave 0), and the regions rule (layers up to
   the regions' end kept, one byte past it, below them, of no line or
   column, or a video plane past the end left out; `FOLLOW_LFB` and
-  disabled layers not checked). Passes.
+  disabled layers not checked), and since 1.3 the clear's constants (the
+  official ranges, whole bursts, below none of the regions, the state
+  bits). Passes.
 * **Verilator testbench** (`make -C sim`): the compositor with its two
   clocks (133.33 MHz memory, 148.5 or 74.25 MHz pixel clock) fed CEA
   1080p / 720p timings and a synthetic "scaler picture", a DDR model with
@@ -271,17 +333,68 @@ See section 6 for the build's figures. Line memories: UI and background
   8 bpp framebuffer without a table and followed by a table's UI. The
   bench fails on any read outside the descriptor's page and the
   regions. **All pass with 0 mismatching pixels.**
+  Since the memory clears (`sim/tb_top.sv`: the compositor, the DDR3
+  clear and the arbiter as `menu.sv` wires them), the DDR model takes
+  write bursts and the clear is released at the 1080p ARGB UI + 720p
+  video scenario, the heaviest, then runs under it and the eleven
+  scenarios after it, with one reset (2,000 clocks) 1.5 M clocks in that
+  makes it start over. Every scenario still matches the model with no
+  underrun in any checked frame; the compositor never waits for more than
+  one of the clear's bursts (32 beats); after the restart every 8-byte
+  word of `0x24000000` - `0x3FFFFFFF` is written exactly once with zeros
+  and nothing is written anywhere else but the status block, whose state
+  ends at `0x1807` (bits 11 and 12) and whose `0x124` holds the clear's
+  length: 94.2 M clocks, 0.706 s, the restart included (the clear only
+  uses the compositor's idle time).
 * **DDR stress** (`MST_BUSY`, `MST_GAP`, `MST_LAT`), the 1:1 1080p UI +
   720p video case: no underrun up to 50 % wait states, 25 % read gaps and
   300 clocks (2.3 us) of latency; with 400 clocks the 3-burst limit no
   longer covers the latency and lines go missing (counted). Real f2sdram
   latencies are in the tens of clocks; the limit is a deliberate
-  trade-off for the other masters.
-* **Arbiter** (`make -C sim arb`): random Avalon masters (Icarus
-  Verilog), and the menu's DDR clearing through the arbiter with the
-  real `rtl/ddram.sv` (Verilator): as many writes as the official
-  wiring (933 in 30,000 clocks) with the compositor idle or loaded; 0
-  before the 2026-11-16 fix. Passes.
+  trade-off for the other masters. With the DDR3 clear running under
+  every scenario from the 1080p one: `just sim-stress` (40 %, 20 %, 200
+  clocks) passes, the clear taking 0.941 s; at 50 %, 25 % and 300 clocks
+  the 1080p UI + 720p video case passes too (it did not while the clear
+  could take the port with reads in flight, which is why the arbiter
+  waits for them), the clear taking 1.123 s, and only the 1080p video
+  shrunk 4x by 8x and the background shrunk 8x lose lines, as many as
+  without the clear (133 and 132 lines in their checked frames, against
+  132 and 133 on the core before it): the fetcher's one-line lead at
+  those shrinks, not the clear.
+* **Arbiter** (`make -C sim arb`, Icarus Verilog): random Avalon
+  masters, A reading 64-beat bursts (at most 3 in flight, its data
+  returned 70 % of the clocks, idle a quarter of the time) and writing
+  single words, B writing bursts of 1 to 32 beats with gaps between
+  beats, the port busy 40 % of the time: every command and beat accepted
+  once, in order, commands held until accepted, no burst split, B granted
+  only after a clock where A presented nothing and waited for no data.
+  Three mutations of the arbiter (releasing the grant inside a burst,
+  granting B while A requests, granting B while A waits for data) fail
+  it. Passes.
+* **Memory clears** (`make -C sim clear`, Verilator):
+  * `sim/tb_ddr_clear.sv`, the DDR3 clear through the arbiter: the real
+    range with a free port, every word written exactly once with zeros
+    in 1,835,008 bursts of 32 beats, 73,400,317 clocks (0.5505 s); 4 MiB
+    with master A reading as the compositor (at most 3 bursts in flight,
+    idle a quarter of the time) and the port busy 30 %, the clear's
+    bursts granted only while A waits for no data, A never waiting for
+    more than one of them (32 beats, 54 clocks at most); 4 MiB with 12
+    resets at random times, during bursts too:
+    no burst cut, none started during a reset or within 40 clocks of
+    one, the clear starting over at the first word after each, the whole
+    range after the last, nothing after done. Passes.
+  * `sim/tb_sdram_clear.sv`, the size probe and the clear on the
+    official `rtl/sdram.sv` against a model of the module (commands on
+    the SDRAM clock's edge, CAS latency 2, byte masks; 32, 64 and 128 MB
+    modules wired as MiSTer's boards, every word starting non-zero): the
+    probe reports `0x8001`, `0x8003` and `0x8007` as the official menu,
+    then the clear writes zeros; on the 128 MB module the whole clear:
+    the 16,777,216 words of the official range written once with 0,
+    every other word unchanged but the probe's values at `0x2000000` and
+    `0x4000000`, done after 170,308,213 clocks (1.703 s; 4,828,322
+    refresh commands), nothing written after. Verilator does not resolve
+    `sdram.sv`'s procedural `'Z` on `SDRAM_DQ` against a second driver,
+    so the model forces the read data on it. Passes.
 * **`ascal`'s load** (`make -C sim ascal`, `sim/tb_ascal_load.vhd`, GHDL 6): `ascal` in
   framebuffer mode, nearest, 1080p60 timing, Avalon slave counting the
   bytes read: 8,192 bytes per output line for a 1920x1080 framebuffer
@@ -293,16 +406,52 @@ See section 6 for the build's figures. Line memories: UI and background
 * Lint: `make -C sim lint` is clean (unused bit slices aside).
 * Every `make` target fails when its bench fails. A CI runs
   `make -C model test`, `make -C sim lint`, `make -C sim run`,
-  `make -C sim arb`, `make -C sim ascal` and `make -C tools`; the core
-  itself needs Quartus (`tools/build.sh`).
+  `make -C sim arb`, `make -C sim clear` and `make -C tools` (`just ci`,
+  [ci.md](ci.md)); the core itself needs Quartus (`tools/build.sh`).
 
 ## Build results
 
 Quartus Prime Lite 17.0.2, `tools/build.sh` (`quartus_sh --flow compile
-menu`, fitter seed 1 in `menu.qsf`, about 8 minutes on an idle machine),
+menu`, fitter seed 4 in `menu.qsf` since the memory clears, seed 1
+before; about 8 minutes on an idle machine),
 `output_files/menu.rbf`; the script keeps the timing summary of each
 bitstream with its MD5 in `output_files/menu.timing.txt` and analyses
 the HDMI clock at Main's mode clocks (`tools/sta-hdmi.tcl`).
+
+Build of the memory clears (ABI 1.3, 2026-11-28, branch `fast-clear`,
+fitter seed 4, not tested on the board), against the build below:
+
+| | Whole core | Before | Compositor | `mst_sdram_clear` |
+|---|---|---|---|---|
+| ALMs | 10,878 / 41,910 (26 %) | 10,996 | 3,697 | 64 |
+| M10K blocks | 163 / 553 (29 %) | 163 | 103 | 0 |
+| DSP blocks | 62 / 112 (55 %) | 62 | 29 | 0 |
+| Registers | 19,616 | 19,570 | 8,096 | |
+
+The whole core lost about 120 ALMs: the official clear's two counters
+and the `rtl/ddram.sv` instance are gone, the DDR3 clear and the
+arbiter's burst and read counters (merged into `emu` by the fitter) and
+the SDRAM clear's word counter came in, and the fit moved (seed 1 gave
+10,902). No M10K or DSP block changed.
+
+Timing, slow 1100 mV 100 C model, all clocks met: worst setup slack
++0.190 ns on the HDMI clock (148.5 MHz; `ascal`'s output counter, the
+compositor's own paths +0.531 ns), +0.747 ns on `clk_mem`, +0.908 ns on
+the 100 MHz clock, +4.117 ns on the HPS clock; worst hold +0.229 ns,
+recovery +4.303 ns, removal +0.995 ns. At Main's other modes:
+185.203 MHz -1.143 ns (compositor -0.804 ns), 209.318 MHz -1.765 ns
+(compositor -1.426 ns), each better than the build below. Seed 1 missed
+the HDMI clock by 0.161 ns on `ascal`'s output counter (framework code,
+the compositor's paths +0.545 ns); seeds 2 to 4 meet every clock
+(the HDMI columns from `tools/sta-hdmi.tcl`, within 0.002 ns of the
+build's report):
+
+| Seed | HDMI 148.5 MHz | its compositor paths | Worst other setup | 185.2 MHz | 209.3 MHz |
+|---|---|---|---|---|---|
+| 1 | -0.161 ns | +0.545 ns | +0.700 ns (`clk_mem`) | -1.496 ns | -2.118 ns |
+| 2 | +0.147 ns | +0.574 ns | +0.050 ns (`CLK_VIDEO`) | -1.188 ns | -1.810 ns |
+| 3 | +0.056 ns | +0.375 ns | +0.633 ns (`clk_mem`) | -1.279 ns | -1.901 ns |
+| 4 | +0.192 ns | +0.531 ns | +0.747 ns (`clk_mem`) | -1.143 ns | -1.765 ns |
 
 Build of the 2026-11-16 review fixes (ABI 1.2, commit `f81dcd2`,
 `menu.rbf` MD5 `6a9c41cf914b2330130374bffbaad093`, not tested on the
@@ -533,7 +682,8 @@ as found, the TV at 1920x1080 unless said otherwise:
 
 1. **Loading**: MiSTerStation loads the core by itself when the official
    menu runs (its first board test): `CORENAME` `MENU`, the status
-   block's version `0x00010002`, the frame counter running.
+   block's version `0x00010002` (`0x00010003` since the memory clears,
+   section 13), the frame counter running.
 2. **`ENABLE` cleared = the official menu** (`mstctl clear`, or
    MiSTerStation stopped): the console at 1920x1080 and 960x540, the OSD
    and F12 over the noise, the same picture as `menu.rbf` (webcam
@@ -544,7 +694,8 @@ as found, the TV at 1920x1080 unless said otherwise:
    `fb_cmd1 8888 1 ...` back.
 4. **`FB_EN` read back**: Main's `video_info` pop-up and log show the
    framebuffer's size while it is shown, as on the official menu.
-5. **DDR clearing**: with the core loaded and the framebuffer shown,
+5. **DDR clearing** (superseded by section 13: the clear now runs once
+   at the core's load): with the core loaded and the framebuffer shown,
    write a marker (`devmem 0x24000000 32 0x12345678`, and one at
    `0x24100000`); `misterstation.sh --stop` (framebuffer off): the
    clearing's counter goes through 512 Mi byte addresses, one every 32
@@ -571,9 +722,64 @@ as found, the TV at 1920x1080 unless said otherwise:
     corruption of MiSTerStation's video, `devmem_bw` leaves the region
     as it found it; audio as on 2026-11-15.
 
+
+# 13. Memory clears at the core's load (2026-11-28, built, not tested on the board)
+
+The owner's decision after MiSTerStation's memory clearing
+study[^clearing]: the official menu core's ranges, cleared once at full
+speed when the core is loaded (section 4, "Memory clears"). Built
+(section 6) and passing the model tests and simulations; **not tested
+on the board yet**.
+
+| What | Change |
+|---|---|
+| `menu.sv` | the slow SDRAM and DDR3 counters, their framebuffer pause and the `rtl/ddram.sv` instance removed; `mst_sdram_clear` and `mst_ddr_clear` instead; the core's reset and the SDRAM's done synchronized to `clk_mem` |
+| `rtl/mst/mst_sdram_clear.sv` | the official size probe, moved unchanged from `menu.sv`, then the 32 MiB clear at the controller's full rate, once after each probe |
+| `rtl/mst/mst_ddr_clear.sv` | the DDR3 clear: paced 32-beat bursts, start-over after a reset, done and its length |
+| `rtl/mst/mst_ddr_arb.sv` | master B may write bursts: the grant is held until a burst's last beat; master B is granted only when the compositor waits for no read data (its read beats counted) |
+| `rtl/mst/mst_compositor.sv` | ABI 1.3: state bits 11 and 12, the clear's length at `0x124` |
+| `model/mst_abi.h`, `tools/mstctl.c` | the 1.3 constants; `mstctl status` prints the clears, `mstctl cleared` counts the non-zero words of the DDR3 range |
+
+## To test on the board
+
+With the new `menu.rbf` copied to
+`/media/fat/misterstation/misterstation-menu.rbf`, MiSTerStation as
+found:
+
+1. **First, nothing else broke**: the core loads as before (`CORENAME`
+   `MENU`, version `0x00010003`, the frame counter running), MiSTerStation
+   takes the screen, the UI looks as on 2026-11-15, `mstctl status` shows
+   0 underruns.
+2. **The clears end**: within about 2 s of the load, `mstctl status`
+   prints `clear: ddr3 done, ... clocks (... s), sdram done`. Record the
+   DDR3 length: about 0.55 s expected with the DDR free; more if the
+   HPS controller's write path or the CPU (Main restarting) slows the
+   port's writes.
+3. **The DDR3 is clean at every load, framebuffer shown**: markers
+   (`devmem 0x24000000 32 0x12345678`, the same at `0x30000000` and
+   `0x3FFFFFF8`) written with MiSTerStation on screen, then a game
+   launched and quit (MiSTerStation reloads the core): the markers read
+   0 and `mstctl cleared` reports 0 non-zero words. The official menu's
+   clear needed 2 minutes with the framebuffer hidden.
+4. **No underrun while it clears**: `mstctl status` underruns unchanged
+   across a load; for a harder case, load the core by hand (`load_core`)
+   while MiSTerStation keeps its 1080p UI and a video on screen, and look
+   for lines or stutters (webcam and microphone as on 2026-11-15).
+5. **The probe is kept**: Main's log shows "Got SDRAM module type" with
+   the module's size; a large NeoGeo set launched from MiSTerStation
+   right after the boot shows no "not enough memory".
+6. **Launches do not wait**: from the button to the core's start, as
+   before (MiSTerStation does not read the done bits).
+7. **The symptoms the study lists** (MSX reloaded after itself, ZX
+   Spectrum after Atari 800 with `LOAD ""`, ColecoVision after another
+   SDRAM core), launched from MiSTerStation: expected to start cleanly
+   now.
+
 [^menu]: Menu_MiSTer
 [^template]: Template_MiSTer
 [^main]: Main_MiSTer
 [^kernel-fb]: MiSTer_fb kernel framebuffer driver
 [^abi]: Compositor descriptor ABI
 [^study]: MiSTerStation FPGA acceleration study
+[^clearing]: MiSTerStation: clearing the cores' memory under MiSTerStation
+[^terminator]: The framework's f2sdram_safe_terminator
