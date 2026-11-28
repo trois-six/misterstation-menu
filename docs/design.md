@@ -239,6 +239,15 @@ it always did.
 * **Removed**: both slow counters, the framebuffer pause, the instance of
   the official `rtl/ddram.sv` (the file stays, unused, as upstream has
   it).
+* **Power-up values in the module body.** The project allows power-up
+  don't care (`ALLOW_POWER_UP_DONT_CARE` in `menu.qsf`), and Quartus 17
+  ignores the initial value of an `output reg x = 0` port declaration.
+  The first build declared the DDR3 clear's done that way: Quartus chose
+  it at 1, which never changes, so the clear was done from the start and
+  synthesis removed all of it (board test of 2026-11-28, section 13).
+  Every register of the clears gets its value in the body, as everywhere
+  else in the core, and `tools/check-kept.sh` fails the build when the
+  synthesis report lists the clears' registers as removed.
 
 The clear writes while Main restarts after the core's load and before
 MiSTerStation's UI is back on screen: the compositor then shows the
@@ -382,7 +391,13 @@ See section 6 for the build's figures. Line memories: UI and background
     resets at random times, during bursts too:
     no burst cut, none started during a reset or within 40 clocks of
     one, the clear starting over at the first word after each, the whole
-    range after the last, nothing after done. Passes.
+    range after the last, nothing after done; 4 MiB with the core's
+    reset never asserted (run 0 has it held from power-up and released):
+    the clear starts by itself and covers the range in 655,357 clocks
+    (16,384 bursts of 40). Passes. Verilator applies every initial value,
+    so it cannot see a power-up value Quartus ignores: that is checked on
+    the synthesis report (`tools/check-kept.sh`, run by `tools/build.sh`
+    and `just release-rbf`), which rejects the first build.
   * `sim/tb_sdram_clear.sv`, the size probe and the clear on the
     official `rtl/sdram.sv` against a model of the module (commands on
     the SDRAM clock's edge, CAS latency 2, byte masks; 32, 64 and 128 MB
@@ -412,48 +427,49 @@ See section 6 for the build's figures. Line memories: UI and background
 ## Build results
 
 Quartus Prime Lite 17.0.2, `tools/build.sh` (`quartus_sh --flow compile
-menu`, fitter seed 4 in `menu.qsf` since the memory clears, seed 1
-before; about 8 minutes on an idle machine),
+menu`, fitter seed 1 in `menu.qsf`, about 8 minutes on an idle machine),
 `output_files/menu.rbf`; the script keeps the timing summary of each
 bitstream with its MD5 in `output_files/menu.timing.txt` and analyses
 the HDMI clock at Main's mode clocks (`tools/sta-hdmi.tcl`).
 
-Build of the memory clears (ABI 1.3, 2026-11-28, branch `fast-clear` at
-`a855d13`, fitter seed 4, `menu.rbf` MD5
-`6daca66dc1e94180a911fed73fee7797`, not tested on the board), against
+Build of the memory clears with the DDR3 clear kept (ABI 1.3,
+2026-11-28, branch `fast-clear`, fitter seed 1, `menu.rbf` MD5
+`769fd88cfd684032249c40d943195295`, not tested on the board), against
 the build below:
 
-| | Whole core | Before | Compositor | `mst_sdram_clear` |
-|---|---|---|---|---|
-| ALMs | 10,878 / 41,910 (26 %) | 10,996 | 3,697 | 64 |
-| M10K blocks | 163 / 553 (29 %) | 163 | 103 | 0 |
-| DSP blocks | 62 / 112 (55 %) | 62 | 29 | 0 |
-| Registers | 19,616 | 19,570 | 8,096 | |
+| | Whole core | Before | Compositor | `mst_ddr_clear` | `mst_ddr_arb` | `mst_sdram_clear` |
+|---|---|---|---|---|---|---|
+| ALMs | 11,050 / 41,910 (26 %) | 10,996 | 3,719 | 63 | 75 | 65 |
+| M10K blocks | 163 / 553 (29 %) | 163 | 103 | 0 | 0 | 0 |
+| DSP blocks | 62 / 112 (55 %) | 62 | 29 | 0 | 0 | 0 |
+| Registers | 19,741 | 19,570 | | | | |
 
-The whole core lost about 120 ALMs: the official clear's two counters
-and the `rtl/ddram.sv` instance are gone, the DDR3 clear and the
-arbiter's burst and read counters (merged into `emu` by the fitter) and
-the SDRAM clear's word counter came in, and the fit moved (seed 1 gave
-10,902). No M10K or DSP block changed.
+About 55 ALMs more for the whole core: the clears and the arbiter's
+counters (about 200) against the official clear's two counters and the
+`rtl/ddram.sv` instance, which are gone, and the fit's own variation. No
+M10K or DSP block changed. `tools/check-kept.sh` passes on its
+synthesis report.
 
 Timing, slow 1100 mV 100 C model, all clocks met: worst setup slack
-+0.190 ns on the HDMI clock (148.5 MHz; `ascal`'s output counter, the
-compositor's own paths +0.531 ns), +0.747 ns on `clk_mem`, +0.908 ns on
-the 100 MHz clock, +4.117 ns on the HPS clock; worst hold +0.229 ns,
-recovery +4.303 ns, removal +0.995 ns. At Main's other modes:
-185.203 MHz -1.143 ns (compositor -0.804 ns), 209.318 MHz -1.765 ns
-(compositor -1.426 ns), each better than the build below. Seed 1 missed
-the HDMI clock by 0.161 ns on `ascal`'s output counter (framework code,
-the compositor's paths +0.545 ns); seeds 2 to 4 meet every clock
-(the HDMI columns from `tools/sta-hdmi.tcl`, within 0.002 ns of the
-build's report):
++0.565 ns on `clk_mem`, +0.665 ns on the HDMI clock (148.5 MHz; the
+compositor's own paths +0.787 ns), +1.145 ns on the 100 MHz clock,
++4.288 ns on the HPS clock; worst hold +0.209 ns, recovery +3.951 ns,
+removal +0.865 ns. At Main's other modes: 185.203 MHz -0.668 ns
+(compositor -0.548 ns), 209.318 MHz -1.290 ns (compositor -1.170 ns),
+both better than the build below. Four seeds of the same sources (the
+HDMI columns from `tools/sta-hdmi.tcl`):
 
 | Seed | HDMI 148.5 MHz | its compositor paths | Worst other setup | 185.2 MHz | 209.3 MHz |
 |---|---|---|---|---|---|
-| 1 | -0.161 ns | +0.545 ns | +0.700 ns (`clk_mem`) | -1.496 ns | -2.118 ns |
-| 2 | +0.147 ns | +0.574 ns | +0.050 ns (`CLK_VIDEO`) | -1.188 ns | -1.810 ns |
-| 3 | +0.056 ns | +0.375 ns | +0.633 ns (`clk_mem`) | -1.279 ns | -1.901 ns |
-| 4 | +0.192 ns | +0.531 ns | +0.747 ns (`clk_mem`) | -1.143 ns | -1.765 ns |
+| 1 | +0.667 ns | +0.787 ns | +0.565 ns (`clk_mem`) | -0.668 ns | -1.290 ns |
+| 2 | -0.040 ns | +0.662 ns | +0.191 ns (`CLK_VIDEO`) | -1.375 ns | -1.997 ns |
+| 3 | +0.351 ns | +0.420 ns | +0.399 ns (`clk_mem`) | -0.984 ns | -1.606 ns |
+| 4 | +0.068 ns | +0.627 ns | +0.643 ns (`clk_mem`) | -1.267 ns | -1.889 ns |
+
+The first build of the memory clears (`926d107`, seed 4, MD5
+`6daca66dc1e94180a911fed73fee7797`) had no DDR3 clear: synthesis had
+removed it (section 4, "Power-up values in the module body"), so its
+10,878 ALMs and its timing say nothing about this design.
 
 Build of the 2026-11-16 review fixes (ABI 1.2, commit `f81dcd2`,
 `menu.rbf` MD5 `6a9c41cf914b2330130374bffbaad093`, not tested on the
@@ -725,26 +741,41 @@ as found, the TV at 1920x1080 unless said otherwise:
     as it found it; audio as on 2026-11-15.
 
 
-# 13. Memory clears at the core's load (2026-11-28, built, not tested on the board)
+# 13. Memory clears at the core's load (2026-11-28, first build failed on the board, fixed, not tested again)
 
 The owner's decision after MiSTerStation's memory clearing
 study[^clearing]: the official menu core's ranges, cleared once at full
 speed when the core is loaded (section 4, "Memory clears"). Built
-(section 6) and passing the model tests and simulations; **not tested
-on the board yet**.
+(section 6) and passing the model tests and simulations.
+
+**Board test of the first build** (2026-11-28, MD5 `6daca66d...`,
+sha256 `78b2b167...`): markers `0xA5A5C3C3` at `0x24000000`,
+`0x30000000` and `0x3FFFFFF8`, then MiSTerStation loading the core
+after a game: version `0x00010003`, state `0x1807`, 0 underruns, but
+`mstctl status` printed "ddr3 done, 0 clocks" and the three markers
+were still there 20 s later (`mstctl cleared`: 3 non-zero words). The
+synthesis report showed why: the DDR3 clear's `done` "stuck at VCC",
+every other register of it removed. `output reg done = 0` in the port
+list: Quartus ignored that initial value under the project's power-up
+don't care, chose 1, and the clear was done before it began. Fixed
+(`86491e5`): the power-up values in the module body; a bench run with
+the reset never asserted; `tools/check-kept.sh` on the synthesis
+report, which rejects that build. **The fixed build is not tested on the
+board yet.**
 
 | What | Change |
 |---|---|
 | `menu.sv` | the slow SDRAM and DDR3 counters, their framebuffer pause and the `rtl/ddram.sv` instance removed; `mst_sdram_clear` and `mst_ddr_clear` instead; the core's reset and the SDRAM's done synchronized to `clk_mem` |
 | `rtl/mst/mst_sdram_clear.sv` | the official size probe, moved unchanged from `menu.sv`, then the 32 MiB clear at the controller's full rate, once after each probe |
-| `rtl/mst/mst_ddr_clear.sv` | the DDR3 clear: paced 32-beat bursts, start-over after a reset, done and its length |
+| `rtl/mst/mst_ddr_clear.sv` | the DDR3 clear: paced 32-beat bursts, start-over after a reset, done and its length; every register's power-up value in the body |
 | `rtl/mst/mst_ddr_arb.sv` | master B may write bursts: the grant is held until a burst's last beat; master B is granted only when the compositor waits for no read data (its read beats counted) |
 | `rtl/mst/mst_compositor.sv` | ABI 1.3: state bits 11 and 12, the clear's length at `0x124` |
 | `model/mst_abi.h`, `tools/mstctl.c` | the 1.3 constants; `mstctl status` prints the clears, `mstctl cleared` counts the non-zero words of the DDR3 range |
+| `tools/check-kept.sh`, `tools/build.sh`, `justfile` | the build and `just release-rbf` fail when synthesis removed the clears' registers |
 
 ## To test on the board
 
-With the new `menu.rbf` (MD5 `6daca66dc1e94180a911fed73fee7797`)
+With the new `menu.rbf` (MD5 `769fd88cfd684032249c40d943195295`)
 copied to `/media/fat/misterstation/misterstation-menu.rbf`,
 MiSTerStation as found:
 
@@ -753,7 +784,9 @@ MiSTerStation as found:
    takes the screen, the UI looks as on 2026-11-15, `mstctl status` shows
    0 underruns.
 2. **The clears end**: within about 2 s of the load, `mstctl status`
-   prints `clear: ddr3 done, ... clocks (... s), sdram done`. Record the
+   prints `clear: ddr3 done, ... clocks (... s), sdram done`, with a
+   length that is not 0 (0 meant the clear was missing, as in the first
+   build). Record the
    DDR3 length: about 0.55 s expected with the DDR free; more if the
    HPS controller's write path or the CPU (Main restarting) slows the
    port's writes.

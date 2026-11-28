@@ -44,8 +44,10 @@ layers are read from DDR by the core itself.
   `0x24000000` to `0x3FFFFFFF`), once, at full speed, whatever Main
   shows, instead of the official menu's slow clear that stops while the
   framebuffer is shown: about 0.55 s for the DDR3, 1.7 s for the SDRAM.
-  Built, passing the simulations, **not tested on the board yet**
-  (design notes, section 13).
+  The first build failed on the board (synthesis had removed the DDR3
+  clear); the fixed build passes the simulations and the synthesis
+  check but is **not tested on the board yet** (design notes,
+  section 13).
 
 See [docs/](docs/index.md): the [descriptor ABI](docs/compositor-abi.md)
 and the [design notes](docs/design.md).

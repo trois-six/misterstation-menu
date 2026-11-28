@@ -1,6 +1,7 @@
 # Directory Update Log
 
 ## 2026-11-28
+* **Update**: [Compositor menu core design](design.md): the first build of the memory clears failed on the board (DDR3 "done" after 0 clocks, nothing cleared: Quartus had removed the clear, a done register powering up at 1 under the project's power-up don't care); the fix (power-up values in the module body, `tools/check-kept.sh` on the synthesis report, a bench run without a reset), the rebuilt core with fitter seed 1 and its resources and timing.
 * **Update**: [Compositor menu core design](design.md): the memory clears at the core's load (section 4, "Memory clears"; section 13 with the board tests): the SDRAM's first 32 MiB and the DDR3 from `0x24000000` to `0x3FFFFFFF` cleared once at full speed whatever Main shows, the slow clear and its framebuffer pause removed, the arbiter's write bursts, the benches (DDR3 clear, SDRAM probe and clear, the compositor under the clear), the build's resources and timing.
 * **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.3: state bits 11 (DDR3 cleared) and 12 (SDRAM cleared), the DDR3 clear's length at `0x124`.
 * **Update**: [Checks, CI and core releases](ci.md): `just clear`, the benches' times, the budget.
