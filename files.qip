@@ -10,5 +10,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_bilin_plane.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_yuv_layer.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_compositor.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_ddr_arb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_ddr_clear.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_sdram_clear.sv
 set_global_assignment -name SDC_FILE rtl/mst/mst.sdc
 set_global_assignment -name SYSTEMVERILOG_FILE menu.sv

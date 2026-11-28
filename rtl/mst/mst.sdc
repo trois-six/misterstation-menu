@@ -9,7 +9,8 @@
 # quasi-static: Main's framebuffer registers (LFB_*) and the core's status
 # bits are sampled in clk_mem by lfb_meta / fbs_meta, then a snapshot is
 # taken twice, about a microsecond apart, and kept only when both agree;
-# the DDR clearing's control bits are double-registered.
+# the core's reset (for the DDR3 clear) and the SDRAM clear's done bit are
+# double-registered in clk_mem (rst_v, sclr_v).
 
 # (CLK_VIDEO is clk_sys: Quartus merges the PLL's two 100 MHz outputs into
 # one counter, [0].)
@@ -19,4 +20,4 @@ set_clock_groups -asynchronous \
 
 set_false_path -to [get_registers {*|mst_compositor:*|lfb_meta[*]}]
 set_false_path -to [get_registers {*|mst_compositor:*|fbs_meta[0]}]
-set_false_path -to [get_registers {*|fb_v[0] *|rst_v[0] *|cfg15_v[0]}]
+set_false_path -to [get_registers {*|rst_v[0] *|sclr_v[0]}]

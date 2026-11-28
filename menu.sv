@@ -96,8 +96,15 @@ pll pll
 /////////////////////   SDRAM   ///////////////////
 //
 // Helper functionality:
-//    SDRAM and DDR3 RAM are being cleared while this core is working.
+//    SDRAM and DDR3 RAM are cleared when this core is loaded.
 //    some cores behave incorrectly if started with non-clean RAM.
+//
+// The official menu clears them while it runs (one write every 32 clocks,
+// paused while Main shows the framebuffer, which MiSTerStation shows all
+// the time); here each is cleared once, at full speed, from the core's
+// load: the SDRAM's first 32 MiB after the size probe (about 1.7 s), the
+// DDR3 from 0x24000000 to 0x3FFFFFFF (about 0.55 s). Nothing waits for
+// them; the status block reports when they are done.
 
 sdram sdr
 (
@@ -113,158 +120,61 @@ sdram sdr
 	.ready(sdram_ready)
 );
 
-reg  [26:0] sdram_addr;
+wire [26:0] sdram_addr;
 wire        sdram_ready;
 wire [15:0] sdram_dout;
-reg  [15:0] sdram_din;
-reg         sdram_we;
-reg         sdram_rd;
-reg  [15:0] cfg = 0;
+wire [15:0] sdram_din;
+wire        sdram_we;
+wire        sdram_rd;
+wire [15:0] cfg;
+wire        sdram_clr_done;
 
-always @(posedge clk_sys) begin
-	reg [4:0] state = 0;
-
-	sdram_rd <= 0;
-	sdram_we <= 0;
-
-	if(RESET) begin
-		state <= 0;
-		cfg <= 0;
-	end
-	else begin
-		case(state)
-			0: if(sdram_ready) begin
-					cfg <= 0;
-					state      <= state+1'd1;
-				end
-			1: begin
-					sdram_addr <= 'h4000000;
-					sdram_din  <= 3128;
-					sdram_we   <= 1;
-					state      <= state+1'd1;
-				end
-			2: state <= state+1'd1;
-			3: if(sdram_ready) begin
-					sdram_addr <= 'h2000000;
-					sdram_din  <= 2064;
-					sdram_we   <= 1;
-					state      <= state+1'd1;
-				end
-			4: state <= state+1'd1;
-			5: if(sdram_ready) begin
-					sdram_addr <= 'h0000000;
-					sdram_din  <= 1032;
-					sdram_we   <= 1;
-					state      <= state+1'd1;
-				end
-			6: state <= state+1'd1;
-			7: if(sdram_ready) begin
-					sdram_addr <= 'h1000000;
-					sdram_din  <= 12345;
-					sdram_we   <= 1;
-					state      <= state+1'd1;
-				end
-			8: state <= state+1'd1;
-			9: if(sdram_ready) begin
-					sdram_addr <= 'h4000000;
-					sdram_rd   <= 1;
-					state      <= state+1'd1;
-				end
-			10: state <= state+1'd1;
-			11: if(sdram_ready) begin
-					cfg[2]     <= (sdram_dout == 3128);
-					sdram_addr <= 'h2000000;
-					sdram_rd   <= 1;
-					state      <= state+1'd1;
-				end
-			12: state <= state+1'd1;
-			13: if(sdram_ready) begin
-					cfg[1]     <= (sdram_dout == 2064);
-					sdram_addr <= 'h0000000;
-					sdram_rd   <= 1;
-					state      <= state+1'd1;
-				end
-			14: state <= state+1'd1;
-			15: if(sdram_ready) begin
-					cfg[0]     <= (sdram_dout == 1032);
-					cfg[15]    <= 1;
-					state      <= state+1'd1;
-				end
-			16: begin
-					sdram_addr <= addr[24:0];
-					sdram_din  <= 0;
-					sdram_we   <= we;
-				end
-		endcase
-	end
-end
-
-// SDRAM clearing (clk_sys), paused while Main shows the Linux framebuffer
-reg        we;
-reg [28:0] addr = 0;
-
-always @(posedge clk_sys) begin
-	reg [4:0] cnt = 9;
-
-	if(~RESET & cfg[15] & ~FB) begin
-		cnt <= cnt + 1'b1;
-		we <= &cnt;
-		if(cnt == 8) addr <= addr + 1'd1;
-	end
-end
+// the official menu's size probe (status_menumask), then the clear
+mst_sdram_clear sdram_clear
+(
+	.clk(clk_sys),
+	.reset(RESET),
+	.cfg(cfg),
+	.done(sdram_clr_done),
+	.sdram_addr(sdram_addr),
+	.sdram_din(sdram_din),
+	.sdram_we(sdram_we),
+	.sdram_rd(sdram_rd),
+	.sdram_dout(sdram_dout),
+	.sdram_ready(sdram_ready)
+);
 
 /////////////////////   DDR3   ///////////////////
 //
-// The DDR3 clearing (0x24000000 - 0x3FFFFFFF, as in the official menu) runs
-// at clk_mem and shares the DDRAM port with the compositor, which has
-// priority. It is paused while Main shows the Linux framebuffer.
+// The DDR3 clear runs at clk_mem and shares the DDRAM port with the
+// compositor, which has priority. The core's reset is synchronized as the
+// framework's f2sdram_safe_terminator synchronizes it (two registers).
 
-reg  [2:0] fb_v = 0, rst_v = 0, cfg15_v = 0;
+reg  [1:0] rst_v = 2'b11, sclr_v = 0;
 always @(posedge clk_mem) begin
-	fb_v    <= {fb_v[1:0], FB};
-	rst_v   <= {rst_v[1:0], RESET};
-	cfg15_v <= {cfg15_v[1:0], cfg[15]};
+	rst_v  <= {rst_v[0], RESET};
+	sclr_v <= {sclr_v[0], sdram_clr_done};
 end
 
-wire ddr_pause = fb_v[2];
-
-reg        dwe;
-reg [28:0] daddr = 0;
-
-always @(posedge clk_mem) begin
-	reg [4:0] cnt = 9;
-
-	if(~rst_v[2] & cfg15_v[2] & ~ddr_pause) begin
-		cnt <= cnt + 1'b1;
-		dwe <= &cnt;
-		if(cnt == 8) daddr <= daddr + 1'd1;
-	end
-end
-
+wire        ddr_clr_done;
+wire [31:0] ddr_clr_cycles;
 wire [28:0] clr_addr;
 wire  [7:0] clr_burst, clr_be;
 wire [63:0] clr_din;
-wire        clr_rd, clr_we, clr_busy;
+wire        clr_we, clr_busy;
 
-ddram ddr
+mst_ddr_clear ddr_clear
 (
-	.reset(rst_v[2]),
-	.DDRAM_CLK(clk_mem),
-	.DDRAM_BUSY(clr_busy),
-	.DDRAM_BURSTCNT(clr_burst),
-	.DDRAM_ADDR(clr_addr),
-	.DDRAM_DOUT(DDRAM_DOUT),
-	.DDRAM_DOUT_READY(1'b0),
-	.DDRAM_RD(clr_rd),
-	.DDRAM_DIN(clr_din),
-	.DDRAM_BE(clr_be),
-	.DDRAM_WE(clr_we),
-	.addr(daddr),
-	.we(dwe & ~ddr_pause),
-	.dout(),
-	.din(8'd0),
-	.rd(1'b0),
-	.ready()
+	.clk(clk_mem),
+	.hold(rst_v[1]),
+	.done(ddr_clr_done),
+	.cycles(ddr_clr_cycles),
+	.ddr_addr(clr_addr),
+	.ddr_burst(clr_burst),
+	.ddr_we(clr_we),
+	.ddr_din(clr_din),
+	.ddr_be(clr_be),
+	.ddr_busy(clr_busy)
 );
 
 wire [28:0] cmp_addr;
@@ -277,10 +187,10 @@ mst_ddr_arb ddr_arb
 	.clk(clk_mem),
 
 	.a_addr(cmp_addr), .a_burst(cmp_burst), .a_rd(cmp_rd), .a_we(cmp_we), .a_din(cmp_din), .a_be(cmp_be), .a_busy(cmp_busy),
-	.b_addr(clr_addr), .b_burst(clr_burst), .b_rd(1'b0),   .b_we(clr_we), .b_din(clr_din), .b_be(clr_be), .b_busy(clr_busy),
+	.b_addr(clr_addr), .b_burst(clr_burst), .b_rd(1'b0), .b_we(clr_we), .b_din(clr_din), .b_be(clr_be), .b_busy(clr_busy),
 
 	.ddr_addr(DDRAM_ADDR), .ddr_burst(DDRAM_BURSTCNT), .ddr_rd(DDRAM_RD), .ddr_we(DDRAM_WE),
-	.ddr_din(DDRAM_DIN), .ddr_be(DDRAM_BE), .ddr_busy(DDRAM_BUSY)
+	.ddr_din(DDRAM_DIN), .ddr_be(DDRAM_BE), .ddr_busy(DDRAM_BUSY), .ddr_dout_ready(DDRAM_DOUT_READY)
 );
 
 ////////////////////////////  MT32pi  //////////////////////////////////
@@ -500,6 +410,8 @@ mst_compositor compositor
 	.lfb_vmin(LFB_VMIN),
 	.lfb_vmax(LFB_VMAX),
 	.fb_shown(FB),
+	.clr_done({sclr_v[1], ddr_clr_done}),
+	.clr_cycles(ddr_clr_cycles),
 
 	.ddr_addr(cmp_addr),
 	.ddr_burst(cmp_burst),
