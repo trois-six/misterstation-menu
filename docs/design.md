@@ -418,8 +418,10 @@ before; about 8 minutes on an idle machine),
 bitstream with its MD5 in `output_files/menu.timing.txt` and analyses
 the HDMI clock at Main's mode clocks (`tools/sta-hdmi.tcl`).
 
-Build of the memory clears (ABI 1.3, 2026-11-28, branch `fast-clear`,
-fitter seed 4, not tested on the board), against the build below:
+Build of the memory clears (ABI 1.3, 2026-11-28, branch `fast-clear` at
+`a855d13`, fitter seed 4, `menu.rbf` MD5
+`6daca66dc1e94180a911fed73fee7797`, not tested on the board), against
+the build below:
 
 | | Whole core | Before | Compositor | `mst_sdram_clear` |
 |---|---|---|---|---|
@@ -742,9 +744,9 @@ on the board yet**.
 
 ## To test on the board
 
-With the new `menu.rbf` copied to
-`/media/fat/misterstation/misterstation-menu.rbf`, MiSTerStation as
-found:
+With the new `menu.rbf` (MD5 `6daca66dc1e94180a911fed73fee7797`)
+copied to `/media/fat/misterstation/misterstation-menu.rbf`,
+MiSTerStation as found:
 
 1. **First, nothing else broke**: the core loads as before (`CORENAME`
    `MENU`, version `0x00010003`, the frame counter running), MiSTerStation
