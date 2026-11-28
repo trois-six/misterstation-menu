@@ -3,7 +3,7 @@
 // MiSTerStation menu core: the DDR3 clear (rtl/mst/mst_ddr_clear.sv)
 // through mst_ddr_arb, against an Avalon port model. Verilator (--binary).
 //
-// Three runs, each its own clear, arbiter and port:
+// Four runs, each its own clear, arbiter and port:
 //
 //   full     the real range, 0x24000000 - 0x3FFFFFFF, the compositor
 //            (master A) idle, the port never busy: every 8-byte word of
@@ -24,6 +24,18 @@
 //            over from the first word after each hold until it is done,
 //            covers the range after the last hold, and a hold after done
 //            writes nothing
+//   no reset 4 MiB, the core's reset never asserted (low from the start,
+//            as if Main never pulsed it): the clear runs from the first
+//            clocks and covers the range in the expected time; run 0 has
+//            the other load sequence, the reset held from power-up and
+//            then released
+//
+// A clear that is done from the start (a done register powering up at 1)
+// fails every run here; but Verilator applies every initial value, so the
+// bitstream's power-up values are checked on the synthesis report
+// (tools/check-kept.sh): Quartus, with the project's
+// ALLOW_POWER_UP_DONT_CARE, ignores those of "output reg x = 0" port
+// declarations, which removed the whole clear from the 2026-11-28 build.
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
@@ -40,19 +52,19 @@ reg clk = 0;
 always #3.75 clk = ~clk;   // 133.33 MHz
 
 genvar r;
-wire        port_we[0:2], port_rd[0:2];
-wire [28:0] port_addr[0:2];
-wire [63:0] port_din[0:2];
-wire  [7:0] port_be[0:2], port_burst[0:2];
-reg   [2:0] port_busy = 0;
-reg   [2:0] hold = 3'b111;
-wire  [2:0] done;
-wire [31:0] cycles[0:2];
-wire  [2:0] a_busy, a_rd;
-wire  [2:0] b_we, b_busy;
-wire [28:0] b_addr_w[0:2];
+wire        port_we[0:3], port_rd[0:3];
+wire [28:0] port_addr[0:3];
+wire [63:0] port_din[0:3];
+wire  [7:0] port_be[0:3], port_burst[0:3];
+reg   [3:0] port_busy = 0;
+reg   [3:0] hold = 4'b0111;   // run 3: never held
+wire  [3:0] done;
+wire [31:0] cycles[0:3];
+wire  [3:0] a_busy, a_rd;
+wire  [3:0] b_we, b_busy;
+wire [28:0] b_addr_w[0:3];
 
-generate for(r = 0; r < 3; r = r + 1) begin : run
+generate for(r = 0; r < 4; r = r + 1) begin : run
 	wire [28:0] b_addr;
 	assign b_addr_w[r] = b_addr;
 	wire  [7:0] b_burst, b_be;
@@ -97,26 +109,26 @@ generate for(r = 0; r < 3; r = r + 1) begin : run
 end endgenerate
 
 // the port: random waitrequest in the loaded and hold runs
-always @(negedge clk) port_busy <= {($urandom % 100) < 20, ($urandom % 100) < 30, 1'b0};
+always @(negedge clk) port_busy <= {1'b0, ($urandom % 100) < 20, ($urandom % 100) < 30, 1'b0};
 
 // ------------------------------------------------------------ port checks
 
 reg  [63:0] seen [0:FULL_W/64-1];   // words of the range written (full run)
 integer     errors = 0;
-integer     words[0:2], bursts[0:2], left[0:2], a_cmds[0:2], a_acc[0:2];
-reg  [28:0] waddr[0:2];
+integer     words[0:3], bursts[0:3], left[0:3], a_cmds[0:3], a_acc[0:3];
+reg  [28:0] waddr[0:3];
 integer     a_wait = 0, a_wait_max = 0, a_wait_beats = 0, a_wait_beats_max = 0;
-integer     since_hold[0:2];
-reg         restart[0:2];           // the next burst must start at the first word
-reg   [2:0] b_we_d = 0;             // the clear's write request, a clock ago
-reg   [2:0] start_ok = 0;           // a burst may start at this clock (no hold, 40 clocks after one)
+integer     since_hold[0:3];
+reg         restart[0:3];           // the next burst must start at the first word
+reg   [3:0] b_we_d = 0;             // the clear's write request, a clock ago
+reg   [3:0] start_ok = 0;           // a burst may start at this clock (no hold, 40 clocks after one)
 integer     cov_from_hold = 0;      // hold run: words written since its last restart
 reg  [28:0] next_w;                 // hold run: the next burst expected (contiguous)
 
 integer i;
 initial begin
 	for(i = 0; i < FULL_W / 64; i = i + 1) seen[i] = 0;
-	for(i = 0; i < 3; i = i + 1) begin
+	for(i = 0; i < 4; i = i + 1) begin
 		words[i] = 0; bursts[i] = 0; left[i] = 0; a_cmds[i] = 0; a_acc[i] = 0; since_hold[i] = 1000;
 		restart[i] = 1;
 	end
@@ -131,7 +143,7 @@ endtask
 always @(posedge clk) begin : check
 	integer k;
 	reg [28:0] w;
-	for(k = 0; k < 3; k = k + 1) begin
+	for(k = 0; k < 4; k = k + 1) begin
 		since_hold[k] = hold[k] ? 0 : since_hold[k] + 1;
 		// a burst the clear decided at the previous clock (its request rose)
 		if(b_we[k] && !b_we_d[k]) begin
@@ -191,7 +203,7 @@ integer holds = 0, bursts_at_done, k2;
 
 initial begin
 	repeat(10) @(negedge clk);
-	hold = 3'b100;            // run 0 and 1 start, run 2 later
+	hold = 4'b0100;           // run 0 and 1 start, run 2 later
 	// run 2: holds at random times until a quarter of the way in, then
 	// let it finish
 	fork
@@ -239,12 +251,17 @@ initial begin
 	         holds, words[2], cov_from_hold, cycles[2]);
 	if(cov_from_hold != (SMALL_END - FULL_START) / 8 || words[2] <= cov_from_hold || holds < 12)
 		begin errors = errors + 1; $display("hold: FAIL"); end
+	wait(done[3]);
+	$display("no reset: %0d words in %0d bursts, done after %0d clocks", words[3], bursts[3], cycles[3]);
+	if(words[3] != (SMALL_END - FULL_START) / 8 || bursts[3] != (SMALL_END - FULL_START) / 256 ||
+	   cycles[3] < bursts[3] * 40 - 40 || cycles[3] > bursts[3] * 40 + 100)
+		begin errors = errors + 1; $display("no reset: FAIL"); end
 	$display("%s", errors ? "FAILED" : "PASSED");
 	$finish;
 end
 
 // leftover beats of the burst under way when a run ends must be 0 (a cut
 // burst would leave the port waiting for beats)
-final for(i = 0; i < 3; i = i + 1) if(left[i]) $display("run %0d: a burst cut after %0d beats", i, 32 - left[i]);
+final for(i = 0; i < 4; i = i + 1) if(left[i]) $display("run %0d: a burst cut after %0d beats", i, 32 - left[i]);
 
 endmodule

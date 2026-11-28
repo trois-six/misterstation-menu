@@ -57,7 +57,8 @@ tools:
 # --- Release of a core built on the PC ----------------------------------
 
 # Checks the PC's build in output_files/ (newer than every source of the
-# core, timing met: no negative slack in any corner of menu.sta.summary),
+# core, timing met: no negative slack in any corner of menu.sta.summary,
+# the memory clears kept by synthesis: tools/check-kept.sh),
 # then writes dist/misterstation-menu.rbf and its .sha256, the files
 # MiSTerStation's release workflow downloads.
 [doc("Check and package the locally built core (output_files/menu.rbf) in dist/")]
@@ -77,6 +78,7 @@ release-rbf:
       echo "timing not met (negative slack above): not packaged" >&2; exit 1
     fi
     echo "worst slack: $(awk '/^Slack/ { print $3 }' "$sta" | sort -g | head -1) ns"
+    tools/check-kept.sh
     mkdir -p dist
     cp "$rbf" dist/misterstation-menu.rbf
     (cd dist && sha256sum misterstation-menu.rbf > misterstation-menu.rbf.sha256)

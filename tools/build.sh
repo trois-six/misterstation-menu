@@ -5,7 +5,8 @@
 # about 8 minutes) into output_files/menu.rbf, then analyses the HDMI
 # clock domain at Main's mode clocks (tools/sta-hdmi.tcl) and keeps the
 # timing summary next to the bitstream (output_files/menu.timing.txt,
-# with the bitstream's MD5).
+# with the bitstream's MD5), and checks on the synthesis report that the
+# memory clears were kept (tools/check-kept.sh; the script fails if not).
 #
 #   tools/build.sh            quartus_sh and quartus_sta from PATH, or
 #                             from $QUARTUS_ROOTDIR/bin
@@ -35,3 +36,4 @@ trap 'cp "$qsf" menu.qsf; rm -f "$qsf"' EXIT
 	sed -n '/; Fitter Summary/,/^$/p' output_files/menu.fit.rpt
 } > output_files/menu.timing.txt
 cat output_files/menu.timing.txt
+tools/check-kept.sh
