@@ -18,7 +18,7 @@ docs:
     python3 scripts/check-docs.py
 
 [doc("Everything CI runs on a pull request that changes more than docs")]
-ci: docs model lint arb sim sim-stress tools
+ci: docs model lint arb clear sim sim-stress tools
 
 # With AddressSanitizer and UndefinedBehaviorSanitizer, warnings denied.
 [doc("C reference model checks")]
@@ -37,7 +37,12 @@ arb:
     make -C sim arb | tee build/arb.log
     grep -q '^PASSED' build/arb.log
 
-[doc("Compositor testbench: the RTL against the C model (Verilator)")]
+# Both benches print PASSED or FAILED; the make target fails on FAILED.
+[doc("Memory clear testbenches: DDR3 clear through the arbiter, SDRAM probe and clear (Verilator)")]
+clear:
+    make -C sim clear
+
+[doc("Compositor testbench: the RTL against the C model, under the DDR3 clear (Verilator)")]
 sim:
     make -C sim
 

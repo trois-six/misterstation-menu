@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// MiSTerStation menu core: Verilator testbench of mst_compositor.
+// MiSTerStation menu core: Verilator testbench of mst_compositor, with the
+// DDR3 clear and the port arbiter as menu.sv wires them (tb_top.sv).
 //
 // A DDR model (Avalon slave with random waitrequest, latency and gaps in
 // the read data) holds Main's framebuffer, the descriptor table and the
@@ -8,6 +9,16 @@
 // frames, and compares every output pixel of the last frame with the
 // reference model (model/mst_ref.c), which must match exactly. It also
 // checks the status block the core writes back.
+//
+// The DDR3 clear is held (the core's reset) until the 1080p scenario with
+// a 1:1 ARGB UI and a 720p video, the heaviest, then runs under it and the
+// scenarios after it, pulsed once by a hold that makes it start over. The
+// model records its write bursts: every 8-byte word of 0x24000000 -
+// 0x3FFFFFFF written with zeros (all byte enables) after the last restart,
+// nothing else written but the status block, the compositor never waiting
+// for more than one of the clear's bursts, and no underrun in any checked
+// frame. At the end the status block reports the clears done and the DDR3
+// clear's length.
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
@@ -20,7 +31,7 @@
 #include <string>
 #include <memory>
 
-#include "Vmst_compositor.h"
+#include "Vtb_top.h"
 #include "verilated.h"
 
 extern "C" {
@@ -70,8 +81,11 @@ static void model_scaler(void *, uint32_t x, uint32_t y, uint8_t rgb[3]) { scale
 
 struct Read { uint32_t addr; int beats; uint64_t ready_at; };
 
+// the DDR3 clear's range, in 8-byte words
+static const uint32_t CLR_WORDS = MST_CLEAR_SIZE / 8;
+
 struct Bench {
-	std::unique_ptr<Vmst_compositor> dut;
+	std::unique_ptr<Vtb_top> dut;
 	uint64_t mcyc = 0, pcyc = 0, t_mem = 0, t_px = 0;
 	std::deque<Read> reads;
 	int busy_pct = 25, gap_pct = 15, lat_min = 10, lat_max = 60;
@@ -90,12 +104,71 @@ struct Bench {
 	int frames_done = 0;
 	uint32_t last_w = 0, last_h = 0;
 
-	Bench() : dut(new Vmst_compositor) {
+	// the DDR3 clear
+	uint64_t clr_start = ~0ull;           // released (hold low) from this clock
+	uint64_t hold_at = ~0ull, hold_len = 0;   // a hold pulse while it runs
+	bool restart = false;                 // the next clear write must be at its first word
+	int restarts = 0;
+	std::vector<uint64_t> clr_seen = std::vector<uint64_t>(CLR_WORDS / 64, 0);
+	uint64_t clr_beats = 0, clr_twice = 0, clr_bad = 0, wr_out = 0;
+	uint32_t wr_left = 0, wr_addr = 0;    // the write burst under way
+	uint64_t cmp_wait = 0, cmp_wait_max = 0, cmp_wait_beats = 0, cmp_wait_beats_max = 0;
+
+	Bench() : dut(new Vtb_top) {
 		dut->clk = 0;
 		dut->clk_px = 0;
 		dut->ddr_busy = 1;
 		dut->ddr_dout_ready = 0;
+		dut->clr_hold = 1;
+		dut->sdram_done = 0;
 		dut->eval();
+	}
+
+	// one accepted write beat (bursts: the address and length come with the
+	// first beat)
+	void write_beat() {
+		if (!wr_left) {
+			if (dut->ddr_burst == 0) { printf("ERROR: write burst 0\n"); exit(2); }
+			wr_addr = (uint32_t)dut->ddr_addr << 3;
+			wr_left = dut->ddr_burst;
+			if (wr_addr >= MST_CLEAR_ADDR && restart) {
+				if (wr_addr != MST_CLEAR_ADDR) {
+					printf("ERROR: after a hold the clear went on at %08x\n", wr_addr);
+					clr_bad++;
+				}
+				std::fill(clr_seen.begin(), clr_seen.end(), 0);
+				restart = false;
+				restarts++;
+			}
+		}
+		uint32_t a = wr_addr;
+		if (a >= MST_CLEAR_ADDR && a - MST_CLEAR_ADDR < MST_CLEAR_SIZE) {
+			uint32_t w = (a - MST_CLEAR_ADDR) / 8;
+			if (dut->ddr_din != 0 || dut->ddr_be != 0xFF) {
+				if (!clr_bad) printf("ERROR: clear write at %08x: %016llx be %02x\n", a,
+				                     (unsigned long long)dut->ddr_din, dut->ddr_be);
+				clr_bad++;
+			}
+			if ((clr_seen[w / 64] >> (w % 64)) & 1) clr_twice++;
+			clr_seen[w / 64] |= 1ull << (w % 64);
+			clr_beats++;
+		}
+		else if (a >= MST_STAT_ADDR && a < MST_STAT_ADDR + MST_STAT_SIZE && dut->ddr_burst == 1) {
+			for (int i = 0; i < 8; i++)
+				if ((dut->ddr_be >> i) & 1) mem.wr(a + i, (uint8_t)(dut->ddr_din >> (8 * i)));
+		}
+		else {
+			if (!wr_out) printf("ERROR: write at %08x (burst %u)\n", a, dut->ddr_burst);
+			wr_out++;
+		}
+		wr_addr += 8;
+		wr_left--;
+	}
+
+	uint64_t clr_covered() const {
+		uint64_t n = 0;
+		for (uint64_t v : clr_seen) n += __builtin_popcountll(v);
+		return n;
 	}
 
 	void set_lfb(const mst_lfb &l, int fb_shown) {
@@ -127,7 +200,20 @@ struct Bench {
 			beats++;
 			if (--r.beats == 0) reads.pop_front();
 		}
+		bool hold = mcyc < clr_start || (mcyc >= hold_at && mcyc < hold_at + hold_len);
+		// a hold that ends before the clear is done: it starts over (its
+		// burst under way, if any, has ended during the hold)
+		if (!hold && dut->clr_hold && mcyc > clr_start && !dut->clr_done) restart = true;
+		dut->clr_hold = hold;
 		dut->eval();
+		// the compositor's wait for the port, and the clear's beats meanwhile
+		if (dut->cmp_req && dut->cmp_busy) {
+			cmp_wait++;
+			if (!busy && dut->ddr_we && dut->ddr_addr >= (MST_CLEAR_ADDR >> 3)) cmp_wait_beats++;
+			if (cmp_wait > cmp_wait_max) cmp_wait_max = cmp_wait;
+			if (cmp_wait_beats > cmp_wait_beats_max) cmp_wait_beats_max = cmp_wait_beats;
+		}
+		else cmp_wait = cmp_wait_beats = 0;
 		if (!busy && dut->ddr_rd) {
 			if (dut->ddr_burst == 0) { printf("ERROR: read burst 0\n"); exit(2); }
 			uint64_t lat = lat_min + rnd() % (lat_max - lat_min + 1);
@@ -144,12 +230,8 @@ struct Bench {
 			inflight += dut->ddr_burst;
 			if (inflight > max_inflight) max_inflight = inflight;
 		}
-		if (!busy && dut->ddr_we) {
-			if (dut->ddr_burst != 1) { printf("ERROR: write burst %d\n", dut->ddr_burst); exit(2); }
-			uint32_t a = (uint32_t)dut->ddr_addr << 3;
-			for (int i = 0; i < 8; i++)
-				if ((dut->ddr_be >> i) & 1) mem.wr(a + i, (uint8_t)(dut->ddr_din >> (8 * i)));
-		}
+		if (!busy && dut->ddr_rd && wr_left) { printf("ERROR: read inside a write burst\n"); exit(2); }
+		if (!busy && dut->ddr_we) write_beat();
 		if (dut->ddr_rd && dut->ddr_we) { printf("ERROR: read and write at once\n"); exit(2); }
 		dut->clk = 1;
 		dut->eval();
@@ -332,6 +414,12 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 	}
 	if ((mem.rd32(st + MST_S_STATE) & 0x7FF) != cfg.state) {
 		printf("[%s] FAIL status state %03x, expected %03x\n", name, mem.rd32(st + MST_S_STATE) & 0x7FF, cfg.state);
+		bad++;
+	}
+	uint32_t clr_bits = mem.rd32(st + MST_S_STATE) & (MST_ST_DDR_CLEARED | MST_ST_SDR_CLEARED);
+	if (((clr_bits & MST_ST_DDR_CLEARED) && !b.dut->clr_done) || ((clr_bits & MST_ST_SDR_CLEARED) && !b.dut->sdram_done)) {
+		printf("[%s] FAIL status clear bits %04x, the clears' done %d %d\n", name, clr_bits, b.dut->clr_done,
+		       b.dut->sdram_done);
 		bad++;
 	}
 	if (mem.rd32(st + MST_S_OUT_SIZE) != (f.out_w | f.out_h << 16)) {
@@ -558,6 +646,13 @@ int main(int argc, char **argv)
 		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
 		fill_random(BUF0, 0x160000);
 		write_desc(d);
+		// the DDR3 clear starts (the core's reset released) under this
+		// scenario, and starts over after a hold of 2,000 clocks 1.5 M
+		// clocks later; the SDRAM clear is done
+		b.clr_start = b.mcyc;
+		b.hold_at = b.mcyc + 1500000;
+		b.hold_len = 2000;
+		b.dut->sdram_done = 1;
 		b.busy_pct = 10; b.gap_pct = 5; b.lat_min = 20; b.lat_max = 80;
 		// stress: MST_BUSY / MST_GAP (percent) and MST_LAT (max latency in clocks)
 		if (getenv("MST_BUSY")) b.busy_pct = atoi(getenv("MST_BUSY"));
@@ -826,6 +921,28 @@ int main(int argc, char **argv)
 	if (b.reads_out) {
 		printf("FAIL: %llu read commands outside the regions\n", (unsigned long long)b.reads_out);
 		total_fail++;
+	}
+
+	// the DDR3 clear: done (bounded wait), the whole range written with
+	// zeros after its restart, nothing else written, the status block
+	{
+		uint64_t t0 = b.mcyc;
+		while (!b.dut->clr_done && b.mcyc - t0 < 400000000ull) b.step();
+		b.frames(2);
+		for (int i = 0; i < 20000; i++) b.step();
+		uint32_t st = mem.rd32(MST_STAT_ADDR + MST_S_STATE), cyc = mem.rd32(MST_STAT_ADDR + MST_S_CLEAR_CYCLES);
+		uint64_t cov = b.clr_covered();
+		bool bad = !b.dut->clr_done || cov != CLR_WORDS || b.clr_bad || b.wr_out || b.restarts != 1 ||
+		           !(st & MST_ST_DDR_CLEARED) || !(st & MST_ST_SDR_CLEARED) || cyc != b.dut->clr_cycles ||
+		           cyc < (MST_CLEAR_SIZE / 256) * 40 || b.cmp_wait_beats_max > 32;
+		printf("[ddr3 clear] %s: done %d, %llu of %u words covered after %d restart(s), %llu beats in all (%llu twice), "
+		       "%llu bad writes, %llu writes elsewhere; status state %04x, %u clocks (%.3f s); "
+		       "compositor's longest wait %llu clocks, with %llu of the clear's beats\n",
+		       bad ? "FAIL" : "ok", b.dut->clr_done, (unsigned long long)cov, CLR_WORDS, b.restarts,
+		       (unsigned long long)b.clr_beats, (unsigned long long)b.clr_twice, (unsigned long long)b.clr_bad,
+		       (unsigned long long)b.wr_out, st, cyc, cyc / 133.333333e6, (unsigned long long)b.cmp_wait_max,
+		       (unsigned long long)b.cmp_wait_beats_max);
+		total_fail += bad ? 1 : 0;
 	}
 
 	printf("%s: %d failing scenario(s), %llu memory and %llu pixel clocks, at most %d read beats in flight\n",
