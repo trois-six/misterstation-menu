@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
- * MiSTerStation menu core: compositor descriptor ABI, version 1.2.
+ * MiSTerStation menu core: compositor descriptor ABI, version 1.3.
  *
  * The descriptor table is 256 bytes at physical address MST_DESC_ADDR,
  * little-endian 32-bit fields. The core reads it once per frame during its
@@ -38,7 +38,7 @@
 
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
-#define MST_VERSION        0x00010002u   /* major 1, minor 2 (1.1: CRC-32 checksum, 1.2: layers bounded) */
+#define MST_VERSION        0x00010003u   /* major 1, minor 3 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status) */
 
 /* header */
 #define MST_OFF_MAGIC      0x000
@@ -116,6 +116,7 @@ enum mst_rgb_fmt {
 #define MST_S_OUT_SIZE     0x18   /* output width | height << 16 */
 #define MST_S_LFB_SIZE     0x1C   /* Main's framebuffer width | height << 16 */
 #define MST_S_CHECKSUM     0x20   /* CRC-32 of the last composed frame (mst_frame_checksum) */
+#define MST_S_CLEAR_CYCLES 0x24   /* 1.3: the DDR3 clear's length in 133.33 MHz clocks (counting until done) */
 
 #define MST_ST_DESC_ACTIVE (1u << 0)
 #define MST_ST_FB_SHOWN    (1u << 1)
@@ -128,6 +129,15 @@ enum mst_rgb_fmt {
 #define MST_ST_REJ_UI      (1u << 8)    /* 1.2: the UI layer lies outside the regions */
 #define MST_ST_REJ_BG      (1u << 9)    /* 1.2: the background layer, likewise */
 #define MST_ST_REJ_VIDEO   (1u << 10)   /* 1.2: a video plane, likewise */
+#define MST_ST_DDR_CLEARED (1u << 11)   /* 1.3: the DDR3 from MST_CLEAR_ADDR is cleared since the core's load */
+#define MST_ST_SDR_CLEARED (1u << 12)   /* 1.3: the SDRAM's first 32 MiB, likewise */
+
+/* 1.3: what the core clears with zeros when it is loaded, as the official
+ * menu core does (it clears them while Main hides its framebuffer) */
+#define MST_CLEAR_ADDR     0x24000000u   /* DDR3, to 0x3FFFFFFF */
+#define MST_CLEAR_SIZE     0x1C000000u
+#define MST_CLEAR_HZ       133333333u    /* the clock of MST_S_CLEAR_CYCLES */
+#define MST_SDR_CLEAR_SIZE 0x02000000u   /* SDRAM add-on, from 0 */
 
 /* limits */
 #define MST_MAX_OUT_W      2048   /* the HDMI mode's active size */

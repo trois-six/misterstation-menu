@@ -291,6 +291,22 @@ static void test_bounds(void)
 	CHECK(bounds_state(&t, &cfg) == 0, "a disabled layer is not checked");
 }
 
+/* 1.3: what the core clears at its load is what the official menu core
+ * clears, and none of it is where the layers, the table or the status block
+ * may lie; the state bits do not collide */
+static void test_clear(void)
+{
+	CHECK(MST_CLEAR_ADDR == 0x24000000u && MST_CLEAR_ADDR + MST_CLEAR_SIZE == 0x40000000u, "DDR3 range");
+	CHECK(MST_SDR_CLEAR_SIZE == 32u << 20, "SDRAM: the first 32 MiB");
+	CHECK(MST_CLEAR_ADDR % 256 == 0 && MST_CLEAR_SIZE % 256 == 0, "whole 32-beat bursts");
+	CHECK(MST_LAYER_END <= MST_CLEAR_ADDR && MST_DESC_ADDR + 0x1000u <= MST_CLEAR_ADDR &&
+	      MST_TEST_ADDR + MST_TEST_SIZE <= MST_CLEAR_ADDR, "regions, table and tools below the clear");
+	CHECK(MST_S_CLEAR_CYCLES + 4 <= MST_STAT_SIZE, "the clear's length inside the status block");
+	CHECK(!((MST_ST_DDR_CLEARED | MST_ST_SDR_CLEARED) & (MST_ST_REJ_VIDEO * 2 - 1)) &&
+	      MST_ST_DDR_CLEARED != MST_ST_SDR_CLEARED, "clear bits above the 1.2 bits");
+	CHECK(MST_VERSION == 0x00010003u, "version 1.3");
+}
+
 int main(void)
 {
 	test_blend();
@@ -300,6 +316,7 @@ int main(void)
 	test_pack();
 	test_checksum();
 	test_bounds();
+	test_clear();
 	printf("%s (%d failures)\n", failures ? "FAILED" : "ok", failures);
 	return failures ? 1 : 0;
 }

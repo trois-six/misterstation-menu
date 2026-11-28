@@ -55,6 +55,11 @@ module mst_compositor #(
 	input      [11:0] lfb_vmax,
 	input             fb_shown,    // Main shows the Linux console (status[5]), other domain
 
+	// the memory clears (clk): bit 0 the DDR3's, bit 1 the SDRAM's done;
+	// the DDR3 clear's length in clocks
+	input       [1:0] clr_done,
+	input      [31:0] clr_cycles,
+
 
 	// DDR (64-bit Avalon master, in words of 8 bytes)
 	output reg [28:0] ddr_addr = 0,
@@ -85,7 +90,7 @@ module mst_compositor #(
 localparam [31:0] MAGIC      = 32'h4354534D; // "MSTC"
 localparam [31:0] ST_MAGIC   = 32'h5354534D; // "MSTS"
 localparam [15:0] VER_MAJOR  = 16'd1;
-localparam [31:0] VERSION    = 32'h00010002;   // 1.2: layers outside the regions rejected
+localparam [31:0] VERSION    = 32'h00010003;   // 1.2: layers outside the regions rejected; 1.3: clear status
 localparam [32:0] LAYER_MIN  = 33'h021801000;  // layers lie in 0x21801000 - 0x23FFFFFF
 localparam [32:0] LAYER_END  = 33'h024000000;
 localparam [28:0] DESC_W     = DESC_ADDR[31:3];
@@ -1139,9 +1144,9 @@ always @(posedge clk) begin : ctl
 				case(stat_i)
 					3'd0: ddr_din <= {VERSION, ST_MAGIC};
 					3'd1: ddr_din <= {applied_seq, frame_cnt};
-					3'd2: ddr_din <= {underruns, 21'd0, st_bits};
+					3'd2: ddr_din <= {underruns, 19'd0, clr_done[1], clr_done[0], st_bits};
 					3'd3: ddr_din <= {4'd0, s_h, 4'd0, s_w, 4'd0, H_cfg, 4'd0, W_cfg};
-					default: ddr_din <= {32'd0, chk_m};
+					default: ddr_din <= {clr_cycles, chk_m};
 				endcase
 			end
 			else if(!ddr_busy) begin
