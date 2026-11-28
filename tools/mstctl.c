@@ -17,6 +17,8 @@
  *   mstctl check                       are the test layers still intact in DDR
  *   mstctl enable UI BG VIDEO          switch layers (0 / 1 each)
  *   mstctl wipe                        zero the test region used by setup
+ *   mstctl cleared                     count the non-zero 32-bit words of the
+ *                                      range the core clears in DDR3 (1.3)
  *
  * The test layers live in the tools' region (MST_TEST_ADDR, the end of
  * BUF1), out of MiSTerStation's video ring. Stop MiSTerStation first
@@ -69,6 +71,12 @@ static void status(void)
 	       rd32(s + MST_S_STATE), rd32(s + MST_S_UNDERRUNS), rd32(s + MST_S_OUT_SIZE) & 0xFFFF,
 	       rd32(s + MST_S_OUT_SIZE) >> 16, rd32(s + MST_S_LFB_SIZE) & 0xFFFF, rd32(s + MST_S_LFB_SIZE) >> 16,
 	       rd32(s + MST_S_CHECKSUM));
+	/* 1.3: the memory clears (an older core leaves the bits and the word 0) */
+	if (rd32(s + MST_S_VERSION) >> 16 == MST_VERSION >> 16 && (rd32(s + MST_S_VERSION) & 0xFFFF) >= 3) {
+		uint32_t state = rd32(s + MST_S_STATE), cyc = rd32(s + MST_S_CLEAR_CYCLES);
+		printf("clear: ddr3 %s, %u clocks (%.3f s), sdram %s\n", state & MST_ST_DDR_CLEARED ? "done" : "running",
+		       cyc, (double)cyc / MST_CLEAR_HZ, state & MST_ST_SDR_CLEARED ? "done" : "running");
+	}
 }
 
 /* raw table word i, little-endian */
@@ -274,6 +282,28 @@ static int verify(void)
 	return got[2] == want ? 0 : 1;
 }
 
+/* the DDR3 range the core clears at its load: count what is not zero
+ * (read only, 16 MiB at a time; about 3 s at /dev/mem's 159 MB/s) */
+static int cleared(void)
+{
+	const uint32_t chunk = 0x01000000u;
+	uint64_t nonzero = 0;
+	uint32_t shown = 0;
+	for (uint32_t a = MST_CLEAR_ADDR; a - MST_CLEAR_ADDR < MST_CLEAR_SIZE; a += chunk) {
+		const volatile uint8_t *p = map(a, chunk);
+		for (uint32_t i = 0; i < chunk; i += 4) {
+			uint32_t v = rd32(p + i);
+			if (!v) continue;
+			if (shown++ < 8) printf("cleared: %08x at %08x\n", v, a + i);
+			nonzero++;
+		}
+		munmap((void *)(uintptr_t)p, chunk);
+	}
+	printf("cleared: %llu non-zero words in %08x - %08x\n", (unsigned long long)nonzero, MST_CLEAR_ADDR,
+	       MST_CLEAR_ADDR + MST_CLEAR_SIZE - 1);
+	return nonzero ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) { fprintf(stderr, "usage: see the source\n"); return 2; }
@@ -297,6 +327,7 @@ int main(int argc, char **argv)
 		publish(&d);
 	}
 	else if (!strcmp(argv[1], "verify")) return verify();
+	else if (!strcmp(argv[1], "cleared")) return cleared();
 	else if (!strcmp(argv[1], "check")) {
 		/* are the test layers still what setup wrote? */
 		uint8_t *y = map(V_Y, 0x40000);
