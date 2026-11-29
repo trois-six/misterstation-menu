@@ -1,6 +1,7 @@
 # Directory Update Log
 
 ## 2026-11-29
+* **Update**: [Compositor menu core design](design.md) "Build results": the ABI 1.4 bitstream (seed 1), its resources and timing, all clocks met.
 * **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.4: layers may lie in the cores' DDR3 too (`0x21801000` - `0x3FFFFFFF`), for MiSTerStation's camera pages drawn ahead; written there only once the core's clear is done (state bit 11).
 
 ## 2026-11-28

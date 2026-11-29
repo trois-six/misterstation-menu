@@ -4,7 +4,7 @@ title: Compositor menu core design
 description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, the memory clears at the core's load, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review and the fast clear still to test on the board, and the answers to the FPGA study's open questions."
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-28T21:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-29T18:00:00Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
@@ -431,6 +431,22 @@ menu`, fitter seed 1 in `menu.qsf`, about 8 minutes on an idle machine),
 `output_files/menu.rbf`; the script keeps the timing summary of each
 bitstream with its MD5 in `output_files/menu.timing.txt` and analyses
 the HDMI clock at Main's mode clocks (`tools/sta-hdmi.tcl`).
+
+Build of ABI 1.4 (layers in the cores' DDR3 too, 2026-11-29, commit
+`7ec6845`, fitter seed 1, `menu.rbf` MD5
+`b1bc72d0ea5cce9a8a53683787d630ae`, not tested on the board), against
+the build below: 11,072 ALMs of 41,910 (26 %; 11,050 before), the
+compositor 3,720 (3,719: the region check's end is a constant), the
+clears and the arbiter unchanged (62, 75, 66), 163 M10K and 62 DSP
+blocks as before, 19,622 registers. `tools/check-kept.sh` passes.
+Timing, slow 1100 mV 100 C model, all clocks met: worst setup slack
++0.275 ns on the HDMI clock (148.5 MHz; the compositor's own paths
++0.642 ns), +0.565 ns on `clk_mem`, +1.115 ns on the 100 MHz clock,
++3.901 ns on the HPS clock; worst hold +0.244 ns, recovery +3.443 ns,
+removal +0.929 ns. At Main's other modes: 185.203 MHz -1.058 ns
+(compositor -0.693 ns), 209.318 MHz -1.680 ns (compositor -1.315 ns),
+within the four seeds' range below (the fit's own variation: the
+change is two constants).
 
 Build of the memory clears with the DDR3 clear kept (ABI 1.3,
 2026-11-28, branch `fast-clear`, fitter seed 1, `menu.rbf` MD5
