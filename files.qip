@@ -6,10 +6,13 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_ram.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_div.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_blend.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_rgb_layer.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_bg_layer.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_bg_fetch.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_bilin_plane.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_yuv_layer.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_compositor.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_ddr_arb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_ram2_arb.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_ddr_clear.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_sdram_clear.sv
 set_global_assignment -name SDC_FILE rtl/mst/mst.sdc

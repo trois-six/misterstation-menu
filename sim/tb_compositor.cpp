@@ -10,6 +10,13 @@
 // reference model (model/mst_ref.c), which must match exactly. It also
 // checks the status block the core writes back.
 //
+// The background layer is read through a second port (ABI 1.5, ram2), with
+// its own random waits, latency and gaps, which the core shares with ALSA:
+// an ALSA model in the audio clock (24.576 MHz) reads 8-byte words from a
+// ring all along, as sys/alsa.sv does (an address and a toggle, the data
+// with a ready pulse back); every word must be the memory's, and come back
+// within 10 us.
+//
 // The DDR3 clear is held (the core's reset) until the 1080p scenario with
 // a 1:1 ARGB UI and a 720p video, the heaviest, then runs under it and the
 // scenarios after it, pulsed once by a hold that makes it start over. The
@@ -78,6 +85,11 @@ static const Mode M1080 = { 1920, 88, 44, 2200, 1080, 4, 5, 1125, 6734 };   // 1
 static const Mode M720  = { 1280, 110, 40, 1650, 720, 5, 5, 750, 13468 };   // 74.25 MHz
 static const Mode M480  = { 640, 16, 96, 800, 480, 10, 2, 525, 39722 };      // 25.175 MHz
 static const uint64_t MEM_PS = 7500;                                         // 133.33 MHz
+static const uint64_t AUD_PS = 40690;                                        // 24.576 MHz
+
+// ALSA's ring buffer (in the free region the tools use)
+static const uint32_t ALSA_RING = MST_TEST_ADDR + 0x300000u;
+static const uint32_t ALSA_RING_SIZE = 0x10000u;
 
 // the scaler's picture (the core's noise in the real thing)
 static void scaler_px(uint32_t x, uint32_t y, uint8_t rgb[3])
@@ -103,6 +115,16 @@ struct Bench {
 	bool bump_seq = false;                // the writer changes seq between the core's two reads of it
 	int inflight = 0, max_inflight = 0;   // read beats in flight (port load)
 	uint64_t beats = 0, frame_beats = 0;  // read beats delivered, in the last frame
+	// the second port: its reads, beats
+	std::deque<Read> reads2;
+	int inflight2 = 0, max_inflight2 = 0;
+	uint64_t beats2 = 0, frame_beats2 = 0;
+	// ALSA
+	uint64_t acyc = 0, t_aud = 0;
+	bool alsa_wait = false;
+	uint32_t alsa_a = 0, alsa_next = 0;
+	uint64_t alsa_t0 = 0, alsa_due = 2000;
+	uint64_t alsa_reads = 0, alsa_bad = 0, alsa_lat_max = 0;
 	Mode mode = M1080;
 	uint32_t hx = 0, vy = 0;
 
@@ -126,8 +148,13 @@ struct Bench {
 	Bench() : dut(new Vtb_top) {
 		dut->clk = 0;
 		dut->clk_px = 0;
+		dut->clk_aud = 0;
 		dut->ddr_busy = 1;
 		dut->ddr_dout_ready = 0;
+		dut->ddr2_busy = 1;
+		dut->ddr2_dout_ready = 0;
+		dut->alsa_req = 0;
+		dut->alsa_addr = 0;
 		dut->clr_hold = 1;
 		dut->sdram_done = 0;
 		dut->eval();
@@ -209,6 +236,18 @@ struct Bench {
 			beats++;
 			if (--r.beats == 0) reads.pop_front();
 		}
+		bool busy2 = (int)(rnd() % 100) < busy_pct;
+		dut->ddr2_busy = busy2;
+		dut->ddr2_dout_ready = 0;
+		if (!reads2.empty() && reads2.front().ready_at <= mcyc && (int)(rnd() % 100) >= gap_pct) {
+			Read &r = reads2.front();
+			dut->ddr2_dout = mem.rd64(r.addr);
+			dut->ddr2_dout_ready = 1;
+			r.addr += 8;
+			inflight2--;
+			beats2++;
+			if (--r.beats == 0) reads2.pop_front();
+		}
 		bool hold = mcyc < clr_start || (mcyc >= hold_at && mcyc < hold_at + hold_len);
 		// a hold that ends before the clear is done: it starts over (its
 		// burst under way, if any, has ended during the hold)
@@ -239,6 +278,20 @@ struct Bench {
 			inflight += dut->ddr_burst;
 			if (inflight > max_inflight) max_inflight = inflight;
 		}
+		if (!busy2 && dut->ddr2_rd) {
+			if (dut->ddr2_burst == 0) { printf("ERROR: port 2 read burst 0\n"); exit(2); }
+			uint64_t lat = lat_min + rnd() % (lat_max - lat_min + 1);
+			uint64_t t = mcyc + lat;
+			if (!reads2.empty() && reads2.back().ready_at > t) t = reads2.back().ready_at;
+			uint32_t a = (uint32_t)dut->ddr2_addr << 3;
+			if (a < MST_LAYER_MIN || (uint64_t)a + 8u * dut->ddr2_burst > MST_LAYER_END) {
+				if (!reads_out) printf("ERROR: port 2 read of %u words at %08x, outside the regions\n", dut->ddr2_burst, a);
+				reads_out++;
+			}
+			reads2.push_back({ a, dut->ddr2_burst, t });
+			inflight2 += dut->ddr2_burst;
+			if (inflight2 > max_inflight2) max_inflight2 = inflight2;
+		}
 		if (!busy && dut->ddr_rd && wr_left) { printf("ERROR: read inside a write burst\n"); exit(2); }
 		if (!busy && dut->ddr_we) write_beat();
 		if (dut->ddr_rd && dut->ddr_we) { printf("ERROR: read and write at once\n"); exit(2); }
@@ -268,7 +321,43 @@ struct Bench {
 		capture();
 	}
 
-	void step() { if (t_mem <= t_px) mem_edge(); else px_edge(); }
+	// ALSA (sys/alsa.sv's side of the protocol): a request (address, then
+	// the toggle) every 200 to 1,100 audio clocks once the previous one is
+	// served; the data must be the memory's word, the ready within 10 us
+	void aud_edge() {
+		dut->clk_aud = 0;
+		dut->eval();
+		dut->clk_aud = 1;
+		dut->eval();
+		acyc++;
+		t_aud += AUD_PS;
+		if (alsa_wait && dut->alsa_ready) {
+			uint64_t lat = acyc - alsa_t0;
+			if (lat > alsa_lat_max) alsa_lat_max = lat;
+			if (dut->alsa_data != mem.rd64(alsa_a)) {
+				if (!alsa_bad) printf("ERROR: ALSA read %08x: %016llx, expected %016llx\n", alsa_a,
+				                      (unsigned long long)dut->alsa_data, (unsigned long long)mem.rd64(alsa_a));
+				alsa_bad++;
+			}
+			alsa_reads++;
+			alsa_wait = false;
+			alsa_due = acyc + 200 + rnd() % 900;
+		}
+		else if (!alsa_wait && acyc >= alsa_due) {
+			alsa_a = ALSA_RING + alsa_next;
+			alsa_next = (alsa_next + 8) % ALSA_RING_SIZE;
+			dut->alsa_addr = alsa_a >> 3;
+			dut->alsa_req ^= 1;
+			alsa_t0 = acyc;
+			alsa_wait = true;
+		}
+	}
+
+	void step() {
+		if (t_aud <= t_mem && t_aud <= t_px) aud_edge();
+		else if (t_mem <= t_px) mem_edge();
+		else px_edge();
+	}
 
 	void capture() {
 		bool de = dut->o_de, vs = dut->o_vs;
@@ -279,8 +368,10 @@ struct Bench {
 				last.swap(frame);
 				frames_done++;
 				frame_beats = beats;
+				frame_beats2 = beats2;
 			}
 			beats = 0;
+			beats2 = 0;
 			in_frame = true;
 			cap_x = cap_y = 0;
 			out_w = 0;
@@ -440,9 +531,10 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		bad++;
 	}
 	g_u0 = -1;
-	printf("[%s] %s: %ux%u, %d mismatches, checksum %08x, frame %u, underruns %u, state %02x, DDR reads %.0f MB/s at 60 Hz\n",
+	printf("[%s] %s: %ux%u, %d mismatches, checksum %08x, frame %u, underruns %u, state %02x, DDR reads %.0f + %.0f MB/s at 60 Hz\n",
 	       name, bad ? "FAIL" : "ok", f.out_w, f.out_h, bad, mem.rd32(st + MST_S_CHECKSUM), mem.rd32(st + MST_S_FRAME),
-	       mem.rd32(st + MST_S_UNDERRUNS), mem.rd32(st + MST_S_STATE) & 0xFF, b.frame_beats * 8 * 60 / 1e6);
+	       mem.rd32(st + MST_S_UNDERRUNS), mem.rd32(st + MST_S_STATE) & 0xFF, b.frame_beats * 8 * 60 / 1e6,
+	       b.frame_beats2 * 8 * 60 / 1e6);
 	total_fail += bad ? 1 : 0;
 	return cfg;
 }
@@ -512,6 +604,7 @@ int main(int argc, char **argv)
 	lfb.en = 1; lfb.fmt = 0x16; lfb.base = LFB; lfb.width = 640; lfb.height = 360; lfb.stride = 640 * 4;
 	lfb.hmin = 0; lfb.hmax = 1919; lfb.vmin = 0; lfb.vmax = 1079;
 	fill_random(LFB, 640 * 360 * 4);
+	fill_random(ALSA_RING, ALSA_RING_SIZE);
 	clear_desc();
 	b.set_lfb(lfb, 1);
 
@@ -678,6 +771,87 @@ int main(int argc, char **argv)
 		if (u1 != u0) {
 			printf("[1080p] FAIL %u underrun lines\n", u1 - u0);
 			total_fail++;
+		}
+
+		// 8b - 8e (1.5). A background of the full width under the 1:1 1080p
+		//     UI, read through the second port: XRGB8888 1921x1081 in the
+		//     cores' DDR3, bilinear, at a sub-pixel camera position (the
+		//     page of a slide), under the UI and the 720p video (port 1:
+		//     about 10.7 KB a line, port 2: 7.7 KB); one port alone
+		//     (12.6 KB a line at most) could not carry both
+		{
+			const uint32_t pg = HI_BASE;
+			fill_random(pg, 1921 * 1081 * 4);
+			d.seq += 2;
+			d.bg.enable = 1; d.bg.fmt = MST_FMT_XRGB8888; d.bg.swap_rb = 0; d.bg.opacity = 255; d.bg.bilinear = 1;
+			d.bg.base = pg; d.bg.stride = 1921 * 4; d.bg.src_w = 1921; d.bg.src_h = 1081;
+			d.bg.dst_x = 0; d.bg.dst_y = 0; d.bg.dst_w = 1920; d.bg.dst_h = 1080;
+			d.bg.step_x = 0x10000; d.bg.step_y = 0x10000; d.bg.offs_x = 0x5A3C; d.bg.offs_y = 0xC271;
+			// the UI partly transparent, so that the background shows
+			for (uint32_t i = 0; i < 1920 * 1080; i++) mem.wr(LFB + 4 * i + 3, (uint8_t)(rnd() & 0x7F));
+			write_desc(d);
+			run_frames(b, 2);
+			prev = check(b, "1080p ui + 720p video + 1080p xrgb bilinear background", lfb, 1, hw, hh, &prev);
+
+			// the same background with the video off: the UI's port and the
+			// background's at about 498 MB/s each
+			d.seq += 2;
+			v.enable = 0;
+			d.bg.offs_x = -0x2000; d.bg.offs_y = 0x10000 * 3 / 4;
+			write_desc(d);
+			run_frames(b, 2);
+			prev = check(b, "1080p ui + 1080p xrgb bilinear background", lfb, 1, hw, hh, &prev);
+
+			// premultiplied ARGB, R/B swapped, scaled up 1.5x centred, partly
+			// off the left and top edges, at opacity 200
+			d.seq += 2;
+			d.bg.fmt = MST_FMT_PARGB8888; d.bg.swap_rb = 1; d.bg.opacity = 200;
+			for (uint32_t i = 0; i < 1281 * 721; i++) {
+				uint32_t a = pg + 4 * i;
+				uint8_t al = mem.rd(a + 3);
+				for (int c = 0; c < 3; c++) mem.wr(a + c, (uint8_t)(mem.rd(a + c) % (al + 1)));
+			}
+			d.bg.stride = 1281 * 4; d.bg.src_w = 1281; d.bg.src_h = 721;
+			d.bg.dst_x = 3; d.bg.dst_y = 5; d.bg.dst_w = 1900; d.bg.dst_h = 1070;
+			mst_scale_centered(1281, 1922, &d.bg.step_x, &d.bg.offs_x);
+			mst_scale_centered(721, 1082, &d.bg.step_y, &d.bg.offs_y);
+			d.bg.offs_x -= 0x24000; d.bg.offs_y -= 0x18000;
+			write_desc(d);
+			run_frames(b, 2);
+			prev = check(b, "premultiplied bilinear background x1.5, swapped, off the edges", lfb, 1, hw, hh, &prev);
+
+			// RGB565 and ARGB1555 bilinear, shrunk 3x vertically and 1.7x
+			// horizontally (two source lines per output line, three lines
+			// apart), with odd bases and strides
+			static const struct { unsigned fmt; const char *name; } sh[] = {
+				{ MST_FMT_RGB565, "rgb565 bilinear background shrunk 3x" },
+				{ MST_FMT_ARGB1555, "argb1555 bilinear background shrunk 3x" },
+			};
+			for (const auto &c : sh) {
+				d.seq += 2;
+				d.bg.fmt = c.fmt; d.bg.swap_rb = 0; d.bg.opacity = 255;
+				d.bg.base = pg + 6; d.bg.stride = 1700 * 2 + 10; d.bg.src_w = 1700; d.bg.src_h = 1080;
+				d.bg.dst_x = 100; d.bg.dst_y = 300; d.bg.dst_w = 1000; d.bg.dst_h = 360;
+				mst_scale_centered(1700, 1000, &d.bg.step_x, &d.bg.offs_x);
+				mst_scale_centered(1080, 360, &d.bg.step_y, &d.bg.offs_y);
+				write_desc(d);
+				run_frames(b, 2);
+				prev = check(b, c.name, lfb, 1, hw, hh, &prev);
+			}
+
+			// the nearest background of 1.4 and earlier on the same page
+			// (BILINEAR clear): pixels as before 1.5
+			d.seq += 2;
+			d.bg.fmt = MST_FMT_XRGB8888; d.bg.bilinear = 0;
+			d.bg.base = pg; d.bg.stride = 1921 * 4; d.bg.src_w = 1921; d.bg.src_h = 1081;
+			d.bg.dst_x = 0; d.bg.dst_y = 0; d.bg.dst_w = 1920; d.bg.dst_h = 1080;
+			d.bg.step_x = 0x10000; d.bg.step_y = 0x10000; d.bg.offs_x = 0x5A3C; d.bg.offs_y = 0xC271;
+			write_desc(d);
+			run_frames(b, 2);
+			prev = check(b, "1080p ui + 1080p xrgb nearest background", lfb, 1, hw, hh, &prev);
+
+			d.bg.enable = 0;
+			v.enable = 1;
 		}
 
 		// 9. MiSTerStation's default: a 960x540 ARGB UI x2 over a 640x360
@@ -957,8 +1131,17 @@ int main(int argc, char **argv)
 		total_fail += bad ? 1 : 0;
 	}
 
-	printf("%s: %d failing scenario(s), %llu memory and %llu pixel clocks, at most %d read beats in flight\n",
+	// ALSA's reads on the second port, all along
+	{
+		double lat_us = b.alsa_lat_max * AUD_PS / 1e6;
+		bool bad = b.alsa_bad || b.alsa_reads < 1000 || lat_us > 10.0;
+		printf("[alsa] %s: %llu reads, %llu wrong, longest %.2f us from the request to the ready\n", bad ? "FAIL" : "ok",
+		       (unsigned long long)b.alsa_reads, (unsigned long long)b.alsa_bad, lat_us);
+		total_fail += bad ? 1 : 0;
+	}
+
+	printf("%s: %d failing scenario(s), %llu memory and %llu pixel clocks, at most %d + %d read beats in flight\n",
 	       total_fail ? "FAILED" : "PASSED", total_fail, (unsigned long long)b.mcyc, (unsigned long long)b.pcyc,
-	       b.max_inflight);
+	       b.max_inflight, b.max_inflight2);
 	return total_fail ? 1 : 0;
 }

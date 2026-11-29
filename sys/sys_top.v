@@ -635,7 +635,11 @@ sysmem_lite sysmem
 	.ram1_write(ram_write),
 
 	//64-bit DDR3 RAM access
+`ifdef MISTER_COMPOSITOR
+	.ram2_clk(ram_clk),
+`else
 	.ram2_clk(clk_audio),
+`endif
 	.ram2_address(ram2_address),
 	.ram2_burstcount(ram2_burstcount),
 	.ram2_waitrequest(ram2_waitrequest),
@@ -671,6 +675,17 @@ wire        ram2_read;
 wire        ram2_write;
 wire  [7:0] ram2_bcnt;
 
+// MISTER_COMPOSITOR: the scaler never shows Main's framebuffer (FB_EN stays
+// 0), so its palette is never loaded; the core gets ram2 in its memory clock
+// and serves ALSA's reads on it with its own (emu's DDRAM2_* and ALSA_*).
+`ifdef MISTER_COMPOSITOR
+wire [63:0] pal_data = 0;
+wire        pal_wr = 0;
+assign ram2_write      = 0;
+assign ram2_writedata  = 0;
+assign ram2_byteenable = 8'hFF;
+assign ram2_bcnt       = 0;
+`else
 ddr_svc ddr_svc
 (
 	.clk(clk_audio),
@@ -700,6 +715,7 @@ ddr_svc ddr_svc
 	.ch1_req(pal_req),
 	.ch1_ready(pal_wr)
 );
+`endif
 
 wire clk_pal = clk_audio;
 
@@ -1038,10 +1054,12 @@ end
 	assign led_locked = 0;
 `endif
 
+`ifndef MISTER_COMPOSITOR
 wire [63:0] pal_data;
+wire        pal_wr;
+`endif
 wire [47:0] pal_d = {pal_data[55:32], pal_data[23:0]};
 wire  [6:0] pal_a = ram2_bcnt[6:0];
-wire        pal_wr;
 
 reg  [28:0] pal_addr;
 reg         pal_req = 0;
@@ -1838,6 +1856,23 @@ emu emu
 	.HDMI_O_HS(hdmi_hs_c),
 	.HDMI_O_VS(hdmi_vs_c),
 	.HDMI_O_BRD(hdmi_brd_c),
+	.DDRAM2_ADDR(ram2_address),
+	.DDRAM2_BURSTCNT(ram2_burstcount),
+	.DDRAM2_RD(ram2_read),
+	.DDRAM2_BUSY(ram2_waitrequest),
+	.DDRAM2_DOUT(ram2_readdata),
+	.DDRAM2_DOUT_READY(ram2_readdatavalid),
+`ifndef MISTER_DISABLE_ALSA
+	.ALSA_ADDR(alsa_address),
+	.ALSA_REQ(alsa_req),
+	.ALSA_DATA(alsa_readdata),
+	.ALSA_READY(alsa_ready),
+`else
+	.ALSA_ADDR(29'd0),
+	.ALSA_REQ(1'b0),
+	.ALSA_DATA(),
+	.ALSA_READY(),
+`endif
 `endif
 
 	.CLK_VIDEO(clk_vid),

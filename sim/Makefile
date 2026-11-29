@@ -2,7 +2,8 @@
 #
 #   make -C sim          build and run the testbench: the compositor, with
 #                        the DDR3 clear and the port arbiter (tb_top.sv)
-#   make -C sim lint     Verilator lint of the RTL only
+#   make -C sim lint     Verilator lint of the RTL only (the compositor, the
+#                        port arbiters, the clears)
 #   make -C sim arb      DDR port arbiter testbench: random Avalon masters,
 #                        write bursts (Icarus Verilog)
 #   make -C sim clear    the memory clears (Verilator): the DDR3 clear
@@ -27,8 +28,9 @@ RTL       := ../rtl/mst
 MODEL     := ../model
 
 SRCS := $(RTL)/mst_compositor.sv $(RTL)/mst_rgb_layer.sv $(RTL)/mst_yuv_layer.sv \
-        $(RTL)/mst_bilin_plane.sv $(RTL)/mst_blend.sv $(RTL)/mst_div.sv $(RTL)/mst_ram.sv
-TB_SRCS := tb_top.sv $(RTL)/mst_ddr_arb.sv $(RTL)/mst_ddr_clear.sv $(SRCS)
+        $(RTL)/mst_bilin_plane.sv $(RTL)/mst_blend.sv $(RTL)/mst_div.sv $(RTL)/mst_ram.sv \
+        $(RTL)/mst_bg_fetch.sv $(RTL)/mst_bg_layer.sv
+TB_SRCS := tb_top.sv $(RTL)/mst_ddr_arb.sv $(RTL)/mst_ddr_clear.sv $(RTL)/mst_ram2_arb.sv $(SRCS)
 
 VFLAGS := --cc --exe --build -O3 --x-assign fast --x-initial fast \
           -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-PINCONNECTEMPTY \
@@ -58,6 +60,7 @@ lint: | check-tool
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL \
 		-Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-PROCASSINIT --top-module mst_compositor $(SRCS)
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_ddr_arb $(RTL)/mst_ddr_arb.sv
+	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_ram2_arb $(RTL)/mst_ram2_arb.sv
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_ddr_clear $(RTL)/mst_ddr_clear.sv
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_sdram_clear $(RTL)/mst_sdram_clear.sv
 

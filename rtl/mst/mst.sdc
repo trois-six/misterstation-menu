@@ -11,6 +11,12 @@
 # taken twice, about a microsecond apart, and kept only when both agree;
 # the core's reset (for the DDR3 clear) and the SDRAM clear's done bit are
 # double-registered in clk_mem (rst_v, sclr_v).
+#
+# ALSA's reads cross between the audio clock and clk_mem in mst_ram2_arb
+# (ABI 1.5: the second DDR port in clk_mem): the request toggle and the
+# ready toggle through three registers each, the address and the data
+# stable from their toggle on. sys_top.sdc already puts the audio PLL's
+# clock in a group exclusive of the core's PLL's, so none of it is timed.
 
 # (CLK_VIDEO is clk_sys: Quartus merges the PLL's two 100 MHz outputs into
 # one counter, [0].)

@@ -193,6 +193,26 @@ mst_ddr_arb ddr_arb
 	.ddr_din(DDRAM_DIN), .ddr_be(DDRAM_BE), .ddr_busy(DDRAM_BUSY), .ddr_dout_ready(DDRAM_DOUT_READY)
 );
 
+// The second port (ram2, ABI 1.5): ALSA's reads first, the compositor's
+// background layer with the rest. sys gives the port the core's memory
+// clock (DDRAM_CLK).
+
+wire [28:0] bg_addr;
+wire  [7:0] bg_burst;
+wire        bg_rd, bg_busy, bg_dout_ready;
+
+mst_ram2_arb ram2_arb
+(
+	.clk(clk_mem),
+
+	.clk_aud(CLK_AUDIO), .alsa_addr(ALSA_ADDR), .alsa_req(ALSA_REQ), .alsa_data(ALSA_DATA), .alsa_ready(ALSA_READY),
+
+	.b_addr(bg_addr), .b_burst(bg_burst), .b_rd(bg_rd), .b_busy(bg_busy), .b_dout_ready(bg_dout_ready),
+
+	.ddr_addr(DDRAM2_ADDR), .ddr_burst(DDRAM2_BURSTCNT), .ddr_rd(DDRAM2_RD), .ddr_busy(DDRAM2_BUSY),
+	.ddr_dout(DDRAM2_DOUT), .ddr_dout_ready(DDRAM2_DOUT_READY)
+);
+
 ////////////////////////////  MT32pi  //////////////////////////////////
 
 //
@@ -422,6 +442,13 @@ mst_compositor compositor
 	.ddr_busy(cmp_busy),
 	.ddr_dout(DDRAM_DOUT),
 	.ddr_dout_ready(DDRAM_DOUT_READY),
+
+	.ddr2_addr(bg_addr),
+	.ddr2_burst(bg_burst),
+	.ddr2_rd(bg_rd),
+	.ddr2_busy(bg_busy),
+	.ddr2_dout(DDRAM2_DOUT),
+	.ddr2_dout_ready(bg_dout_ready),
 
 	.i_rgb(HDMI_I_DATA),
 	.i_de(HDMI_I_DE),

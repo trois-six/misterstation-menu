@@ -65,6 +65,20 @@ output        HDMI_O_DE,
 output        HDMI_O_HS,
 output        HDMI_O_VS,
 output        HDMI_O_BRD,
+
+// The second DDR3 port (the f2sdram port ram2, reads only, in DDRAM_CLK),
+// which the Template gives ALSA: the core serves ALSA's reads (ALSA_*, in
+// CLK_AUDIO, the protocol of sys/alsa.sv) and its own on it.
+output [28:0] DDRAM2_ADDR,
+output  [7:0] DDRAM2_BURSTCNT,
+output        DDRAM2_RD,
+input         DDRAM2_BUSY,
+input  [63:0] DDRAM2_DOUT,
+input         DDRAM2_DOUT_READY,
+input  [28:0] ALSA_ADDR,
+input         ALSA_REQ,
+output [63:0] ALSA_DATA,
+output        ALSA_READY,
 `endif
 
 `ifdef MISTER_FB

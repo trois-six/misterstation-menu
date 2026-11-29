@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // MiSTerStation menu core: the compositor, the DDR3 clear and the port
-// arbiter as menu.sv wires them, for the Verilator testbench
-// (tb_compositor.cpp). The ports are the compositor's, the DDR side being
-// the arbitrated port; clr_hold stands for the core's reset seen by the
-// clear (menu.sv's rst_v), sdram_done for the SDRAM clear's done bit.
+// arbiter, and the second port's arbiter with ALSA's reads, as menu.sv
+// wires them, for the Verilator testbench (tb_compositor.cpp). The ports
+// are the compositor's, the DDR side being the arbitrated ports; clr_hold
+// stands for the core's reset seen by the clear (menu.sv's rst_v),
+// sdram_done for the SDRAM clear's done bit, the alsa_* ports for sys's
+// ALSA (in clk_aud).
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
@@ -42,6 +44,20 @@ module tb_top
 	input      [63:0] ddr_dout,
 	input             ddr_dout_ready,
 
+	// the second port (ram2)
+	output     [28:0] ddr2_addr,
+	output      [7:0] ddr2_burst,
+	output            ddr2_rd,
+	input             ddr2_busy,
+	input      [63:0] ddr2_dout,
+	input             ddr2_dout_ready,
+
+	input             clk_aud,
+	input      [28:0] alsa_addr,
+	input             alsa_req,
+	output     [63:0] alsa_data,
+	output            alsa_ready,
+
 	input      [23:0] i_rgb,
 	input             i_de,
 	input             i_hs,
@@ -78,6 +94,19 @@ mst_ddr_arb ddr_arb
 	.ddr_din(ddr_din), .ddr_be(ddr_be), .ddr_busy(ddr_busy), .ddr_dout_ready(ddr_dout_ready)
 );
 
+wire [28:0] bg_addr;
+wire  [7:0] bg_burst;
+wire        bg_rd, bg_busy, bg_dout_ready;
+
+mst_ram2_arb ram2_arb
+(
+	.clk(clk),
+	.clk_aud(clk_aud), .alsa_addr(alsa_addr), .alsa_req(alsa_req), .alsa_data(alsa_data), .alsa_ready(alsa_ready),
+	.b_addr(bg_addr), .b_burst(bg_burst), .b_rd(bg_rd), .b_busy(bg_busy), .b_dout_ready(bg_dout_ready),
+	.ddr_addr(ddr2_addr), .ddr_burst(ddr2_burst), .ddr_rd(ddr2_rd), .ddr_busy(ddr2_busy),
+	.ddr_dout(ddr2_dout), .ddr_dout_ready(ddr2_dout_ready)
+);
+
 mst_compositor compositor
 (
 	.clk(clk), .clk_px(clk_px),
@@ -88,6 +117,8 @@ mst_compositor compositor
 	.clr_cycles(clr_cycles),
 	.ddr_addr(cmp_addr), .ddr_burst(cmp_burst), .ddr_rd(cmp_rd), .ddr_we(cmp_we), .ddr_din(cmp_din), .ddr_be(cmp_be),
 	.ddr_busy(cmp_busy), .ddr_dout(ddr_dout), .ddr_dout_ready(ddr_dout_ready),
+	.ddr2_addr(bg_addr), .ddr2_burst(bg_burst), .ddr2_rd(bg_rd), .ddr2_busy(bg_busy),
+	.ddr2_dout(ddr2_dout), .ddr2_dout_ready(bg_dout_ready),
 	.i_rgb(i_rgb), .i_de(i_de), .i_hs(i_hs), .i_vs(i_vs), .i_brd(i_brd),
 	.o_rgb(o_rgb), .o_de(o_de), .o_hs(o_hs), .o_vs(o_vs), .o_brd(o_brd)
 );
