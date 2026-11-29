@@ -67,6 +67,7 @@ struct mst_rgb_layer {
 	uint32_t src_w, src_h, dst_x, dst_y, dst_w, dst_h;
 	uint32_t step_x, step_y;
 	int32_t offs_x, offs_y;
+	int bilinear;   /* 1.5, background only: bilinear sampling, else nearest */
 };
 
 struct mst_video_layer {

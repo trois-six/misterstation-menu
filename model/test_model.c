@@ -122,8 +122,8 @@ static void test_pack(void)
 	d.flags = MST_FLAG_ENABLE | MST_FLAG_VIDEO_ABOVE_UI;
 	d.bg_color = 0x123456;
 	d.lfb_guard = 640 | 360u << 16;
-	d.ui = (struct mst_rgb_layer){ 1, 1, 0, 1, 200, 0x22001000, 2560, 640, 360, 0, 0, 1920, 1080, 21845, 21845, 10922, 10922 };
-	d.bg = (struct mst_rgb_layer){ 1, 0, 1, 3, 255, 0x237BB000, 960, 480, 270, 0, 0, 1920, 1080, 16384, 16384, 8192, 8192 };
+	d.ui = (struct mst_rgb_layer){ 1, 1, 0, 1, 200, 0x22001000, 2560, 640, 360, 0, 0, 1920, 1080, 21845, 21845, 10922, 10922, 0 };
+	d.bg = (struct mst_rgb_layer){ 1, 0, 1, 3, 255, 0x237BB000, 960, 480, 270, 0, 0, 1920, 1080, 16384, 16384, 8192, 8192, 1 };
 	d.video.enable = 1;
 	d.video.opacity = 128;
 	d.video.base_y = 0x21801000;
@@ -146,6 +146,98 @@ static void test_pack(void)
 	mst_desc_unpack(raw, &e);
 	CHECK(memcmp(&d, &e, sizeof(d)) == 0, "pack / unpack");
 	CHECK(raw[0] == 'M' && raw[1] == 'S' && raw[2] == 'T' && raw[3] == 'C', "magic bytes");
+	CHECK((raw[MST_OFF_BG + 1] & 2) && !(raw[MST_OFF_UI + 1] & 2), "1.5: BILINEAR is bit 9 of the background's ctrl");
+}
+
+/* 1.5: the bilinear background. At whole-pixel positions it is the nearest
+ * layer exactly, in every format; half way between pixels it is their
+ * average; the UI's bit 9 is ignored */
+static uint8_t bil_mem[64 * 1024];
+static uint8_t bounds_raw_bil[MST_DESC_SIZE];
+static uint8_t rnd8(void);
+
+static uint8_t bil_rd(void *ctx, uint32_t a)
+{
+	(void)ctx;
+	if (a >= MST_DESC_ADDR && a < MST_DESC_ADDR + MST_DESC_SIZE)
+		return bounds_raw_bil[a - MST_DESC_ADDR];
+	return a >= MST_BUF0_ADDR && a - MST_BUF0_ADDR < sizeof(bil_mem) ? bil_mem[a - MST_BUF0_ADDR] : 0;
+}
+
+static void bil_frame(struct mst_frame *f)
+{
+	memset(f, 0, sizeof(*f));
+	f->out_w = 64;
+	f->out_h = 32;
+	f->lfb.en = 1;
+	f->lfb.fmt = 0x16;
+	f->lfb.base = 0x22001000u;
+	f->lfb.width = 64;
+	f->lfb.height = 32;
+	f->lfb.stride = 256;
+	f->lfb.hmax = 63;
+	f->lfb.vmax = 31;
+	f->fb_shown = 1;
+	f->rd = bil_rd;
+}
+
+static void test_bilinear_layer(void)
+{
+	static uint8_t a[64 * 32 * 3], b[64 * 32 * 3];
+	struct mst_desc d;
+	struct mst_config cfg;
+	struct mst_frame f;
+
+	for (uint32_t i = 0; i < sizeof(bil_mem); i++) bil_mem[i] = rnd8();
+	bil_frame(&f);
+	memset(&d, 0, sizeof(d));
+	d.seq = 2;
+	d.flags = MST_FLAG_ENABLE;
+	d.bg_color = 0x204060;
+	d.bg.enable = 1; d.bg.opacity = 255; d.bg.base = MST_BUF0_ADDR + 8; d.bg.stride = 300;
+	d.bg.src_w = 70; d.bg.src_h = 40; d.bg.dst_x = 3; d.bg.dst_y = 2; d.bg.dst_w = 58; d.bg.dst_h = 28;
+	d.bg.step_x = 0x10000; d.bg.step_y = 0x10000;
+	for (unsigned fmt = 0; fmt <= 4; fmt++)
+		for (int sw = 0; sw < 2; sw++)
+			for (int32_t o = -3; o <= 50; o += 53) {
+				d.bg.fmt = fmt; d.bg.swap_rb = sw;
+				d.bg.offs_x = o * 65536; d.bg.offs_y = (o / 2) * 65536;
+				d.bg.bilinear = 0;
+				mst_desc_pack(&d, bounds_raw_bil);
+				mst_ref_config(&f, NULL, &cfg);
+				mst_ref_compose(&f, &cfg, a);
+				d.bg.bilinear = 1;
+				mst_desc_pack(&d, bounds_raw_bil);
+				mst_ref_config(&f, NULL, &cfg);
+				CHECK(cfg.layer[1].bilinear, "bilinear kept");
+				mst_ref_compose(&f, &cfg, b);
+				CHECK(!memcmp(a, b, sizeof(a)), "bilinear at whole pixels = nearest, fmt %u swap %d offs %d", fmt, sw, o);
+			}
+
+	/* XRGB8888, a source of two columns: half way, their average */
+	memset(bil_mem, 0, 1024);
+	for (int y = 0; y < 2; y++) {
+		bil_mem[8 + 300 * y + 0] = 10;  bil_mem[8 + 300 * y + 1] = 100; bil_mem[8 + 300 * y + 2] = 200;
+		bil_mem[8 + 300 * y + 4] = 30;  bil_mem[8 + 300 * y + 5] = 150; bil_mem[8 + 300 * y + 6] = 0;
+	}
+	d.bg.fmt = MST_FMT_XRGB8888; d.bg.swap_rb = 0; d.bg.src_w = 2; d.bg.src_h = 2;
+	d.bg.dst_x = 0; d.bg.dst_y = 0; d.bg.dst_w = 1; d.bg.dst_h = 1;
+	d.bg.offs_x = 0x8000; d.bg.offs_y = 0x4000; d.bg.bilinear = 1;
+	mst_desc_pack(&d, bounds_raw_bil);
+	mst_ref_config(&f, NULL, &cfg);
+	mst_ref_compose(&f, &cfg, a);
+	CHECK(a[0] == 100 && a[1] == 125 && a[2] == 20, "half way %d %d %d", a[0], a[1], a[2]);
+
+	/* the UI's bit 9 is ignored: nearest */
+	memset(&d, 0, sizeof(d));
+	d.seq = 2;
+	d.flags = MST_FLAG_ENABLE;
+	d.ui.enable = 1; d.ui.opacity = 255; d.ui.fmt = MST_FMT_XRGB8888; d.ui.base = MST_BUF0_ADDR; d.ui.stride = 256;
+	d.ui.src_w = 64; d.ui.src_h = 32; d.ui.dst_w = 64; d.ui.dst_h = 32; d.ui.step_x = 0x8000; d.ui.step_y = 0x8000;
+	d.ui.offs_x = 0x4000; d.ui.offs_y = 0x4000; d.ui.bilinear = 1;
+	mst_desc_pack(&d, bounds_raw_bil);
+	mst_ref_config(&f, NULL, &cfg);
+	CHECK(!cfg.layer[0].bilinear, "the UI is never bilinear");
 }
 
 /* ABI 1.0's checksum, kept here to show the frames it could not tell apart */
@@ -311,7 +403,7 @@ static void test_clear(void)
 	CHECK(MST_S_CLEAR_CYCLES + 4 <= MST_STAT_SIZE, "the clear's length inside the status block");
 	CHECK(!((MST_ST_DDR_CLEARED | MST_ST_SDR_CLEARED) & (MST_ST_REJ_VIDEO * 2 - 1)) &&
 	      MST_ST_DDR_CLEARED != MST_ST_SDR_CLEARED, "clear bits above the 1.2 bits");
-	CHECK(MST_VERSION == 0x00010004u, "version 1.4");
+	CHECK(MST_VERSION == 0x00010005u, "version 1.5");
 }
 
 int main(void)
@@ -321,6 +413,7 @@ int main(void)
 	test_csc();
 	test_index();
 	test_pack();
+	test_bilinear_layer();
 	test_checksum();
 	test_bounds();
 	test_clear();

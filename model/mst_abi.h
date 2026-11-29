@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
- * MiSTerStation menu core: compositor descriptor ABI, version 1.4.
+ * MiSTerStation menu core: compositor descriptor ABI, version 1.5.
  *
  * The descriptor table is 256 bytes at physical address MST_DESC_ADDR,
  * little-endian 32-bit fields. The core reads it once per frame during its
@@ -40,7 +40,7 @@
 
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
-#define MST_VERSION        0x00010004u   /* major 1, minor 4 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3) */
+#define MST_VERSION        0x00010005u   /* major 1, minor 5 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3, 1.5: bilinear background, read through a second port) */
 
 /* header */
 #define MST_OFF_MAGIC      0x000
@@ -56,7 +56,7 @@
 /* RGB layers (UI, background): 64 bytes each */
 #define MST_OFF_UI         0x020
 #define MST_OFF_BG         0x060
-#define MST_L_CTRL         0x00   /* EN, FOLLOW_LFB (UI), FMT, SWAP_RB, OPACITY */
+#define MST_L_CTRL         0x00   /* EN, FOLLOW_LFB (UI), FMT, SWAP_RB, BILINEAR (background), OPACITY */
 #define MST_L_BASE         0x04
 #define MST_L_STRIDE       0x08   /* bytes, [15:0] */
 #define MST_L_SRC          0x0C   /* width | height << 16 */
@@ -71,6 +71,9 @@
 #define MST_CTRL_FOLLOW_LFB     (1u << 1)
 #define MST_CTRL_FMT(f)         (((uint32_t)(f) & 7u) << 4)
 #define MST_CTRL_SWAP_RB        (1u << 8)
+/* 1.5, background layer only: bilinear sampling (sub-pixel positions, as
+ * the video layer), else nearest; reserved (0) on the UI layer */
+#define MST_CTRL_BILINEAR       (1u << 9)
 #define MST_CTRL_OPACITY(o)     (((uint32_t)(o) & 0xFFu) << 16)
 
 enum mst_rgb_fmt {

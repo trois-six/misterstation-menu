@@ -115,7 +115,8 @@ static uint32_t get32(const uint8_t *p)
 static void pack_rgb(const struct mst_rgb_layer *l, uint8_t *p)
 {
 	put32(p + MST_L_CTRL, (l->enable ? MST_CTRL_EN : 0) | (l->follow_lfb ? MST_CTRL_FOLLOW_LFB : 0) |
-	      MST_CTRL_FMT(l->fmt) | (l->swap_rb ? MST_CTRL_SWAP_RB : 0) | MST_CTRL_OPACITY(l->opacity));
+	      MST_CTRL_FMT(l->fmt) | (l->swap_rb ? MST_CTRL_SWAP_RB : 0) | (l->bilinear ? MST_CTRL_BILINEAR : 0) |
+	      MST_CTRL_OPACITY(l->opacity));
 	put32(p + MST_L_BASE, l->base);
 	put32(p + MST_L_STRIDE, l->stride & 0xFFFF);
 	put32(p + MST_L_SRC, (l->src_w & 0xFFFF) | l->src_h << 16);
@@ -134,6 +135,7 @@ static void unpack_rgb(const uint8_t *p, struct mst_rgb_layer *l)
 	l->follow_lfb = (c >> 1) & 1;
 	l->fmt = (c >> 4) & 7;
 	l->swap_rb = (c >> 8) & 1;
+	l->bilinear = (c >> 9) & 1;
 	l->opacity = (c >> 16) & 0xFF;
 	l->base = get32(p + MST_L_BASE);
 	l->stride = get32(p + MST_L_STRIDE) & 0xFFFF;
@@ -353,6 +355,7 @@ void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, st
 	cfg->bg_color = d.bg_color;
 	cfg->layer[0] = d.ui;
 	cfg->layer[1] = d.bg;
+	cfg->layer[0].bilinear = 0;   /* the UI is nearest (bit 9 reserved there) */
 	cfg->layer[1].follow_lfb = 0;
 	cfg->video = d.video;
 	cfg->video.enable = d.video.enable && d.video.fmt == 0;
@@ -389,14 +392,11 @@ static int inside(uint32_t v, uint32_t v0, uint32_t n)
 	return v >= v0 && v < v0 + n;
 }
 
-static void rgb_pixel(const struct mst_frame *f, const struct mst_rgb_layer *l, uint32_t x, uint32_t y,
+/* one pixel of an RGB layer's source, decoded to R, G, B, A */
+static void rgb_texel(const struct mst_frame *f, const struct mst_rgb_layer *l, uint32_t line, uint32_t idx,
                       uint8_t px[4])
 {
 	int b32 = l->fmt <= 2;
-	uint32_t ay = l->offs_y + (y - l->dst_y) * l->step_y;
-	uint32_t ax = l->offs_x + (x - l->dst_x) * l->step_x;
-	uint32_t line = mst_nearest_index((int32_t)ay, l->src_h);
-	uint32_t idx = mst_nearest_index((int32_t)ax, l->src_w);
 	uint32_t addr, p;
 	uint8_t r = 0, g = 0, b = 0, a = 0;
 
@@ -446,6 +446,31 @@ static void rgb_pixel(const struct mst_frame *f, const struct mst_rgb_layer *l, 
 	px[1] = g;
 	px[2] = b;
 	px[3] = a;
+}
+
+/* the layer's pixel at output (x, y): nearest, or (1.5, background)
+ * bilinear over the four decoded neighbours, each channel (alpha too) as
+ * the video's planes */
+static void rgb_pixel(const struct mst_frame *f, const struct mst_rgb_layer *l, uint32_t x, uint32_t y,
+                      uint8_t px[4])
+{
+	uint32_t ay = l->offs_y + (y - l->dst_y) * l->step_y;
+	uint32_t ax = l->offs_x + (x - l->dst_x) * l->step_x;
+
+	if (l->bilinear) {
+		uint32_t x0, x1, y0, y1;
+		uint8_t fx, fy, t[4][4];
+		mst_bilinear_index((int32_t)ax, l->src_w, &x0, &x1, &fx);
+		mst_bilinear_index((int32_t)ay, l->src_h, &y0, &y1, &fy);
+		rgb_texel(f, l, y0, x0, t[0]);
+		rgb_texel(f, l, y0, x1, t[1]);
+		rgb_texel(f, l, y1, x0, t[2]);
+		rgb_texel(f, l, y1, x1, t[3]);
+		for (int c = 0; c < 4; c++)
+			px[c] = mst_bilinear(t[0][c], t[1][c], t[2][c], t[3][c], fx, fy);
+		return;
+	}
+	rgb_texel(f, l, mst_nearest_index((int32_t)ay, l->src_h), mst_nearest_index((int32_t)ax, l->src_w), px);
 }
 
 static uint8_t plane_sample(const struct mst_frame *f, uint32_t base, uint32_t stride, uint32_t w, uint32_t h,
