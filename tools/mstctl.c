@@ -19,6 +19,14 @@
  *   mstctl wipe                        zero the test region used by setup
  *   mstctl cleared                     count the non-zero 32-bit words of the
  *                                      range the core clears in DDR3 (1.3)
+ *   mstctl page UIOP                   1.5: a camera page (XRGB8888 2400x1300
+ *                                      in the cores' DDR3) as a bilinear
+ *                                      background at a sub-pixel position,
+ *                                      full width, under Main's framebuffer
+ *                                      at opacity UIOP; no video
+ *   mstctl pan SECONDS                 1.5: move the page's camera by a
+ *                                      fraction of a pixel every frame, back
+ *                                      and forth, then print the underruns
  *
  * The test layers live in the tools' region (MST_TEST_ADDR, the end of
  * BUF1), out of MiSTerStation's video ring. Stop MiSTerStation first
@@ -125,6 +133,12 @@ static void read_desc(struct mst_desc *d)
 #define BGI  (MST_TEST_ADDR + 0x40000)
 #define TEST_USED 0x80000u              /* setup writes below TEST + 0x80000 */
 
+/* 1.5: the camera page, in the cores' DDR3 (cleared at the core's load) */
+#define PAGE_ADDR   0x30000000u
+#define PAGE_W      2400u
+#define PAGE_H      1300u
+#define PAGE_STRIDE (PAGE_W * 4)
+
 static void bars(uint32_t x, uint32_t y, uint8_t *Y, uint8_t *U, uint8_t *V)
 {
 	/* 75 % colour bars (BT.601 limited) over a luma ramp at the bottom */
@@ -181,9 +195,92 @@ static void setup(unsigned vop, unsigned uiop, int above)
 	publish(&d);
 }
 
+/* the page's background layer: the visible 1921x1081 window of the page
+ * from (x, y), in 16.16 page pixels; base moves by whole pixels, the
+ * offsets carry the fraction */
+static void page_window(struct mst_desc *d, uint32_t x, uint32_t y)
+{
+	d->bg.base = PAGE_ADDR + (y >> 16) * PAGE_STRIDE + (x >> 16) * 4;
+	d->bg.offs_x = (int32_t)(x & 0xFFFF);
+	d->bg.offs_y = (int32_t)(y & 0xFFFF);
+}
+
+static void page(unsigned uiop)
+{
+	volatile uint8_t *s = desc_page() + 0x100;
+	uint32_t ver = rd32(s + MST_S_VERSION);
+	struct mst_desc d;
+	uint8_t *pg;
+
+	if (ver >> 16 != 1 || (ver & 0xFFFF) < 5) {
+		printf("page: the core reports ABI %08x: no bilinear background before 1.5\n", ver);
+		exit(2);
+	}
+	if (!(rd32(s + MST_S_STATE) & MST_ST_DDR_CLEARED)) {
+		printf("page: the core is still clearing the DDR3 (state bit 11): try again\n");
+		exit(2);
+	}
+	/* a smooth gradient with a grid every 64 pixels and thin diagonals:
+	 * the bilinear filtering shows on the lines while the camera moves */
+	pg = map(PAGE_ADDR, PAGE_STRIDE * PAGE_H);
+	for (uint32_t j = 0; j < PAGE_H; j++) {
+		uint32_t row[PAGE_W];
+		for (uint32_t i = 0; i < PAGE_W; i++) {
+			uint32_t r = i * 255 / (PAGE_W - 1), g = j * 255 / (PAGE_H - 1), b = 255 - (r + g) / 2;
+			if (!(i % 64) || !(j % 64)) r = g = b = 255;
+			else if ((i + j) % 97 == 0) r = g = b = 0;
+			row[i] = r << 16 | g << 8 | b;
+		}
+		memcpy(pg + j * PAGE_STRIDE, row, sizeof(row));
+	}
+	dmb();
+	munmap(pg, PAGE_STRIDE * PAGE_H);
+
+	memset(&d, 0, sizeof(d));
+	d.flags = MST_FLAG_ENABLE;
+	d.bg_color = 0x202040;
+	d.ui.enable = 1; d.ui.follow_lfb = 1; d.ui.fmt = MST_FMT_ARGB8888; d.ui.opacity = uiop;
+	d.bg.enable = 1; d.bg.fmt = MST_FMT_XRGB8888; d.bg.opacity = 255; d.bg.bilinear = 1;
+	d.bg.stride = PAGE_STRIDE; d.bg.src_w = 1921; d.bg.src_h = 1081;
+	d.bg.dst_w = 1920; d.bg.dst_h = 1080; d.bg.step_x = 0x10000; d.bg.step_y = 0x10000;
+	page_window(&d, 0x5E3C, 0x9C71);
+	publish(&d);
+}
+
+/* the camera moves 0.3 pixels right and 0.1 down every frame, back at the
+ * page's edges; the table follows the frame counter */
+static int pan(unsigned seconds)
+{
+	volatile uint8_t *s = desc_page() + 0x100;
+	struct mst_desc d;
+	uint32_t x = 0, y = 0, u0 = rd32(s + MST_S_UNDERRUNS), f = rd32(s + MST_S_FRAME), n = 0;
+	int32_t dx = 0x4CCC, dy = 0x1999;
+	const uint32_t xmax = (PAGE_W - 1921) << 16, ymax = (PAGE_H - 1081) << 16;
+	time_t end = time(NULL) + seconds;
+
+	read_desc(&d);
+	if (!d.bg.enable || !d.bg.bilinear || d.bg.stride != PAGE_STRIDE) {
+		printf("pan: no page (mstctl page first)\n");
+		return 2;
+	}
+	while (time(NULL) < end) {
+		while (rd32(s + MST_S_FRAME) == f) usleep(1000);
+		f = rd32(s + MST_S_FRAME);
+		if ((int64_t)x + dx < 0 || (int64_t)x + dx > xmax) dx = -dx;
+		if ((int64_t)y + dy < 0 || (int64_t)y + dy > ymax) dy = -dy;
+		x += dx;
+		y += dy;
+		page_window(&d, x, y);
+		publish(&d);
+		n++;
+	}
+	printf("pan: %u tables in %u s, %u underrun lines\n", n, seconds, rd32(s + MST_S_UNDERRUNS) - u0);
+	return 0;
+}
+
 /* local copies of the DDR regions the model reads */
 struct region { uint32_t addr, size; uint8_t *data; };
-static struct region regions[3];
+static struct region regions[4];
 
 static void snap(int i, uint32_t addr, uint32_t size)
 {
@@ -199,7 +296,7 @@ static void snap(int i, uint32_t addr, uint32_t size)
 static uint8_t model_rd(void *ctx, uint32_t a)
 {
 	(void)ctx;
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < 4; i++)
 		if (regions[i].data && a >= regions[i].addr && a - regions[i].addr < regions[i].size)
 			return regions[i].data[a - regions[i].addr];
 	return 0;
@@ -261,6 +358,8 @@ static int verify(void)
 	snap(0, MST_DESC_ADDR, 4096);
 	snap(1, MST_TEST_ADDR, TEST_USED);
 	snap(2, LFB_ADDR, (uint32_t)((size_t)lw * lh * 4 + 4096));
+	if (ver >> 16 == 1 && (ver & 0xFFFF) >= 5)
+		snap(3, PAGE_ADDR, PAGE_STRIDE * PAGE_H);   /* mstctl page's */
 	mst_ref_config(&f, NULL, &cfg);
 	if (cfg.noise) {
 		printf("verify: the base is the scaler's picture (Main's framebuffer off): not checkable\n");
@@ -328,6 +427,8 @@ int main(int argc, char **argv)
 	}
 	else if (!strcmp(argv[1], "verify")) return verify();
 	else if (!strcmp(argv[1], "cleared")) return cleared();
+	else if (!strcmp(argv[1], "page") && argc >= 3) page(atoi(argv[2]));
+	else if (!strcmp(argv[1], "pan") && argc >= 3) return pan(atoi(argv[2]));
 	else if (!strcmp(argv[1], "check")) {
 		/* are the test layers still what setup wrote? */
 		uint8_t *y = map(V_Y, 0x40000);
