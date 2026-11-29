@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
- * MiSTerStation menu core: compositor descriptor ABI, version 1.3.
+ * MiSTerStation menu core: compositor descriptor ABI, version 1.4.
  *
  * The descriptor table is 256 bytes at physical address MST_DESC_ADDR,
  * little-endian 32-bit fields. The core reads it once per frame during its
@@ -25,10 +25,12 @@
 #define MST_BUF1_ADDR      0x237BB000u                 /* to 0x23FFFFFF */
 #define MST_BUF1_SIZE      (0x24000000u - 0x237BB000u)
 
-/* Where a layer read from the table may lie: the two free regions and
- * Main's framebuffers between them. A layer outside is left out (1.2). */
+/* Where a layer read from the table may lie: the two free regions, Main's
+ * framebuffers between them and, from 1.4, the cores' DDR3 after them
+ * (MST_CLEAR_ADDR to 0x3FFFFFFF: the core clears it when it is loaded). A
+ * layer outside is left out (1.2). */
 #define MST_LAYER_MIN      MST_BUF0_ADDR
-#define MST_LAYER_END      0x24000000u
+#define MST_LAYER_END      0x40000000u
 
 /* The board tools' scratch region (mstctl setup, devmem_bw): the end of
  * BUF1, after MiSTerStation's video ring (8 x 512 KiB from MST_BUF1_ADDR,
@@ -38,7 +40,7 @@
 
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
-#define MST_VERSION        0x00010003u   /* major 1, minor 3 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status) */
+#define MST_VERSION        0x00010004u   /* major 1, minor 4 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3) */
 
 /* header */
 #define MST_OFF_MAGIC      0x000

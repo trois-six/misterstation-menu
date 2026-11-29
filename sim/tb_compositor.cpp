@@ -40,15 +40,24 @@ extern "C" {
 
 static const uint32_t MEM_BASE = 0x20000000u;
 static const uint32_t MEM_SIZE = 0x04000000u;   // 0x20000000 - 0x23FFFFFF
+// 1.4: the last 16 MiB of the cores' DDR3, where layers may lie too
+static const uint32_t HI_BASE = 0x3F000000u;
+static const uint32_t HI_SIZE = 0x01000000u;
 
 
 // ---------------------------------------------------------------- memory
 
 struct Mem {
-	std::vector<uint8_t> b;
-	Mem() : b(MEM_SIZE, 0) {}
-	uint8_t rd(uint32_t a) const { return (a >= MEM_BASE && a - MEM_BASE < MEM_SIZE) ? b[a - MEM_BASE] : 0; }
-	void wr(uint32_t a, uint8_t v) { if (a >= MEM_BASE && a - MEM_BASE < MEM_SIZE) b[a - MEM_BASE] = v; }
+	std::vector<uint8_t> b, hi;
+	Mem() : b(MEM_SIZE, 0), hi(HI_SIZE, 0) {}
+	uint8_t rd(uint32_t a) const {
+		if (a >= HI_BASE && a - HI_BASE < HI_SIZE) return hi[a - HI_BASE];
+		return (a >= MEM_BASE && a - MEM_BASE < MEM_SIZE) ? b[a - MEM_BASE] : 0;
+	}
+	void wr(uint32_t a, uint8_t v) {
+		if (a >= HI_BASE && a - HI_BASE < HI_SIZE) hi[a - HI_BASE] = v;
+		else if (a >= MEM_BASE && a - MEM_BASE < MEM_SIZE) b[a - MEM_BASE] = v;
+	}
 	void wr32(uint32_t a, uint32_t v) { for (int i = 0; i < 4; i++) wr(a + i, (uint8_t)(v >> (8 * i))); }
 	uint32_t rd32(uint32_t a) const { return rd(a) | rd(a + 1) << 8 | rd(a + 2) << 16 | (uint32_t)rd(a + 3) << 24; }
 	uint64_t rd64(uint32_t a) const { return rd32(a) | (uint64_t)rd32(a + 4) << 32; }
@@ -529,13 +538,16 @@ int main(int argc, char **argv)
 		d.bg_color = 0x102030;
 		d.lfb_guard = 640 | 360u << 16;
 		d.ui.enable = 1; d.ui.follow_lfb = 1; d.ui.fmt = MST_FMT_ARGB8888; d.ui.opacity = 200;
-		// background: RGB565 480x270, x4
+		// background: RGB565 480x270, x4, at the end of the cores' DDR3
+		// (1.4)
+		const uint32_t hi_bg = 0x40000000u - 480 * 270 * 2;
 		d.bg.enable = 1; d.bg.fmt = MST_FMT_RGB565; d.bg.opacity = 255;
-		d.bg.base = BUF1; d.bg.stride = 480 * 2; d.bg.src_w = 480; d.bg.src_h = 270;
+		d.bg.base = hi_bg; d.bg.stride = 480 * 2; d.bg.src_w = 480; d.bg.src_h = 270;
 		d.bg.dst_x = 0; d.bg.dst_y = 0; d.bg.dst_w = 1920; d.bg.dst_h = 1080;
 		mst_scale_nearest(480, 1920, &d.bg.step_x, &d.bg.offs_x);
 		mst_scale_nearest(270, 1080, &d.bg.step_y, &d.bg.offs_y);
-		fill_random(BUF1, 480 * 270 * 2);
+		fill_random(hi_bg, 480 * 270 * 2);
+		fill_random(BUF1, 482 * 271 * 2);
 		// video: I420 160x120 -> 400x300 at (100, 50), chroma centre-sited
 		mst_video_layer &v = d.video;
 		v.enable = 1; v.opacity = 255;

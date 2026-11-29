@@ -1,10 +1,10 @@
 ---
 type: Reference
 title: Compositor descriptor ABI
-description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.3), the regions its layers must lie in, the status block the core writes back (with the memory clears' status), and the exact pixel formulas of every layer."
+description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.4), the regions its layers must lie in, the status block the core writes back (with the memory clears' status), and the exact pixel formulas of every layer."
 tags: [abi, compositor, descriptor, mister, fpga, video, yuv]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-28T21:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-29T20:00:00Z }
 sources:
   - { id: rtl, resource: ../rtl/mst/mst_compositor.sv, title: "Compositor RTL (descriptor parsing, fetcher, blending)" }
   - { id: clear, resource: ../rtl/mst/mst_ddr_clear.sv, title: "The DDR3 clear at the core's load" }
@@ -13,7 +13,7 @@ sources:
   - { id: main, resource: "https://github.com/MiSTer-devel/Main_MiSTer/blob/7912f7693a2328ef5b53ac83be74d5c99b932a47/video.cpp", title: "Main_MiSTer video.cpp (FB_ADDR, video_fb_enable, fb_cmd)" }
 ---
 
-# Compositor descriptor ABI (version 1.3)
+# Compositor descriptor ABI (version 1.4)
 
 The menu core composes up to three layers into the HDMI picture, after
 the scaler: a background image, a video (planar YUV 4:2:0) and the UI
@@ -78,10 +78,15 @@ that region.
 * Bases and strides: RGB layers, multiples of the pixel size; video
   planes, any byte. Limits: RGB layer source width 2040 pixels; video
   luma width 2032 (chroma 1016). Wider lines are cut.
-* **Regions (1.2).** Every enabled layer the core reads from the table
-  (not a `FOLLOW_LFB` UI, which reads Main's framebuffer) must lie in
-  `0x21801000` - `0x23FFFFFF` (the two free regions and Main's
-  framebuffers between them): from `base` to the end of its last line,
+* **Regions (1.2, extended in 1.4).** Every enabled layer the core reads
+  from the table (not a `FOLLOW_LFB` UI, which reads Main's framebuffer)
+  must lie in `0x21801000` - `0x3FFFFFFF`: the two free regions, Main's
+  framebuffers between them and, from 1.4, the cores' DDR3 after them
+  (1.2 and 1.3: up to `0x23FFFFFF`). The cores' DDR3 is free while the
+  menu core runs (Main maps it for a running core only: save states,
+  files loaded into it), and the core clears it with zeros when it is
+  loaded: what MiSTerStation writes there before state bit 11 is set
+  may be cleared: from `base` to the end of its last line,
   `base + (src_h - 1) * stride + src_w * bytes per pixel` (each video
   plane with its own size and stride), and it must have a source size
   (`src_w` and `src_h` not 0). A layer outside is left out of the frame
@@ -219,8 +224,11 @@ by 1.1. 1.3 changes only the status block: state bits 11 and 12 and the
 word at 0x124 report the memory clears the core makes when it is loaded
 (the design notes, "Memory clears"); a reader of 1.2 ignores them, and
 nothing has to wait for them (a game's launch does not, as with the
-official menu core). The table's layout is unchanged, and the core
-accepts any table of major version 1.
+official menu core). 1.4 lets layers lie in the cores' DDR3 too
+(`0x24000000` - `0x3FFFFFFF`, see "Regions"): MiSTerStation's camera
+pages, drawn ahead there. A table that kept to the 1.2 regions is shown
+as by 1.3. The table's layout is unchanged, and the core accepts any
+table of major version 1.
 
 ## Pixel formulas
 

@@ -265,10 +265,10 @@ static void test_bounds(void)
 	d.flags = MST_FLAG_ENABLE;
 	d.ui.enable = 1; d.ui.fmt = MST_FMT_ARGB8888; d.ui.base = MST_BUF0_ADDR; d.ui.stride = 3840;
 	d.ui.src_w = 960; d.ui.src_h = 540;
-	d.bg.enable = 1; d.bg.fmt = MST_FMT_RGB565; d.bg.base = 0x24000000u - 480 * 270 * 2; d.bg.stride = 960;
+	d.bg.enable = 1; d.bg.fmt = MST_FMT_RGB565; d.bg.base = MST_LAYER_END - 480 * 270 * 2; d.bg.stride = 960;
 	d.bg.src_w = 480; d.bg.src_h = 270;
 	d.video.enable = 1; d.video.base_y = MST_BUF1_ADDR; d.video.base_u = MST_BUF1_ADDR + 0x40000;
-	d.video.base_v = 0x24000000u - 320 * 180; d.video.stride_y = 640; d.video.stride_c = 320;
+	d.video.base_v = MST_LAYER_END - 320 * 180; d.video.stride_y = 640; d.video.stride_c = 320;
 	d.video.src_w = 640; d.video.src_h = 360;
 	CHECK(bounds_state(&d, &cfg) == 0 && cfg.layer[0].enable && cfg.layer[1].enable && cfg.video.enable,
 	      "layers inside the regions, up to their end, are kept (%x)", cfg.state);
@@ -279,12 +279,18 @@ static void test_bounds(void)
 	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_BG && !cfg.layer[1].enable, "background past the end");
 	t = d; t.bg.src_h = 0;
 	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_BG, "background of no line");
-	t = d; t.ui.base = MST_BUF1_ADDR; t.ui.stride = 0xFFFF;
+	t = d; t.ui.base = MST_LAYER_END - 0x100000u; t.ui.stride = 0xFFFF;
 	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_UI, "UI's last line past the end");
 	t = d; t.video.base_v += 1;
 	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_VIDEO && !cfg.video.enable, "a video plane past the end");
 	t = d; t.video.src_w = 0;
 	CHECK(bounds_state(&t, &cfg) == MST_ST_REJ_VIDEO, "video of no column");
+	/* 1.4: the cores' DDR3 holds layers, from its start */
+	t = d; t.bg.base = MST_CLEAR_ADDR; t.video.base_y = MST_CLEAR_ADDR + 0x1000000u;
+	CHECK(bounds_state(&t, &cfg) == 0 && cfg.layer[1].enable && cfg.video.enable,
+	      "layers in the cores' DDR3 are kept (%x)", cfg.state);
+	t = d; t.bg.base = MST_CLEAR_ADDR - 2; t.bg.src_h = 1;
+	CHECK(bounds_state(&t, &cfg) == 0, "a layer across the end of BUF1 and the cores' DDR3 is kept");
 	t = d; t.ui.follow_lfb = 1; t.ui.base = 0x1000;
 	CHECK(bounds_state(&t, &cfg) == 0 && cfg.layer[0].enable, "FOLLOW_LFB takes Main's framebuffer, not base");
 	t = d; t.bg.enable = 0; t.bg.base = 0;
@@ -299,12 +305,13 @@ static void test_clear(void)
 	CHECK(MST_CLEAR_ADDR == 0x24000000u && MST_CLEAR_ADDR + MST_CLEAR_SIZE == 0x40000000u, "DDR3 range");
 	CHECK(MST_SDR_CLEAR_SIZE == 32u << 20, "SDRAM: the first 32 MiB");
 	CHECK(MST_CLEAR_ADDR % 256 == 0 && MST_CLEAR_SIZE % 256 == 0, "whole 32-beat bursts");
-	CHECK(MST_LAYER_END <= MST_CLEAR_ADDR && MST_DESC_ADDR + 0x1000u <= MST_CLEAR_ADDR &&
-	      MST_TEST_ADDR + MST_TEST_SIZE <= MST_CLEAR_ADDR, "regions, table and tools below the clear");
+	CHECK(MST_DESC_ADDR + 0x1000u <= MST_CLEAR_ADDR && MST_TEST_ADDR + MST_TEST_SIZE <= MST_CLEAR_ADDR,
+	      "table and tools below the clear");
+	CHECK(MST_LAYER_END == MST_CLEAR_ADDR + MST_CLEAR_SIZE, "1.4: layers up to the clear's end");
 	CHECK(MST_S_CLEAR_CYCLES + 4 <= MST_STAT_SIZE, "the clear's length inside the status block");
 	CHECK(!((MST_ST_DDR_CLEARED | MST_ST_SDR_CLEARED) & (MST_ST_REJ_VIDEO * 2 - 1)) &&
 	      MST_ST_DDR_CLEARED != MST_ST_SDR_CLEARED, "clear bits above the 1.2 bits");
-	CHECK(MST_VERSION == 0x00010003u, "version 1.3");
+	CHECK(MST_VERSION == 0x00010004u, "version 1.4");
 }
 
 int main(void)
