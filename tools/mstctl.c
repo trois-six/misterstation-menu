@@ -27,6 +27,17 @@
  *   mstctl pan SECONDS                 1.5: move the page's camera by a
  *                                      fraction of a pixel every frame, back
  *                                      and forth, then print the underruns
+ *   mstctl sprites UIOP                1.6: the page (as mstctl page) and a
+ *                                      carousel of five logos (480x167, 8-bit
+ *                                      palettized, one palette each, bilinear)
+ *                                      as sprites, under Main's framebuffer at
+ *                                      opacity UIOP
+ *   mstctl carousel SECONDS            1.6: slide the carousel as ES does
+ *                                      (the camera moves the page; the logos
+ *                                      move, the centred one scaled 1.2 and
+ *                                      opaque, the others smaller and half
+ *                                      transparent), a frame at a time, then
+ *                                      print the underruns
  *
  * The test layers live in the tools' region (MST_TEST_ADDR, the end of
  * BUF1), out of MiSTerStation's video ring. Stop MiSTerStation first
@@ -85,6 +96,12 @@ static void status(void)
 		printf("clear: ddr3 %s, %u clocks (%.3f s), sdram %s\n", state & MST_ST_DDR_CLEARED ? "done" : "running",
 		       cyc, (double)cyc / MST_CLEAR_HZ, state & MST_ST_SDR_CLEARED ? "done" : "running");
 	}
+	/* 1.6: the sprites */
+	if (rd32(s + MST_S_VERSION) >> 16 == MST_VERSION >> 16 && (rd32(s + MST_S_VERSION) & 0xFFFF) >= 6) {
+		uint32_t state = rd32(s + MST_S_STATE);
+		printf("sprites: block %s, %s\n", state & MST_ST_REJ_SPRLIST ? "outside the regions" : "ok",
+		       state & MST_ST_REJ_SPRITE ? "some left out" : "none left out");
+	}
 }
 
 /* raw table word i, little-endian */
@@ -138,6 +155,18 @@ static void read_desc(struct mst_desc *d)
 #define PAGE_W      2400u
 #define PAGE_H      1300u
 #define PAGE_STRIDE (PAGE_W * 4)
+
+/* 1.6: the carousel's sprite blocks (two, written in turn: the core reads
+ * the block of the table in use every frame) and the logos, in the cores'
+ * DDR3 after the page */
+#define SPR_BLK     0x31000000u
+#define SPR_BLK_N   2u
+#define SPR_BLK_SZ  (MST_SPR_PAL_OFF + 4 * MST_SPR_PAL_SIZE)
+#define LOGO_W      480u
+#define LOGO_H      167u
+#define LOGO_N      5u
+#define LOGO_ADDR   (SPR_BLK + 0x10000u)
+#define LOGO_SZ     0x14000u
 
 static void bars(uint32_t x, uint32_t y, uint8_t *Y, uint8_t *U, uint8_t *V)
 {
@@ -205,21 +234,25 @@ static void page_window(struct mst_desc *d, uint32_t x, uint32_t y)
 	d->bg.offs_y = (int32_t)(y & 0xFFFF);
 }
 
-static void page(unsigned uiop)
+/* the core's ABI is at least 1.minor and its DDR3 clear is done */
+static void need_core(const char *what, unsigned minor)
 {
 	volatile uint8_t *s = desc_page() + 0x100;
 	uint32_t ver = rd32(s + MST_S_VERSION);
-	struct mst_desc d;
-	uint8_t *pg;
-
-	if (ver >> 16 != 1 || (ver & 0xFFFF) < 5) {
-		printf("page: the core reports ABI %08x: no bilinear background before 1.5\n", ver);
+	if (ver >> 16 != 1 || (ver & 0xFFFF) < minor) {
+		printf("%s: the core reports ABI %08x, 1.%u needed\n", what, ver, minor);
 		exit(2);
 	}
 	if (!(rd32(s + MST_S_STATE) & MST_ST_DDR_CLEARED)) {
-		printf("page: the core is still clearing the DDR3 (state bit 11): try again\n");
+		printf("%s: the core is still clearing the DDR3 (state bit 11): try again\n", what);
 		exit(2);
 	}
+}
+
+static void draw_page(void)
+{
+	uint8_t *pg;
+
 	/* a smooth gradient with a grid every 64 pixels and thin diagonals:
 	 * the bilinear filtering shows on the lines while the camera moves */
 	pg = map(PAGE_ADDR, PAGE_STRIDE * PAGE_H);
@@ -235,15 +268,27 @@ static void page(unsigned uiop)
 	}
 	dmb();
 	munmap(pg, PAGE_STRIDE * PAGE_H);
+}
 
-	memset(&d, 0, sizeof(d));
-	d.flags = MST_FLAG_ENABLE;
-	d.bg_color = 0x202040;
-	d.ui.enable = 1; d.ui.follow_lfb = 1; d.ui.fmt = MST_FMT_ARGB8888; d.ui.opacity = uiop;
-	d.bg.enable = 1; d.bg.fmt = MST_FMT_XRGB8888; d.bg.opacity = 255; d.bg.bilinear = 1;
-	d.bg.stride = PAGE_STRIDE; d.bg.src_w = 1921; d.bg.src_h = 1081;
-	d.bg.dst_w = 1920; d.bg.dst_h = 1080; d.bg.step_x = 0x10000; d.bg.step_y = 0x10000;
-	page_window(&d, 0x5E3C, 0x9C71);
+/* the table of the page under Main's framebuffer */
+static void page_desc(struct mst_desc *d, unsigned uiop)
+{
+	memset(d, 0, sizeof(*d));
+	d->flags = MST_FLAG_ENABLE;
+	d->bg_color = 0x202040;
+	d->ui.enable = 1; d->ui.follow_lfb = 1; d->ui.fmt = MST_FMT_ARGB8888; d->ui.opacity = uiop;
+	d->bg.enable = 1; d->bg.fmt = MST_FMT_XRGB8888; d->bg.opacity = 255; d->bg.bilinear = 1;
+	d->bg.stride = PAGE_STRIDE; d->bg.src_w = 1921; d->bg.src_h = 1081;
+	d->bg.dst_w = 1920; d->bg.dst_h = 1080; d->bg.step_x = 0x10000; d->bg.step_y = 0x10000;
+	page_window(d, 0x5E3C, 0x9C71);
+}
+
+static void page(unsigned uiop)
+{
+	struct mst_desc d;
+	need_core("page", 5);
+	draw_page();
+	page_desc(&d, uiop);
 	publish(&d);
 }
 
@@ -278,9 +323,157 @@ static int pan(unsigned seconds)
 	return 0;
 }
 
+/* 1.6: the logos: an ellipse with a soft edge, stripes inside. Index 0 -
+ * 63: the edge (white, alpha 4 * index), 64 - 255: the logo's colours,
+ * opaque; logo i takes palette i % 4 (palette p: a ramp of hue p) */
+static void draw_logos(void)
+{
+	uint8_t *l = map(LOGO_ADDR, LOGO_N * LOGO_SZ);
+	for (uint32_t i = 0; i < LOGO_N; i++)
+		for (uint32_t y = 0; y < LOGO_H; y++)
+			for (uint32_t x = 0; x < LOGO_W; x++) {
+				int32_t dx = (int32_t)x - LOGO_W / 2, dy = (int32_t)y - LOGO_H / 2;
+				/* ellipse distance in 1/64 of the radius */
+				int64_t r = ((int64_t)dx * dx * 64 * 64) / ((LOGO_W / 2) * (LOGO_W / 2)) +
+				            ((int64_t)dy * dy * 64 * 64) / ((LOGO_H / 2) * (LOGO_H / 2));
+				uint32_t d = 0;
+				while ((int64_t)(d + 1) * (d + 1) <= r) d++;
+				uint8_t v = d >= 64 ? 0 : d >= 56 ? (uint8_t)((64 - d) * 8) : (uint8_t)(64 + ((x / 24 + y / 24 + i) % 3) * 60 + d);
+				l[i * LOGO_SZ + y * LOGO_W + x] = v;
+			}
+	dmb();
+	munmap(l, LOGO_N * LOGO_SZ);
+}
+
+static void draw_palettes(uint32_t blk)
+{
+	uint8_t *p = map(blk + MST_SPR_PAL_OFF, 4 * MST_SPR_PAL_SIZE);
+	for (uint32_t k = 0; k < 4; k++)
+		for (uint32_t e = 0; e < 256; e++) {
+			uint32_t a, r, g, b;
+			if (e < 64) {
+				a = e * 4; r = g = b = 255;
+			} else {
+				uint32_t t = (e - 64) * 255 / 191;
+				a = 255;
+				r = k == 0 ? 255 : k == 1 ? t : k == 2 ? 255 - t : 64;
+				g = k == 0 ? t : k == 1 ? 255 : k == 2 ? 64 : t;
+				b = k == 0 ? 64 : k == 1 ? 255 - t : k == 2 ? 255 : 255;
+			}
+			uint32_t v = a << 24 | r << 16 | g << 8 | b;
+			memcpy(p + k * MST_SPR_PAL_SIZE + 4 * e, &v, 4);
+		}
+	dmb();
+	munmap(p, 4 * MST_SPR_PAL_SIZE);
+}
+
+/* the carousel at position c (16.16 logos, the centred one): logo i at
+ * x = 960 + (i - c) * 520, scaled 0.8 * (1 + 0.2 * (1 - |i - c|)) and at
+ * opacity 0x80 + 0x7F * (1 - |i - c|) when |i - c| < 1, as ES's carousel;
+ * listed by increasing x, clipped at the screen's left edge */
+static unsigned carousel_sprites(uint32_t blk, int32_t c)
+{
+	uint8_t *p = map(blk, MST_SPR_PAL_OFF);
+	unsigned n = 0;
+	memset(p, 0, MST_SPR_PAL_OFF);
+	for (int32_t i = 0; i < (int32_t)LOGO_N; i++) {
+		int64_t dist = (int64_t)i * 65536 - c;                     /* 16.16 */
+		int64_t near = dist < 0 ? -dist : dist;
+		int64_t f = near >= 65536 ? 0 : 65536 - near;              /* 1 - |d| */
+		int64_t scale = (65536 + f / 5) * 4 / 5;                   /* 16.16 */
+		int64_t w = (int64_t)LOGO_W * scale, h = (int64_t)LOGO_H * scale;   /* 16.16 */
+		int64_t x = 960 * 65536 + dist * 520 - w / 2;              /* 16.16 */
+		int64_t y = 540 * 65536 - h / 2;
+		struct mst_sprite sp;
+		memset(&sp, 0, sizeof(sp));
+		sp.enable = 1; sp.fmt = MST_FMT_PAL8; sp.pal = (unsigned)i % 4; sp.bilinear = 1;
+		sp.opacity = (unsigned)(0x80 + 0x7F * f / 65536);
+		sp.base = LOGO_ADDR + (uint32_t)i * LOGO_SZ; sp.stride = LOGO_W; sp.src_w = LOGO_W; sp.src_h = LOGO_H;
+		sp.step_x = sp.step_y = (uint32_t)(((int64_t)65536 * 65536) / scale);
+		/* the source position of the first output pixel, at its centre */
+		sp.offs_x = (int32_t)(((((x + 65535) & ~0xFFFFll) - x) * 65536 / scale) + sp.step_x / 2 - 32768);
+		sp.offs_y = (int32_t)(((((y + 65535) & ~0xFFFFll) - y) * 65536 / scale) + sp.step_y / 2 - 32768);
+		x = (x + 65535) >> 16;
+		y = (y + 65535) >> 16;
+		w = w >> 16;
+		h = h >> 16;
+		if (x + w <= 0 || x >= 1920) continue;
+		if (x < 0) {
+			sp.offs_x += (int32_t)(-x * (int64_t)sp.step_x);
+			w += x;
+			x = 0;
+		}
+		sp.dst_x = (uint32_t)x; sp.dst_y = (uint32_t)y; sp.dst_w = (uint32_t)w; sp.dst_h = (uint32_t)h;
+		mst_sprite_pack(&sp, p + n * MST_SPR_SIZE);
+		n++;
+	}
+	dmb();
+	munmap(p, MST_SPR_PAL_OFF);
+	return n;
+}
+
+static void sprites(unsigned uiop)
+{
+	struct mst_desc d;
+	need_core("sprites", 6);
+	draw_page();
+	draw_logos();
+	for (uint32_t k = 0; k < SPR_BLK_N; k++) draw_palettes(SPR_BLK + k * SPR_BLK_SZ);
+	page_desc(&d, uiop);
+	d.spr_list = SPR_BLK;
+	d.spr_count = carousel_sprites(SPR_BLK, 2 * 65536);
+	d.spr_npal = 4;
+	publish(&d);
+}
+
+/* the carousel slides from logo 0 to logo 4 and back in 500 ms steps
+ * (one move a second, cubic ease-out as ES's camera), the page's camera
+ * with it; each frame's sprites go in the block the core is not reading */
+static int carousel(unsigned seconds)
+{
+	volatile uint8_t *s = desc_page() + 0x100;
+	struct mst_desc d;
+	uint32_t u0 = rd32(s + MST_S_UNDERRUNS), f = rd32(s + MST_S_FRAME), n = 0, blk = 0;
+	time_t end = time(NULL) + seconds;
+	int32_t from = 2 * 65536, to = 3 * 65536, dir = 1;
+	uint32_t t = 0;
+
+	read_desc(&d);
+	if (!d.spr_count || d.spr_list < SPR_BLK || d.spr_list >= SPR_BLK + SPR_BLK_N * SPR_BLK_SZ) {
+		printf("carousel: no carousel (mstctl sprites first)\n");
+		return 2;
+	}
+	blk = (d.spr_list - SPR_BLK) / SPR_BLK_SZ;
+	while (time(NULL) < end) {
+		/* the core uses the last table: the other block is free */
+		while (rd32(s + MST_S_FRAME) == f || rd32(s + MST_S_SEQ) != d.seq) usleep(1000);
+		f = rd32(s + MST_S_FRAME);
+		t++;
+		if (t >= 60) {                       /* a move a second */
+			t = 0;
+			from = to;
+			if (to + dir * 65536 > 4 * 65536 || to + dir * 65536 < 0) dir = -dir;
+			to += dir * 65536;
+		}
+		{
+			int64_t u = t >= 30 ? 65536 : (int64_t)t * 65536 / 30;   /* 500 ms */
+			int64_t e = 65536 - (65536 - u) * (65536 - u) / 65536 * (65536 - u) / 65536;   /* ease-out */
+			int32_t c = (int32_t)(from + (to - from) * e / 65536);
+			blk ^= 1;
+			d.spr_list = SPR_BLK + blk * SPR_BLK_SZ;
+			d.spr_count = carousel_sprites(d.spr_list, c);
+			page_window(&d, (uint32_t)((int64_t)c * (PAGE_W - 1921) / 4), 0x9C71);   /* 16.16: logo 4 at the page's right end */
+		}
+		publish(&d);
+		n++;
+	}
+	printf("carousel: %u tables in %u s, %u underrun lines\n", n, seconds, rd32(s + MST_S_UNDERRUNS) - u0);
+	return 0;
+}
+
 /* local copies of the DDR regions the model reads */
 struct region { uint32_t addr, size; uint8_t *data; };
-static struct region regions[4];
+static struct region regions[6];
 
 static void snap(int i, uint32_t addr, uint32_t size)
 {
@@ -296,7 +489,7 @@ static void snap(int i, uint32_t addr, uint32_t size)
 static uint8_t model_rd(void *ctx, uint32_t a)
 {
 	(void)ctx;
-	for (int i = 0; i < 4; i++)
+	for (int i = 0; i < 6; i++)
 		if (regions[i].data && a >= regions[i].addr && a - regions[i].addr < regions[i].size)
 			return regions[i].data[a - regions[i].addr];
 	return 0;
@@ -360,6 +553,10 @@ static int verify(void)
 	snap(2, LFB_ADDR, (uint32_t)((size_t)lw * lh * 4 + 4096));
 	if (ver >> 16 == 1 && (ver & 0xFFFF) >= 5)
 		snap(3, PAGE_ADDR, PAGE_STRIDE * PAGE_H);   /* mstctl page's */
+	if (ver >> 16 == 1 && (ver & 0xFFFF) >= 6) {
+		snap(4, SPR_BLK, SPR_BLK_N * SPR_BLK_SZ);   /* mstctl sprites' */
+		snap(5, LOGO_ADDR, LOGO_N * LOGO_SZ);
+	}
 	mst_ref_config(&f, NULL, &cfg);
 	if (cfg.noise) {
 		printf("verify: the base is the scaler's picture (Main's framebuffer off): not checkable\n");
@@ -429,6 +626,8 @@ int main(int argc, char **argv)
 	else if (!strcmp(argv[1], "cleared")) return cleared();
 	else if (!strcmp(argv[1], "page") && argc >= 3) page(atoi(argv[2]));
 	else if (!strcmp(argv[1], "pan") && argc >= 3) return pan(atoi(argv[2]));
+	else if (!strcmp(argv[1], "sprites") && argc >= 3) sprites(atoi(argv[2]));
+	else if (!strcmp(argv[1], "carousel") && argc >= 3) return carousel(atoi(argv[2]));
 	else if (!strcmp(argv[1], "check")) {
 		/* are the test layers still what setup wrote? */
 		uint8_t *y = map(V_Y, 0x40000);
