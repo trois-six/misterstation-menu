@@ -110,22 +110,31 @@ always @(posedge clk) begin
 	pw_b <= {1'b0, poff_b} + (b32 ? 4'd2 : 4'd4);
 end
 
-// stage 3: RAM addresses. Pixel p = i + poff lies in word p >> sh (sh = 1
-// for 32-bit pixels, 2 for 16-bit ones). Bank O holds word w0 >> 1 of the
-// pair with i0's word w0 when it is odd, else w0 + 1; bank E the even one
-// of w0 and w0 + 1: word (w0 + 1) >> 1, computed from p + pixels per word.
-wire [12:0] pa_t  = {1'b0, i0} + {10'd0, poff_t};
-wire [12:0] pb_t  = {1'b0, i1} + {10'd0, poff_t};
-wire [12:0] pa_b  = {1'b0, i0} + {10'd0, poff_b};
-wire [12:0] pb_b  = {1'b0, i1} + {10'd0, poff_b};
-wire [12:0] pn_t  = {1'b0, i0} + {9'd0, pw_t};
-wire [12:0] pn_b  = {1'b0, i0} + {9'd0, pw_b};
+// stage 3: the pixels' positions in the lines. Pixel p = i + poff lies in
+// word p >> sh (sh = 1 for 32-bit pixels, 2 for 16-bit ones); pn = i0 +
+// poff + pixels per word lies in the word after i0's.
+reg  [12:0] pa_t, pb_t, pa_b, pb_b, pn_t, pn_b;
+reg   [7:0] fx3;
+reg         in3;
+always @(posedge clk) begin
+	pa_t <= {1'b0, i0} + {10'd0, poff_t};
+	pb_t <= {1'b0, i1} + {10'd0, poff_t};
+	pa_b <= {1'b0, i0} + {10'd0, poff_b};
+	pb_b <= {1'b0, i1} + {10'd0, poff_b};
+	pn_t <= {1'b0, i0} + {9'd0, pw_t};
+	pn_b <= {1'b0, i0} + {9'd0, pw_b};
+	fx3  <= fx2;
+	in3  <= in2;
+end
 
+// stage 4: RAM addresses (the M10K blocks' own address registers). Bank O
+// holds word w0 >> 1 of the pair with i0's word w0 when it is odd, else
+// w0 + 1; bank E the even one of w0 and w0 + 1: word (w0 + 1) >> 1.
 function [10:0] word;           // word of pixel p
 	input [12:0] p;
 	input        w32;
 	begin
-		word = w32 ? p[11:1] : {1'b0, p[12:2]};
+		word = w32 ? p[11:1] : p[12:2];
 	end
 endfunction
 
@@ -141,20 +150,20 @@ wire [10:0] wa_t = word(pa_t, b32), wn_t = word(pn_t, b32);
 wire [10:0] wa_b = word(pa_b, b32), wn_b = word(pn_b, b32);
 
 reg  [10:0] ra_te, ra_to, ra_be, ra_bo;
-reg   [2:0] sa_t3, sb_t3, sa_b3, sb_b3;
-reg   [7:0] fx3;
-reg         in3;
+reg   [2:0] sa_t4, sb_t4, sa_b4, sb_b4;
+reg   [7:0] fx4;
+reg         in4;
 always @(posedge clk) begin
 	ra_te <= {slot_t, wn_t[9:1]};
 	ra_to <= {slot_t, wa_t[9:1]};
 	ra_be <= {slot_b, wn_b[9:1]};
 	ra_bo <= {slot_b, wa_b[9:1]};
-	sa_t3 <= sel(pa_t, b32);
-	sb_t3 <= sel(pb_t, b32);
-	sa_b3 <= sel(pa_b, b32);
-	sb_b3 <= sel(pb_b, b32);
-	fx3   <= fx2;
-	in3   <= in2;
+	sa_t4 <= sel(pa_t, b32);
+	sb_t4 <= sel(pb_t, b32);
+	sa_b4 <= sel(pa_b, b32);
+	sb_b4 <= sel(pb_b, b32);
+	fx4   <= fx3;
+	in4   <= in3;
 end
 
 wire [63:0] q_te, q_to, q_be, q_bo;
@@ -167,20 +176,20 @@ mst_ram #(.AW(11), .DW(64)) ram_to(.wclk(wclk), .rclk(clk), .we(we_o), .waddr(wa
 mst_ram #(.AW(11), .DW(64)) ram_be(.wclk(wclk), .rclk(clk), .we(we_e), .waddr(wa), .wdata(wdata), .raddr(ra_be), .q(q_be));
 mst_ram #(.AW(11), .DW(64)) ram_bo(.wclk(wclk), .rclk(clk), .we(we_o), .waddr(wa), .wdata(wdata), .raddr(ra_bo), .q(q_bo));
 
-// stage 4: q valid
-reg  [2:0] sa_t4, sb_t4, sa_b4, sb_b4;
-reg  [7:0] fx4;
-reg        in4;
+// stage 5: q valid
+reg  [2:0] sa_t5, sb_t5, sa_b5, sb_b5;
+reg  [7:0] fx5;
+reg        in5;
 always @(posedge clk) begin
-	sa_t4 <= sa_t3;
-	sb_t4 <= sb_t3;
-	sa_b4 <= sa_b3;
-	sb_b4 <= sb_b3;
-	fx4   <= fx3;
-	in4   <= in3;
+	sa_t5 <= sa_t4;
+	sb_t5 <= sb_t4;
+	sa_b5 <= sa_b4;
+	sb_b5 <= sb_b4;
+	fx5   <= fx4;
+	in5   <= in4;
 end
 
-// stage 5: the four raw pixels
+// stage 6: the four raw pixels
 function [31:0] pick;
 	input [63:0] e;
 	input [63:0] od;
@@ -194,19 +203,19 @@ function [31:0] pick;
 	end
 endfunction
 
-reg [31:0] pa5, pb5, pc5, pd5;
-reg  [7:0] fx5;
-reg        in5;
+reg [31:0] pa6, pb6, pc6, pd6;
+reg  [7:0] fx6;
+reg        in6;
 always @(posedge clk) begin
-	pa5 <= pick(q_te, q_to, sa_t4, b32);
-	pb5 <= pick(q_te, q_to, sb_t4, b32);
-	pc5 <= pick(q_be, q_bo, sa_b4, b32);
-	pd5 <= pick(q_be, q_bo, sb_b4, b32);
-	fx5 <= fx4;
-	in5 <= in4;
+	pa6 <= pick(q_te, q_to, sa_t5, b32);
+	pb6 <= pick(q_te, q_to, sb_t5, b32);
+	pc6 <= pick(q_be, q_bo, sa_b5, b32);
+	pd6 <= pick(q_be, q_bo, sb_b5, b32);
+	fx6 <= fx5;
+	in6 <= in5;
 end
 
-// stage 6: decoded to {a, r, g, b}
+// stage 7: decoded to {a, r, g, b}
 function [31:0] decode;
 	input [31:0] p;
 	input  [2:0] f;
@@ -239,77 +248,73 @@ function [31:0] decode;
 	end
 endfunction
 
-reg [31:0] da6, db6, dc6, dd6;
-reg  [7:0] fx6;
-reg        in6;
+reg [31:0] da7, db7, dc7, dd7;
+reg  [7:0] fx7;
+reg        in7;
 always @(posedge clk) begin
-	da6 <= decode(pa5, fmt, swap);
-	db6 <= decode(pb5, fmt, swap);
-	dc6 <= decode(pc5, fmt, swap);
-	dd6 <= decode(pd5, fmt, swap);
-	fx6 <= fx5;
-	in6 <= in5;
+	da7 <= decode(pa6, fmt, swap);
+	db7 <= decode(pb6, fmt, swap);
+	dc7 <= decode(pc6, fmt, swap);
+	dd7 <= decode(pd6, fmt, swap);
+	fx7 <= fx6;
+	in7 <= in6;
 end
 
-// stages 7 - 12: bilinear, per channel (c = 0 b, 1 g, 2 r, 3 a)
-reg signed  [8:0] dt7[0:3], db7[0:3];
-reg         [7:0] at7[0:3], ab7[0:3], fx7;
-reg signed [17:0] pt8[0:3], pb8[0:3];
-reg         [7:0] at8[0:3], ab8[0:3];
-reg signed [17:0] ht9[0:3], hb9[0:3];
-reg signed [17:0] d10[0:3], ht10[0:3];
-reg signed [26:0] p11[0:3];
-reg signed [17:0] ht11[0:3];
-reg         [7:0] o12[0:3];
-reg         [5:0] in_d;   // in_d[k] = stage 7 + k
+// stages 8 - 13: bilinear, per channel (c = 0 b, 1 g, 2 r, 3 a)
+reg signed  [8:0] dt8[0:3], db8[0:3];
+reg         [7:0] at8[0:3], ab8[0:3], fx8;
+reg signed [17:0] pt9[0:3], pb9[0:3];
+reg         [7:0] at9[0:3], ab9[0:3];
+reg signed [17:0] ht10[0:3], hb10[0:3];
+reg signed [17:0] d11[0:3], ht11[0:3];
+reg signed [26:0] p12[0:3];
+reg signed [17:0] ht12[0:3];
+reg         [7:0] o13[0:3];
+reg         [5:0] in_d;   // in_d[k] = stage 8 + k
 
 always @(posedge clk) begin : bilin
 	integer c;
-	fx7  <= fx6;
-	in_d <= {in_d[4:0], in6};
+	fx8  <= fx7;
+	in_d <= {in_d[4:0], in7};
 	for(c = 0; c < 4; c = c + 1) begin
-		// 7: horizontal differences
-		dt7[c] <= $signed({1'b0, db6[8*c +: 8]}) - $signed({1'b0, da6[8*c +: 8]});
-		db7[c] <= $signed({1'b0, dd6[8*c +: 8]}) - $signed({1'b0, dc6[8*c +: 8]});
-		at7[c] <= da6[8*c +: 8];
-		ab7[c] <= dc6[8*c +: 8];
-		// 8: horizontal products
-		pt8[c] <= dt7[c] * $signed({1'b0, fx7});
-		pb8[c] <= db7[c] * $signed({1'b0, fx7});
-		at8[c] <= at7[c];
-		ab8[c] <= ab7[c];
-		// 9: horizontal results (0..65280)
-		ht9[c] <= $signed({2'b00, at8[c], 8'd0}) + pt8[c];
-		hb9[c] <= $signed({2'b00, ab8[c], 8'd0}) + pb8[c];
-		// 10: vertical difference
-		d10[c]  <= hb9[c] - ht9[c];
-		ht10[c] <= ht9[c];
-		// 11: vertical product
-		p11[c]  <= d10[c] * $signed({1'b0, fy});
+		// 8: horizontal differences
+		dt8[c] <= $signed({1'b0, db7[8*c +: 8]}) - $signed({1'b0, da7[8*c +: 8]});
+		db8[c] <= $signed({1'b0, dd7[8*c +: 8]}) - $signed({1'b0, dc7[8*c +: 8]});
+		at8[c] <= da7[8*c +: 8];
+		ab8[c] <= dc7[8*c +: 8];
+		// 9: horizontal products
+		pt9[c] <= dt8[c] * $signed({1'b0, fx8});
+		pb9[c] <= db8[c] * $signed({1'b0, fx8});
+		at9[c] <= at8[c];
+		ab9[c] <= ab8[c];
+		// 10: horizontal results (0..65280)
+		ht10[c] <= $signed({2'b00, at9[c], 8'd0}) + pt9[c];
+		hb10[c] <= $signed({2'b00, ab9[c], 8'd0}) + pb9[c];
+		// 11: vertical difference
+		d11[c]  <= hb10[c] - ht10[c];
 		ht11[c] <= ht10[c];
-		// 12: result
-		o12[c]  <= sum12(ht11[c], p11[c]);
+		// 12: vertical product
+		p12[c]  <= d11[c] * $signed({1'b0, fy});
+		ht12[c] <= ht11[c];
+		// 13: result
+		o13[c]  <= sum13(ht12[c], p12[c]);
 	end
 end
 
-function [7:0] sum12;
+function [7:0] sum13;
 	input signed [17:0] ht;
 	input signed [26:0] p;
 	reg   signed [27:0] s;
 	begin
 		s = $signed({ht, 8'd0}) + p + 28'sd32768;
-		sum12 = s[23:16];
+		sum13 = s[23:16];
 	end
 endfunction
 
-// stages 13 - 15: aligned with the video's output; 0 outside the layer
-reg [31:0] o13, o14;
-reg        in13, in14;
+// stages 14 - 15: aligned with the video's output; 0 outside the layer
+reg [31:0] o14;
 always @(posedge clk) begin
-	o13  <= in_d[5] ? {o12[3], o12[2], o12[1], o12[0]} : 32'd0;
-	in13 <= in_d[5];
-	o14  <= o13;
-	in14 <= in13;
+	o14 <= in_d[5] ? {o13[3], o13[2], o13[1], o13[0]} : 32'd0;
 	{o_a, o_r, o_g, o_b} <= o14;
 end
 
