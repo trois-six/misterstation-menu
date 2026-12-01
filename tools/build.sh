@@ -9,7 +9,9 @@
 # memory clears were kept (tools/check-kept.sh; the script fails if not).
 #
 #   tools/build.sh            quartus_sh and quartus_sta from PATH, or
-#                             from $QUARTUS_ROOTDIR/bin
+#                             from $QUARTUS_ROOTDIR/bin; QUARTUS_THREADS=n
+#                             limits Quartus to n processors (menu.qsf
+#                             says ALL) for this build only
 #
 # Quartus Lite rewrites LAST_QUARTUS_VERSION in menu.qsf ("Lite Edition",
 # with an LF line end in a CRLF file): the file is restored afterwards so
@@ -23,6 +25,9 @@ bin=${QUARTUS_ROOTDIR:+$QUARTUS_ROOTDIR/bin/}
 qsf=$(mktemp)
 cp menu.qsf "$qsf"
 trap 'cp "$qsf" menu.qsf; rm -f "$qsf"' EXIT
+if [ -n "${QUARTUS_THREADS:-}" ]; then
+	sed -i "s/NUM_PARALLEL_PROCESSORS ALL/NUM_PARALLEL_PROCESSORS $QUARTUS_THREADS/" menu.qsf
+fi
 
 "${bin}quartus_sh" --flow compile menu
 "${bin}quartus_sta" -t tools/sta-hdmi.tcl | grep '^HDMI clock' > output_files/hdmi.txt
