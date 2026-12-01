@@ -1,10 +1,10 @@
 ---
 type: Architecture
 title: Compositor menu core design
-description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, the memory clears at the core's load, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review and the fast clear still to test on the board, stage B's second port and bilinear background (ABI 1.5), and the answers to the FPGA study's open questions."
-tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano]
+description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, the memory clears at the core's load, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review and the fast clear still to test on the board, stage B's second port and bilinear background (ABI 1.5), stage C's sprite layer (ABI 1.6), and the answers to the FPGA study's open questions."
+tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano, sprites]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-01T07:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-01T14:00:00Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
@@ -14,7 +14,7 @@ sources:
   - { id: study, resource: "https://github.com/trois-six/misterstation/blob/main/docs/research/mister-fpga-acceleration.md", title: "MiSTerStation FPGA acceleration study" }
   - { id: clearing, resource: "https://github.com/trois-six/misterstation/blob/main/docs/research/mister-core-memory-clearing.md", title: "MiSTerStation: clearing the cores' memory under MiSTerStation (study, and the owner's decision of 2026-11-28)" }
   - { id: terminator, resource: ../sys/f2sdram_safe_terminator.sv, title: "The framework's f2sdram_safe_terminator (bursts completed on the port during a reset)" }
-  - { id: layers, resource: "https://github.com/trois-six/misterstation/blob/main/docs/research/mister-fpga-layered-composition.md", title: "MiSTerStation: a layered composition in the MiSTer's FPGA (stage B: the second port, the bilinear background)" }
+  - { id: layers, resource: "https://github.com/trois-six/misterstation/blob/main/docs/research/mister-fpga-layered-composition.md", title: "MiSTerStation: a layered composition in the MiSTer's FPGA (stage B: the second port, the bilinear background; stage C: the sprite layer; the Voodoo FPGA's inputs)" }
 ---
 
 # Compositor menu core design
@@ -101,8 +101,12 @@ at any mode up to the line memories' limits.
 |---|---|
 | `mst_compositor` | both sides: timing extraction, events and line-state exchange, descriptor read and status write, configuration, fetcher and DDR read master, blending chain, frame checksum |
 | `mst_rgb_layer` | UI pixel path: 4 source-line slots of 1024 x 64 bits, nearest sampling, pixel decoding, the UI's 8 bpp palette (latency 7) |
-| `mst_bg_layer` | background pixel path (1.5): 4 source-line slots of 1024 x 64 bits in even / odd word banks, two copies (top / bottom line), nearest or bilinear sampling of the four decoded neighbours, every channel (latency 15) |
+| `mst_bg_layer` | background pixel path (1.5): 4 source-line slots of 1024 x 64 bits in even / odd word banks, two copies (top / bottom line), the four neighbours to `mst_sampler` (latency 15) |
+| `mst_sampler` | (1.6) the four texels decoded and interpolated, every channel, nearest = bilinear without fractions; with the sprites' formats (ARGB4444, palettes) two clocks more (the palette's address registered on its own) |
 | `mst_bg_fetch` | the background's line fetcher on the second port (1.5): its own slots, line, vertical DDAs, read FIFO and pace |
+| `mst_spr_fetch` | (1.6) the sprite list, each line's spans, the row cache's tags, the rows' fetching on both ports with merged bursts, each line's readiness |
+| `mst_spr_layer` | (1.6) the sprites' pixel path: span table, span walker, row cache data (32 x 128 words, even / odd banks, two copies), `mst_sampler` (latency 17) |
+| `mst_spr_arb` | (1.6) a port's primary master and the sprite fetcher: the sprites with what the primary leaves, one pace for both, data routed by order |
 | `mst_ram2_arb` | the second port (`ram2`) shared by ALSA's reads (first, across the audio clock) and `mst_bg_fetch` (1.5) |
 | `mst_yuv_layer` | video pixel path: luma and chroma DDAs, three `mst_bilin_plane`, colour matrix (latency 15) |
 | `mst_bilin_plane` | one 8-bit plane: 4 source-line slots in even / odd word banks, two copies (top / bottom line), bilinear interpolation |
@@ -1068,3 +1072,310 @@ With the new `menu.rbf` (MD5 `4a82b906cb4a5e64852d95872bd344d6`) copied to
    instead of 0.2.
 6. `mstctl wipe`, `mstctl clear`, MiSTerStation restarted as found (the
    page lies in the cores' DDR3: the next load of the core clears it).
+
+
+# 15. Stage C: the sprite layer (ABI 1.6, 2026-12-01, not tested on the board)
+
+Stage C of MiSTerStation's layered composition study[^layers]: a sprite
+layer with scale, opacity and clip, several sprites a line, for the
+carousel's logos, the info bar, panel fades and Batocera's translate,
+scale and opacity storyboards. The study defines it as up to 64 sprites a
+frame and 8 a line, horizontally disjoint spans, bilinear, each with its
+own source row, opacity and clip; it asks C to read its sprites from
+whichever port has room and to favour 16-bit or palettized formats, and
+takes two inputs from the Voodoo FPGA study: a non-blocking texture cache
+in front of the bilinear sampler, and merging consecutive accesses into
+bursts. The ABI is in the [descriptor ABI](compositor-abi.md), "Sprite
+block".
+
+| What | Change |
+|---|---|
+| `rtl/mst/mst_sampler.sv` | new: the decode and bilinear stages taken out of `mst_bg_layer`, fed four raw texels a clock by the background's line slots or the sprites' row cache; with `SPR` the ARGB4444 and palettized formats (four palette copies, one read each, two clocks more) |
+| `rtl/mst/mst_bg_layer.sv` | its stages 7 - 15 are `mst_sampler` (without `SPR`): the same pixels, the same latency |
+| `rtl/mst/mst_spr_fetch.sv` | new: the sprite list, the check of each sprite, the lines' spans, the row cache's tags and its fetching on both ports with merged bursts, the lines' readiness |
+| `rtl/mst/mst_spr_layer.sv` | new: the span table, the span walker, the row cache's data, the sampler |
+| `rtl/mst/mst_spr_arb.sv` | new: on each port, the primary master first and the sprite fetcher with what it leaves, under one 853 MB/s cap |
+| `rtl/mst/mst_compositor.sv` | the sprite block read after the table, the fetcher started with the frame, a fourth blend (latency 36 clocks instead of 31), the sprite state in the line bundle, state bits 13 and 14, version 1.6 |
+| `rtl/mst/mst_bg_fetch.sv` | waits for the port's sprite debt before a line burst (`pace_ok`, always set without sprites) |
+| `model/` | the sprite block, the formats, the walker, the order; tests |
+| `sim/` | the scenarios below, sprite reads per port, merged bursts |
+| `tools/mstctl.c` | `mstctl sprites`, `mstctl carousel`; `verify` reads the sprite blocks and logos |
+| `tools/check-kept.sh` | the sprite fetcher's read requests and both ports' grants to it in the netlist |
+
+## Choices
+
+* **Spans at scanout (the study's option b), not a line renderer.** The
+  pixel side draws one span a pixel at the HDMI clock from a cache of
+  source rows, as the background does from its line slots: the sprites
+  cost no throughput, a line holds 8 spans whatever their width, and no
+  line buffer is written and read back. Overlapping sprites need no
+  second layer for the cases the census found (logos side by side, a
+  panel beside a list): a later span cuts the one before it, which is
+  defined, tested and reproduced by the model. A scanline renderer
+  (option d, exact z-order between any sprites) would need two pixels a
+  clock at the memory clock for a 1080p line of sprites, twice the
+  sampler's DSP blocks, and a line buffer cleared every line.
+* **ABI 1.6, not 2.0.** The sprite block hangs off two words of the
+  header that 1.5 reserves and writes as zero, so a 1.5 table has no
+  sprites and draws as before (every earlier scenario of the bench still
+  matches the model, which draws a table without sprites as 1.5 did),
+  and the core still accepts every 1.x table.
+  The block is a pointer, not more table: MiSTerStation double-buffers
+  it and flips it with the table's sequence lock, as it does the video's
+  pictures, and the table's read stays one 32-beat burst.
+* **Descriptors laid out as the RGB layers.** 64 bytes, the same fields
+  and offsets, `PAL` in two bits of `ctrl` that the layers reserve: one
+  packer for both in MiSTerStation, the same position rules (nearest or
+  bilinear, the clip by `offs_x` / `offs_y`).
+* **List order is z-order and x-order.** The walker needs each line's
+  spans by increasing `x`; a hardware sort of 64 sprites a line is avoided
+  by asking for the list sorted by `dst_x` (the subsequence of a line's
+  sprites is then sorted too). The first 8 sprites of a line in list order
+  are kept: MiSTerStation knows its sprites and orders them.
+* **Formats.** ARGB4444 (16 bits, 4-bit alpha) and 8-bit palettized
+  (straight or premultiplied entries, four palettes of 256 per frame) on
+  top of the layers' five. A palettized logo costs a quarter of its
+  ARGB8888 bandwidth with an 8-bit alpha; ARGB4444 half, for sprites
+  with many colours. Four palettes cover a carousel of five logos (the
+  centred one and its neighbours) and cost 16 M10K blocks (four copies,
+  one read each); more palettes would cost blocks D needs.
+* **The row cache is the "non-blocking texture cache".** 32 entries of
+  128 words (1 KiB), tagged by sprite and source row, filled by a fetcher
+  that runs up to 3 lines ahead of the display. The cache line is a
+  sprite's row because C has no rotation: every texel of a fetched row is
+  used by the line that needs it, and a row shared by several output
+  lines (upscaling, a bilinear bottom row that is the next line's top
+  row) is fetched once. It is non-blocking: a miss is fetched while the
+  fetcher goes on with the other rows; at the display, a span whose rows
+  are not there is left out of its line (the sampler gets `in = 0`),
+  never the line. D's affine engine needs tiles instead (a turned sprite
+  crosses rows); it can feed the same `mst_sampler` from a tile cache.
+  32 entries hold the 16 rows of a line of 8 bilinear spans twice: when
+  every line needs new rows for all its spans (a 3x vertical shrink),
+  the fetcher runs one line ahead, as the video does at its shrinks.
+* **Rows of at most 1 KiB** (with their first word's offset), so that a
+  cache entry is one row: 256 pixels of 32 bits, 512 of 16, 1,024 of 8.
+  A wider element is several sprites side by side, a wider logo a 16-bit
+  or palettized one. A sprite that does not fit is left out (state bit
+  14), not cut: the model then draws what the core draws.
+* **Burst merging in the fetcher.** Each port arbiter would only see one
+  master's commands; the fetcher sees the jobs. When a row's last burst
+  is shorter than 64 beats and the next queued row starts where it ends
+  (a sprite whose stride is its row length: consecutive rows of a
+  bilinear sprite, a shrunk sprite's rows), one burst carries both, the
+  beat where the destination changes in the burst's record (the field
+  section 14 foresaw). The bench counts the bursts that cross from one
+  sprite row into the next.
+* **Both ports, the spare only.** The sprite fetcher presents each burst
+  to the port that would take it now (ram2 first, where the page leaves
+  about 4.9 KB a 1080p line, then ram1, where the UI and a 720p video
+  leave about 3.7 KB). `mst_spr_arb` puts it on the port only when the
+  port's primary master presents nothing and the port's pacer (1.25
+  clocks a beat after every read burst) is 0, then holds that master as
+  long after the sprite burst: every burst on the port is followed by
+  1.25 clocks a beat without a line burst, so each port stays under
+  853 MB/s for both masters together. A request the primary master keeps
+  waiting is withdrawn (it was never on the port) and goes to the other
+  port: without that, a sprite burst offered to ram1 waited behind the
+  UI's fetch of a whole line while ram2 was idle, and the bench's 3x
+  vertical shrink lost 13 lines. Each port's data lands in a 256-word
+  FIFO, both drain into the cache at a word a clock.
+* **Without sprites nothing changes**: the arbiters pass the primary
+  masters through, their pacing gate stays open, the fetcher is idle, the
+  sprite blend gets transparent black (its output is its destination
+  exactly). Only the output's latency grows by 5 clocks, with the syncs.
+
+## Bandwidth
+
+Per 1080p60 output line (14.81 us), each port capped at 12,630 bytes:
+
+| Layer set | `ram1` | `ram2` | Left for sprites |
+|---|---|---|---|
+| 1:1 ARGB UI + XRGB8888 page | 7,680 B | 7,688 B | 4,950 + 4,942 B |
+| + full-screen 720p video | 8,960 B | 7,688 B | 3,670 + 4,942 B (about 8.6 KB, 580 MB/s) |
+
+The census's carousels need 7.7 to 23 KB a line of ARGB8888 sprites; in
+the palettized format a quarter: carbon's five logos about 3.1 KB, art-
+book-next's cards 4.4 KB, epicnoir's vertical logos 5.8 KB, all under
+the 8.6 KB left beside the page, the UI and a video; in ARGB4444 half.
+Measured in the bench (Verilator, the DDR3 clear running, random waits
+and latencies, both ports):
+
+| Scenario | Sprites | `ram1` | `ram2` |
+|---|---|---|---|
+| carousel: page, 720p video, UI, 5 logos (4 palettized, 1 ARGB4444) on a 250-line band | 29 MB/s (9 + 20) | 590 MB/s | 519 MB/s |
+| 8 ARGB4444 sprites on every line, 1,000 bytes a row each (8 KB a line), over the page and the UI | 519 MB/s (264 + 255) | 762 MB/s | 753 MB/s |
+
+No underrun in either; the second is about the most the two ports carry
+together (1,515 MB/s of 1,707). The renderer's slowdown at that load
+(step 0's 3.7 % per 100 MB/s, extrapolated) would be about 55 %: a load
+for a moving carousel, not a still screen.
+
+## Verification
+
+The model's tests (`make -C model test`): a table without sprites packs
+and draws as before 1.6; the descriptor's packing; bilinear sprites at
+whole pixels equal the nearest ones in all eight formats; ARGB4444 and
+palette decoding, premultiplied entries; the walker (ten sprites on a
+line, the first eight drawn; a span cutting another; equal starts); the
+order under the UI, and with `VIDEO_ABOVE_UI`; the rules (rows up to
+1,024 bytes with their offset, odd strides, palettes loaded, regions, the
+block's region, a count over 64).
+
+The bench (`make -C sim`), every pixel against the model, the status
+block, no underrun, under the DDR3 clear and the ALSA model, adds:
+
+* the carousel above (merged bursts counted);
+* 8 sprites a line over the page and the UI (8 KB a line);
+* every format, nearest and bilinear, swapped, odd bases and strides
+  (not multiples of 8), up and down scales, offsets off the source, ten
+  sprites on one band, overlapping and equal starts, and three sprites
+  left out (below the regions, a 1,200-byte row, an unloaded palette:
+  state bit 14);
+* the same with `VIDEO_ABOVE_UI` and the video over everything;
+* 8 bilinear sprites shrunk 3x vertically (16 new rows a line);
+* a block past the regions' end (state bit 13, no sprites).
+
+**All match the model with 0 mismatching pixels and no underrun**, and
+every earlier scenario still does (their tables have no sprites); ALSA's
+91,556 reads all return the ring's words, at most
+1.22 us after the request, as in 1.5 (its samples are 20.8 us apart).
+The carousel's first lines merged 93 bursts across two rows. A first
+version of the fetcher, which kept a sprite burst offered to `ram1`
+until the UI's fetching let it through, lost 13 lines of the 3x shrink
+(the cache must refill a whole line of rows in one line time there);
+withdrawing it to the free port fixed that. The whole bench takes about
+8 minutes. Under `just sim-stress` (both ports 40 % busy, 20 % gaps,
+latencies up to 200 clocks) every scenario passes too, the 8 KB a line
+of sprites included (757 + 759 MB/s), and ALSA's reads take at most
+3.17 us (2.24 us in 1.5: up to 382 beats of the background's and the
+sprites' bursts may now be ahead of one, against 20.8 us between
+samples).
+
+## Build
+
+Built with Quartus Prime Lite 17.0.2, `tools/build.sh`, fitter seed 1,
+4 processors (`QUARTUS_THREADS=4`), from the sources of commit `43b421d`,
+`menu.rbf` MD5 `8df1a9e9a9c45326ca04af5fe930fe71`, not tested on the
+board; against the ABI 1.5 build (section 6):
+
+| | Whole core | 1.5 | Compositor | `mst_spr_fetch` | `mst_spr_layer` (its sampler) | `mst_spr_arb` x2 |
+|---|---|---|---|---|---|---|
+| ALMs | 15,674 / 41,910 (37 %) | 11,866 (28 %) | 8,334 (4,551) | 2,463 | 947 (500) | 66 + 64 |
+| M10K blocks | 277 / 553 (50 %) | 184 (33 %) | 219 (124) | 12 | 78 (16) | 1 + 1 |
+| DSP blocks | 93 / 112 (83 %) | 75 (67 %) | 60 (42) | 2 | 12 (12) | 0 |
+| Registers | 28,295 | 20,798 | 16,748 (9,244) | 4,597 | 1,753 | 74 + 74 |
+
+The row cache's data is 52 M10K blocks (two copies of two banks of
+2,048 x 64 bits), the palettes 16, the span table 4, the list 4, the
+ports' data FIFOs 6. The background's `mst_sampler` (12 DSP, as its
+stages in 1.5) now holds the bilinear fraction's delay in 3 M10K blocks
+(a RAM-based shift register Quartus chose; `mst_bg_layer` 56 blocks
+against 53); an `AUTO_SHIFT_REGISTER_RECOGNITION OFF` on the sampler
+would give them back at the next build. `tools/check-kept.sh` passes.
+
+Timing, slow 1100 mV 100 C model, **all clocks met**, against 1.5:
+
+| Clock | 1.6 | 1.5 |
+|---|---|---|
+| HDMI, 148.5 MHz | +0.225 ns (the compositor's paths +0.227 ns) | +0.371 ns (compositor +1.011 ns) |
+| `clk_mem`, 133.33 MHz | +0.435 ns | +0.701 ns |
+| `CLK_VIDEO`, 100 MHz (the Template's `yc_out`) | +0.056 ns | +0.178 ns |
+| `clk_sys`, 100 MHz | +0.984 ns | +1.623 ns |
+| HPS clock | +1.561 ns | +1.819 ns |
+| worst hold, recovery, removal | +0.256, +3.083, +1.172 ns | +0.245, +3.471, +1.044 ns |
+| HDMI at 185.203 / 209.318 MHz (Main's modes 12, 13; not met in 1.5 either) | -1.108 / -1.730 ns | -0.962 / -1.584 ns |
+
+The first build of stage C (the commits before `43b421d`) missed
+`clk_mem` by 0.983 ns (the ports' acceptance and read-data ready
+through the fetcher's burst records, inferred as RAMs, into its
+counters; one read-data register shared by every line memory and the
+sprite block) and the HDMI clock by 0.483 ns (the texels' selection
+into the palette RAMs' address registers); `43b421d` pipelines them
+(the sprites' output at stage 17), and the bench passes again on it.
+At 148.5 MHz the compositor's worst paths are now its own (+0.227 ns),
+no longer `ascal`'s: the slack left for stage D is small, and D will
+need seeds swept and its paths pipelined from the start.
+
+## What MiSTerStation's side must do
+
+* Use the sprite layer only from version `0x00010006` (status `0x104`);
+  before, keep stage B's path (1.5 tables draw as they did).
+* Write the sprite block in the cores' DDR3 once the clear is done
+  (state bit 11), two of them (or more) used in turn: point the table's
+  `spr_list` at the new one under the sequence lock, reuse the old one
+  once `applied seq` has moved past the table that referenced it.
+* Render each promoted element (a carousel logo, the info bar, a
+  storyboard's element) once, at the largest scale it takes, over
+  transparent black, into its source: palettized (`FMT` 7, premultiplied
+  entries from the one-pass alpha) or ARGB4444 when 256 colours do not
+  do, rows of at most 1 KiB (8-byte aligned rows give the full 1,024
+  bytes), stride = row length rounded up to 8 bytes (consecutive rows then
+  merge into bursts). Elements wider than a row: several sprites side by
+  side.
+* Each frame: the sprites by increasing `dst_x`, at most 8 on any line
+  (more are left out, the first 8 in list order kept), each with its
+  scale (`step_x`, `step_y`), sub-pixel position and clip (`offs_x`,
+  `offs_y`, `dst_*`), `OPACITY` and `BILINEAR`. Overlapping sprites only
+  where the later one may cut the earlier one; otherwise draw them in
+  the UI layer.
+* The order: the sprite layer is right under the UI, over the video (or,
+  with `VIDEO_ABOVE_UI`, under the UI and the video).
+* Its port of the model (the ABI fixture of
+  `scripts/check-compositor-fixture.sh`): the sprite block's packing, the
+  new formats, the walker and the rules, for the software path that draws
+  the same frames on the official menu core and for its own tests.
+* Read state bits 13 and 14 in tests (a block or a sprite left out), and
+  the underrun counter (late spans).
+
+## What stays open for stage D (affine)
+
+* **Turned sprites**: an affine DDA per span (`u`, `v` from `x` with four
+  steps) instead of the per-row fetch, and a tile cache (8x8 tiles, 32 to
+  48 KB per active sprite) feeding the same `mst_sampler`; the row cache
+  of C does not serve rotations (each output line crosses many rows).
+* **DSP blocks**: C's sampler, its blend and the fetcher's multiplier
+  bring the core to 93 DSP blocks of 112 (83 %, 18 more than 1.5) and
+  277 M10K of 553 (50 %); D's affine DDAs and second
+  sampler need the blocks the study plans to take back from `ascal`'s
+  unused filters.
+* **Exact z-order between overlapping sprites** (a second sprite layer,
+  or a line renderer), not needed by the census's carousels.
+* **Sorting in hardware**: C asks for the list by increasing `dst_x`.
+* **More palettes or a palette per sprite**, if themes need more than
+  four at once.
+* **The SDRAM add-on** as a third source (stage E), for static sprites.
+
+## To test on the board
+
+With the new `menu.rbf` copied to
+`/media/fat/misterstation/misterstation-menu.rbf`, MiSTerStation as found
+(it writes 1.5 tables: nothing it shows may change), the tools of
+`make -C tools` on the board:
+
+1. **Nothing else broke**: `mstctl status` prints version `0x00010006`,
+   the frame counter running, 0 underruns, the clears done (section 13),
+   "sprites: block ok, none left out"; MiSTerStation's UI as before at
+   1920x1080 (stage A's page during a carousel slide included).
+2. **The sprites**: MiSTerStation stopped (`misterstation.sh --stop`),
+   Main's framebuffer at 1920x1080 ARGB, `mstctl sprites 255` then
+   `mstctl verify`: MATCH (the page, five logos over it, under Main's
+   framebuffer: the model's checksum); then `mstctl sprites 128` and
+   `verify` again. The webcam sees the five soft-edged ellipses of four
+   colours, the centred one larger and opaque, over the page's grid.
+3. **The carousel moving**: `mstctl carousel 60` (a move a second,
+   500 ms ease-out, the page's camera following): it prints 0 underrun
+   lines; the webcam sees the logos glide, grow and fade without
+   stepping, tearing or flicker. Again under `devmem_bw --force` (the CPU
+   loading the DDR3) and with MiSTerStation's video playing in the video
+   layer (the heaviest case: both ports carry sprites): underruns
+   counted.
+4. **Audio on the shared port**: the 440 Hz tone test of 2026-11-15 for
+   60 s under `mstctl carousel 60`: no drop. ALSA's reads now wait
+   behind the background's and the sprites' bursts (in the bench at most
+   1.22 us, 3.17 us under stress, against 20.8 us between samples).
+5. **The port priorities** (`0xFFC250AC`, `0xFFC250B0` - `0xFFC250BC`,
+   read only), as in section 14.
+6. `mstctl wipe`, `mstctl clear`, MiSTerStation restarted as found (the
+   page and the sprite blocks lie in the cores' DDR3: the next load of
+   the core clears them).

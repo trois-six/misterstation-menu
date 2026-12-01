@@ -1,27 +1,30 @@
 ---
 type: Reference
 title: Compositor descriptor ABI
-description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.5), the regions its layers must lie in, the status block the core writes back (with the memory clears' status), the two DDR ports it reads through, and the exact pixel formulas of every layer, the bilinear background's included."
-tags: [abi, compositor, descriptor, mister, fpga, video, yuv, bilinear]
+description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.6), the sprite block it points to (up to 64 sprites, 8 a line, with their palettes), the regions its layers must lie in, the status block the core writes back (with the memory clears' status), the two DDR ports it reads through, and the exact pixel formulas of every layer, the bilinear background's and the sprites' included."
+tags: [abi, compositor, descriptor, mister, fpga, video, yuv, bilinear, sprites]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-29T23:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-01T12:00:00Z }
 sources:
   - { id: rtl, resource: ../rtl/mst/mst_compositor.sv, title: "Compositor RTL (descriptor parsing, fetcher, blending)" }
   - { id: bg, resource: ../rtl/mst/mst_bg_layer.sv, title: "The background layer's pixel path, nearest or bilinear (1.5)" }
   - { id: ram2, resource: ../rtl/mst/mst_ram2_arb.sv, title: "The second DDR port, shared with ALSA (1.5)" }
+  - { id: spr, resource: ../rtl/mst/mst_spr_fetch.sv, title: "The sprite layer's memory side: list, spans, row cache, fetching on both ports (1.6)" }
+  - { id: sprl, resource: ../rtl/mst/mst_spr_layer.sv, title: "The sprite layer's pixel side: span walker, row cache data, sampler (1.6)" }
   - { id: clear, resource: ../rtl/mst/mst_ddr_clear.sv, title: "The DDR3 clear at the core's load" }
   - { id: model, resource: ../model/mst_ref.c, title: "Bit-exact reference model" }
   - { id: abi-h, resource: ../model/mst_abi.h, title: "ABI constants (C header)" }
   - { id: main, resource: "https://github.com/MiSTer-devel/Main_MiSTer/blob/7912f7693a2328ef5b53ac83be74d5c99b932a47/video.cpp", title: "Main_MiSTer video.cpp (FB_ADDR, video_fb_enable, fb_cmd)" }
 ---
 
-# Compositor descriptor ABI (version 1.5)
+# Compositor descriptor ABI (version 1.6)
 
-The menu core composes up to three layers into the HDMI picture, after
-the scaler: a background image, a video (planar YUV 4:2:0) and the UI
-(by default Main's Linux framebuffer). MiSTerStation describes them in a
-256-byte table in DDR, which the core reads once per frame, after the
-HDMI vertical sync; after each read the core writes a 40-byte status
+The menu core composes up to four layers into the HDMI picture, after
+the scaler: a background image, a video (planar YUV 4:2:0), sprites
+(1.6) and the UI (by default Main's Linux framebuffer). MiSTerStation
+describes them in a 256-byte table in DDR, which the core reads once per
+frame, after the HDMI vertical sync, with the sprite block the table
+points to; after each read the core writes a 40-byte status
 block[^rtl]. The constants are in
 `model/mst_abi.h`[^abi-h]; the formulas below are the reference model's
 (`model/mst_ref.c`), which the RTL matches bit for bit[^model].
@@ -105,7 +108,11 @@ that region.
   So the background no longer takes the UI's bandwidth: a full-width
   XRGB8888 background (7,680 bytes a line at 1080p) fits under a 1:1
   1080p UI and a video, which together would need about 18.4 KB a line
-  from one port (12.6 KB at most).
+  from one port (12.6 KB at most). From 1.6 the sprites read through both
+  ports, with what the UI and video (port 1) and the background (port 2)
+  leave: each sprite burst waits until the port's primary master presents
+  nothing and its pacing allows, and the primary master then waits as
+  long; the cap holds for both together[^spr].
 
 ## Table layout
 
@@ -119,8 +126,8 @@ that region.
 | 0x00C | `flags` | bit 0 `ENABLE`, bit 1 `VIDEO_ABOVE_UI` |
 | 0x010 | `bg_color` | `0x00RRGGBB`, under every layer |
 | 0x014 | `lfb_guard` | 0, or Main's framebuffer `width \| height << 16` |
-| 0x018 | reserved | |
-| 0x01C | reserved | |
+| 0x018 | `spr_list` | 1.6: physical address of the sprite block (8-byte aligned; bits 2:0 ignored); reserved (0) before |
+| 0x01C | `spr_ctrl` | 1.6: bits 6:0 the sprites (0 - 64, more taken as 64; 0: no sprite layer), bits 10:8 the palettes (0 - 4, more taken as 4); reserved (0) before |
 
 ### RGB layers: UI (0x020) and background (0x060), 64 bytes each
 
@@ -193,6 +200,87 @@ siting. For a centred scale of `sw` to `dw` (`mst_scale_centered`):
 `offs / 2 - 0x4000` (JPEG / MPEG-1, centred) horizontally,
 `offs / 2 - 0x4000` vertically.
 
+### Sprite block (1.6)
+
+At `spr_list`: 64 sprite descriptors of 64 bytes (4 KiB; the first
+`spr_count` are read), then at `spr_list + 0x1000` the palettes, 1 KiB
+each (256 little-endian `u32 0xAARRGGBB`). The core reads the
+descriptors and the palettes in the same vertical blank as the table,
+every frame: the block is part of the table's state. Write a new block
+elsewhere and point the table at it (double buffering), as for the
+layers' buffers; a block referenced by the `applied seq` must not
+change. The whole block, `0x1000 + spr_npal * 0x400` bytes, must lie in
+the regions (`0x21801000` - `0x3FFFFFFF`); otherwise there is no sprite
+layer that frame and state bit 13 is set.
+
+A sprite descriptor is laid out as an RGB layer (64 bytes)[^spr]:
+
+| Offset | Field | |
+|---|---|---|
+| +0x00 | `ctrl` | bit 0 `EN`; bits 6:4 `FMT`; bit 8 `SWAP_RB`; bit 9 `BILINEAR`; bits 11:10 `PAL` (palette 0 - 3, `FMT` 6 and 7); bits 23:16 `OPACITY` |
+| +0x04 | `base` | physical byte address of the source |
+| +0x08 | `stride` | bytes, bits 15:0 |
+| +0x0C | `src` | `width \| height << 16` |
+| +0x10 | `dst_pos` | `x \| y << 16` |
+| +0x14 | `dst_size` | `w \| h << 16` |
+| +0x18 | `step_x` | unsigned 16.16 |
+| +0x1C | `step_y` | |
+| +0x20 | `offs_x` | signed 16.16 |
+| +0x24 | `offs_y` | |
+| +0x28 | reserved | 24 bytes |
+
+`FMT`: 0 - 4 as the RGB layers (XRGB8888, ARGB8888, premultiplied
+ARGB8888, RGB565, ARGB1555), and
+
+* 5 ARGB4444: little-endian `u16 AAAARRRRGGGGBBBB`, straight alpha, a
+  4-bit `v` decoded as `v << 4 | v`;
+* 6 PAL8: an 8-bit index into palette `PAL`, its entries straight alpha;
+* 7 PAL8 premultiplied: the same, its entries premultiplied.
+
+`SWAP_RB` exchanges red and blue in every format, palette entries
+included. The 16-bit and 8-bit formats are the sprites' bandwidth: a
+480-pixel row is 480 bytes in PAL8, 960 in ARGB4444, 1,920 in ARGB8888
+(two sprites side by side: a row is at most 1 KiB, below).
+
+**Rules.**
+
+* A sprite is drawn when `EN` is set, its source has a size, it lies in
+  the regions (from `base` to the end of its last row, as a layer), its
+  rows fit the core's row cache (`width` x bytes per pixel, plus
+  `base & 7` when `stride` is a multiple of 8, else plus 7, at most
+  1,024 bytes: 256 pixels of 32 bits, 509 of 16, 1,017 of 8 in the worst
+  case; 256, 512 and 1,024 with 8-byte aligned rows), and, for `FMT` 6
+  and 7, its palette is loaded (`PAL < spr_npal`). An enabled sprite that
+  is not drawn sets state bit 14.
+* **Spans.** The spans of output line `y` are the first 8 drawn sprites,
+  in list order, whose rows `dst_y` - `dst_y + dst_h - 1` hold `y`; the
+  others are left out of that line. A walker goes along the line: at
+  pixel `x` it starts the next span when that span's `dst_x <= x` (one
+  span a pixel), which then draws its pixel `n` at `x + n`, from `x` until
+  `dst_x + dst_w`. A span that starts cuts the one before it, which does
+  not come back. **List the sprites by increasing `dst_x`**: each span
+  then starts at its `dst_x`; two spans starting at the same `x` make the
+  second start a pixel later (at its own pixel 0). Sprites of one line
+  that overlap need not be sorted otherwise: the later one in the list
+  covers the earlier one from its start to the earlier one's end. A
+  sprite cannot start left of or above the output: clip with `offs_x`,
+  `offs_y`, as a layer.
+* **Order.** The sprite layer lies right under the UI: background,
+  video, sprites, UI; with `VIDEO_ABOVE_UI` background, sprites, UI,
+  video.
+* **Late rows.** The core keeps the sprites' rows in a row cache and
+  fetches them ahead of the display. A span whose rows have not arrived
+  in time is left out of its line and counts as an underrun line, the
+  other spans and layers are drawn[^sprl].
+
+**Pixels.** A sprite's pixel `n` of line `y` takes the background's
+positions with `ax = offs_x + n * step_x`, `ay = offs_y + (y - dst_y) *
+step_y`, its source `width`, `height` and `stride`: nearest, or bilinear
+with `BILINEAR` (the four neighbours decoded, then each channel
+interpolated, alpha too); with whole-pixel positions the bilinear sprite
+is the nearest one, bit for bit. It is blended with the sprite's
+`OPACITY`, as premultiplied for `FMT` 2 and 7.
+
 ### Colour matrix (0x0E0), 32 bytes
 
 | Offset | Field |
@@ -219,11 +307,11 @@ Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
 | Offset | Field | |
 |---|---|---|
 | 0x100 | magic | `0x5354534D` ("MSTS") |
-| 0x104 | version | `0x00010005` (the core's ABI version) |
+| 0x104 | version | `0x00010006` (the core's ABI version) |
 | 0x108 | frame | frames since the core started |
 | 0x10C | applied seq | `seq` of the table in use |
-| 0x110 | state | bit 0 table in use, 1 Main shows the framebuffer, 2 `LFB_EN`, 3 last read torn, 4 guard mismatch, 5 bad magic or version, 6 `ENABLE` clear, 7 noise background, 8 UI layer outside the regions, 9 background layer outside the regions, 10 video plane outside the regions (bits 8 - 10: 1.2), 11 the DDR3 from `0x24000000` to `0x3FFFFFFF` cleared since the core's load, 12 the SDRAM add-on's first 32 MiB cleared since the core's last reset (bits 11 - 12: 1.3) |
-| 0x114 | underruns | output lines shown before the data of one of their layers had arrived (that layer is left out of the line, the others are drawn) |
+| 0x110 | state | bit 0 table in use, 1 Main shows the framebuffer, 2 `LFB_EN`, 3 last read torn, 4 guard mismatch, 5 bad magic or version, 6 `ENABLE` clear, 7 noise background, 8 UI layer outside the regions, 9 background layer outside the regions, 10 video plane outside the regions (bits 8 - 10: 1.2), 11 the DDR3 from `0x24000000` to `0x3FFFFFFF` cleared since the core's load, 12 the SDRAM add-on's first 32 MiB cleared since the core's last reset (bits 11 - 12: 1.3), 13 the sprite block outside the regions (no sprites), 14 a sprite left out (outside the regions, rows too long, palette not loaded) (bits 13 - 14: 1.6) |
+| 0x114 | underruns | output lines shown before the data of one of their layers had arrived (that layer is left out of the line, the others are drawn; 1.6: a sprite span whose rows were late, or a line whose spans were not prepared in time) |
 | 0x118 | output size | the HDMI mode's active `W \| H << 16`, as measured |
 | 0x11C | Main's framebuffer size | `width \| height << 16` |
 | 0x120 | checksum | of the last composed frame (before the OSD): the CRC-32 of zlib / IEEE 802.3 (reflected, polynomial `0xEDB88320`, initial value and result inverted) of its active pixels in raster order as the bytes R, G, B, i.e. zlib's `crc32(0, frame, W * H * 3)` of the frame as packed RGB24 (`mst_frame_checksum`) |
@@ -251,9 +339,11 @@ pages, drawn ahead there. A table that kept to the 1.2 regions is shown
 as by 1.3. 1.5 reads the background layer through a second port
 (`ram2`, shared with ALSA) and adds `BILINEAR` to its `ctrl` (bit 9,
 reserved and written as zero before): a table of 1.4 or earlier is shown
-as by 1.4, with more bandwidth left for the UI and the video. The
-table's layout is unchanged, and the core accepts any table of major
-version 1.
+as by 1.4, with more bandwidth left for the UI and the video. 1.6 adds
+the sprite layer: `spr_list` and `spr_ctrl` at 0x018 and 0x01C,
+reserved and written as zero before, so a table of 1.5 or earlier has no
+sprites and is shown as by 1.5; state bits 13 and 14. The table's layout
+is unchanged, and the core accepts any table of major version 1.
 
 ## Pixel formulas
 
@@ -262,7 +352,8 @@ All integer; `>>` is an arithmetic shift (floor).
 **Order**, bottom to top: `bg_color` (or, without a table and with
 Main's framebuffer off, the scaler's picture of the menu's noise),
 background layer,
-video, UI (`VIDEO_ABOVE_UI` swaps the last two).
+video, sprites (1.6), UI (`VIDEO_ABOVE_UI`: background, sprites, UI,
+video).
 
 **Positions.** For a layer, output pixel `(x, y)` inside its destination
 rectangle has `n = x - dst_x`, `m = y - dst_y`,
@@ -294,10 +385,11 @@ G, B likewise
 ```
 
 **Pixel decoding:** 5-bit `v` becomes `v << 3 | v >> 2`, 6-bit
-`v << 2 | v >> 4`; XRGB8888 and RGB565 have alpha 255, ARGB1555 255 or 0.
-The video's alpha is 255.
+`v << 2 | v >> 4`, 4-bit (ARGB4444 sprites) `v << 4 | v`; XRGB8888 and
+RGB565 have alpha 255, ARGB1555 255 or 0. The video's alpha is 255. The
+RGB layers decode `FMT` 5 - 7 as 0 (transparent black), as before 1.6.
 
-**Bilinear background** (1.5): the four source pixels `(i0, j0)`,
+**Bilinear background** (1.5) and **bilinear sprites** (1.6): the four source pixels `(i0, j0)`,
 `(i1, j0)`, `(i0, j1)`, `(i1, j1)` are decoded first (R, G, B, A), then
 each of the four channels is the bilinear sample above with `A`, `B`,
 `C`, `D` the channel of those pixels in that order. With `fx = fy = 0`
@@ -321,6 +413,8 @@ out   = min(255, (s * ws + d * wd + 128) >> 8)
 [^rtl]: Compositor RTL
 [^bg]: The background layer's pixel path
 [^ram2]: The second DDR port, shared with ALSA
+[^spr]: The sprite layer's memory side
+[^sprl]: The sprite layer's pixel side
 [^clear]: The DDR3 clear at the core's load
 [^model]: Bit-exact reference model
 [^abi-h]: ABI constants

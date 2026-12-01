@@ -14,6 +14,9 @@ with the official core), but its background generator is replaced by a
   RGB and scaled bilinearly into any rectangle;
 * an optional background image layer (nearest or bilinear, on a DDR
   port of its own) and a background colour;
+* a sprite layer: up to 64 sprites a frame and 8 a line, each scaled
+  (nearest or bilinear) with its opacity, in 16-bit or palettized formats
+  too, read through whichever DDR port has room;
 * an opacity per layer, all described by a small table in DDR that
   MiSTerStation writes and the core reads once per frame.
 
@@ -56,6 +59,11 @@ layers are read from DDR by the core itself.
   and a video, and its bilinear sampling (sub-pixel camera positions);
   bit-exact with the model in the simulations, **not tested on the
   board yet** (design notes, section 14).
+* Stage C (ABI 1.6, 2026-12-01): the sprite layer, the bilinear sampler
+  shared by the background and the sprites' row cache, the sprites read
+  through both ports with the bandwidth their primary masters leave,
+  merged bursts; bit-exact with the model in the simulations, **not
+  tested on the board yet** (design notes, section 15).
 
 See [docs/](docs/index.md): the [descriptor ABI](docs/compositor-abi.md)
 and the [design notes](docs/design.md).
@@ -71,7 +79,7 @@ and the [design notes](docs/design.md).
 | `sim/` | Verilator testbench comparing the RTL with the model (under the DDR3 clear), the DDR arbiter bench, the memory clears' benches (DDR3, SDRAM probe and clear), the scaler's DDR load bench (GHDL) |
 | `.github/workflows/upstream.yml`, `tools/upstream-sync.sh` | weekly check for a new Menu_MiSTer release: an issue, and a pull request when it merges cleanly ([docs/upstream.md](docs/upstream.md)) |
 | `justfile`, `.github/workflows/ci.yml`, `scripts/check-docs.py` | the checks (`just ci`: model, lint, testbenches, tools, documentation), run on pull requests, and the release of a core compiled on the PC ([docs/ci.md](docs/ci.md)) |
-| `tools/` | board tools: `mstctl` (test layers, status, check of the composed frame against the model), `devmem_bw` (DDR copy bandwidth); `make -C tools`. `build.sh` (Quartus build and timing summary), `sta-hdmi.tcl` (HDMI timing at Main's mode clocks) |
+| `tools/` | board tools: `mstctl` (test layers, a camera page, a carousel of sprites, status, check of the composed frame against the model), `devmem_bw` (DDR copy bandwidth); `make -C tools`. `build.sh` (Quartus build and timing summary), `sta-hdmi.tcl` (HDMI timing at Main's mode clocks) |
 
 ## Building
 

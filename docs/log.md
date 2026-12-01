@@ -1,6 +1,8 @@
 # Directory Update Log
 
 ## 2026-12-01
+* **Update**: [Compositor menu core design](design.md): stage C, the sprite layer (ABI 1.6, section 15): the choices (spans at scanout, the row cache as the non-blocking texture cache, the sampler shared with the background, burst merging in the fetcher, both ports' spare under one cap, 16-bit and palettized formats), the bandwidth, the bench's scenarios, the build against 1.5, what MiSTerStation must do, what stays for stage D, the board test; the new modules in section 4.
+* **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.6: the sprite block (`spr_list`, `spr_ctrl` at 0x018 and 0x01C), the sprite descriptor, ARGB4444 and palettized formats, the spans and walker rules, the order under the UI, state bits 13 and 14.
 * **Update**: [Compositor menu core design](design.md): the ABI 1.5 bitstream (seed 1, 4 processors), its resources and timing against 1.4, all clocks met; what stage B leaves for stage C's sprite layer (section 14).
 
 ## 2026-11-29
