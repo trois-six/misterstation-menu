@@ -30,6 +30,9 @@ if [ -n "${QUARTUS_THREADS:-}" ]; then
 fi
 
 "${bin}quartus_sh" --flow compile menu
+# back to menu.qsf as committed before the analysis: quartus_sta 17.0.2
+# crashes at its exit (segment violation) with NUM_PARALLEL_PROCESSORS 4
+cp "$qsf" menu.qsf
 "${bin}quartus_sta" -t tools/sta-hdmi.tcl | grep '^HDMI clock' > output_files/hdmi.txt
 
 {
