@@ -26,8 +26,9 @@
 //   out = (ht * 256 + (hb - ht) * fy + 32768) >> 16
 //
 // fx = fy = 0 gives A exactly (nearest). Latency from the texels' stage
-// (the layers' stage 6): 9 clocks (out at stage 15), 10 with SPR (the
-// palette read takes a clock; out at stage 16). 0 when in = 0.
+// (the layers' stage 6): 9 clocks (out at stage 15), 11 with SPR (the
+// palette's address is registered on its own, then read: out at stage 17).
+// 0 when in = 0.
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
@@ -130,35 +131,52 @@ wire  [7:0] fxd, fyd;
 wire        ind;
 
 generate if(SPR) begin : palette
-	// four copies, one read each; the index's low bit picks the entry
-	wire [63:0] qa, qb, qc, qd;
-	mst_ram #(.AW(9), .DW(64)) pal_a(.wclk(wclk), .rclk(clk), .we(pwe), .waddr(pwaddr), .wdata(pwdata), .raddr({pal, ta[7:1]}), .q(qa));
-	mst_ram #(.AW(9), .DW(64)) pal_b(.wclk(wclk), .rclk(clk), .we(pwe), .waddr(pwaddr), .wdata(pwdata), .raddr({pal, tb[7:1]}), .q(qb));
-	mst_ram #(.AW(9), .DW(64)) pal_c(.wclk(wclk), .rclk(clk), .we(pwe), .waddr(pwaddr), .wdata(pwdata), .raddr({pal, tc[7:1]}), .q(qc));
-	mst_ram #(.AW(9), .DW(64)) pal_d(.wclk(wclk), .rclk(clk), .we(pwe), .waddr(pwaddr), .wdata(pwdata), .raddr({pal, td[7:1]}), .q(qd));
-
+	// stage 7: the palette addresses, registered (the RAMs' own address
+	// registers, so that the texels' selection does not end in them)
+	(* preserve *) reg [8:0] aa7, ab7, ac7, ad7;
 	reg  [3:0] lsb7;
 	reg        pal7, sw7;
 	always @(posedge clk) begin
+		aa7  <= {pal, ta[7:1]};
+		ab7  <= {pal, tb[7:1]};
+		ac7  <= {pal, tc[7:1]};
+		ad7  <= {pal, td[7:1]};
 		lsb7 <= {td[0], tc[0], tb[0], ta[0]};
 		pal7 <= fmt[2] & fmt[1];
 		sw7  <= swap;
 	end
 
-	// stage 8: the palette's entries, or the other formats a clock later
+	// four copies, one read each; the index's low bit picks the entry
+	wire [63:0] qa, qb, qc, qd;
+	mst_ram #(.AW(9), .DW(64)) pal_a(.wclk(wclk), .rclk(clk), .we(pwe), .waddr(pwaddr), .wdata(pwdata), .raddr(aa7), .q(qa));
+	mst_ram #(.AW(9), .DW(64)) pal_b(.wclk(wclk), .rclk(clk), .we(pwe), .waddr(pwaddr), .wdata(pwdata), .raddr(ab7), .q(qb));
+	mst_ram #(.AW(9), .DW(64)) pal_c(.wclk(wclk), .rclk(clk), .we(pwe), .waddr(pwaddr), .wdata(pwdata), .raddr(ac7), .q(qc));
+	mst_ram #(.AW(9), .DW(64)) pal_d(.wclk(wclk), .rclk(clk), .we(pwe), .waddr(pwaddr), .wdata(pwdata), .raddr(ad7), .q(qd));
+
+	// stage 8: the entries' words read; the rest waits
 	reg [31:0] da8, db8, dc8, dd8;
 	reg  [7:0] fx8, fy8;
-	reg        in8;
+	reg  [3:0] lsb8;
+	reg        pal8, sw8, in8;
 	always @(posedge clk) begin
-		da8 <= pal7 ? entry(lsb7[0] ? qa[63:32] : qa[31:0], sw7) : da7;
-		db8 <= pal7 ? entry(lsb7[1] ? qb[63:32] : qb[31:0], sw7) : db7;
-		dc8 <= pal7 ? entry(lsb7[2] ? qc[63:32] : qc[31:0], sw7) : dc7;
-		dd8 <= pal7 ? entry(lsb7[3] ? qd[63:32] : qd[31:0], sw7) : dd7;
-		fx8 <= fx7;
-		fy8 <= fy7;
-		in8 <= in7;
+		{da8, db8, dc8, dd8} <= {da7, db7, dc7, dd7};
+		{fx8, fy8, lsb8, pal8, sw8, in8} <= {fx7, fy7, lsb7, pal7, sw7, in7};
 	end
-	assign {da, db, dc, dd, fxd, fyd, ind} = {da8, db8, dc8, dd8, fx8, fy8, in8};
+
+	// stage 9: the palette's entries, or the other formats two clocks later
+	reg [31:0] da9, db9, dc9, dd9;
+	reg  [7:0] fx9, fy9;
+	reg        in9;
+	always @(posedge clk) begin
+		da9 <= pal8 ? entry(lsb8[0] ? qa[63:32] : qa[31:0], sw8) : da8;
+		db9 <= pal8 ? entry(lsb8[1] ? qb[63:32] : qb[31:0], sw8) : db8;
+		dc9 <= pal8 ? entry(lsb8[2] ? qc[63:32] : qc[31:0], sw8) : dc8;
+		dd9 <= pal8 ? entry(lsb8[3] ? qd[63:32] : qd[31:0], sw8) : dd8;
+		fx9 <= fx8;
+		fy9 <= fy8;
+		in9 <= in8;
+	end
+	assign {da, db, dc, dd, fxd, fyd, ind} = {da9, db9, dc9, dd9, fx9, fy9, in9};
 end
 else begin : no_palette
 	assign {da, db, dc, dd, fxd, fyd, ind} = {da7, db7, dc7, dd7, fx7, fy7, in7};
@@ -166,7 +184,7 @@ end
 endgenerate
 
 // six stages of bilinear arithmetic, per channel (c = 0 b, 1 g, 2 r, 3 a)
-// (stages 8 - 13 without SPR, 9 - 14 with)
+// (stages 8 - 13 without SPR, 10 - 15 with)
 reg signed  [8:0] dt1[0:3], db1[0:3];
 reg         [7:0] at1[0:3], ab1[0:3], fx1;
 reg         [7:0] fy1, fy2, fy3, fy4;

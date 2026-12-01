@@ -35,7 +35,7 @@
 // landed (its bit of the line's mask clear) draws nothing (in = 0): the
 // cache never stalls the line, a late sprite is left out of it.
 //
-// Output, 16 clocks after the pixel's stage 0: {a, r, g, b}, the span's
+// Output, 17 clocks after the pixel's stage 0: {a, r, g, b}, the span's
 // opacity and whether it is premultiplied (formats 2 and 7); all 0 outside
 // the spans.
 //
@@ -73,7 +73,7 @@ module mst_spr_layer
 	input             act,          // stage 0 is an active pixel (de0)
 	input      [11:0] hc_n,         // position of the next pixel
 
-	// stage 16
+	// stage 17
 	output      [7:0] o_r,
 	output      [7:0] o_g,
 	output      [7:0] o_b,
@@ -359,7 +359,7 @@ always @(posedge clk) begin
 	in6 <= in5;
 end
 
-// stages 7 - 16: decoded and interpolated
+// stages 7 - 17: decoded and interpolated
 mst_sampler #(.SPR(1)) sampler
 (
 	.clk(clk),
@@ -370,13 +370,13 @@ mst_sampler #(.SPR(1)) sampler
 );
 
 // the opacity and the premultiplied flag beside the sampler (stage 7 -
-// 16); 0 outside the spans
-(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [8:0] opd[0:8];
+// 17); 0 outside the spans
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [8:0] opd[0:9];
 always @(posedge clk) begin : opdelay
 	integer i;
 	opd[0] <= in6 ? {p_fmt(px6) == 3'd2 || p_fmt(px6) == 3'd7, p_op(px6)} : 9'd0;
-	for(i = 1; i < 9; i = i + 1) opd[i] <= opd[i-1];
-	{o_pm, o_op} <= opd[8];
+	for(i = 1; i < 10; i = i + 1) opd[i] <= opd[i-1];
+	{o_pm, o_op} <= opd[9];
 end
 
 endmodule

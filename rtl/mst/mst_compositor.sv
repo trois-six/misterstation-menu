@@ -334,7 +334,7 @@ endfunction
 
 reg         desc_we = 0;
 reg   [4:0] desc_wa;
-reg  [63:0] desc_wd;
+(* preserve *) reg [63:0] desc_wd;   // the table's read data, not merged with wr_data (the line memories' load)
 reg   [4:0] desc_ra;
 wire [63:0] desc_q;
 
@@ -480,9 +480,11 @@ reg  [6:0] pal_wa;
 reg [47:0] pal_wd;
 reg        pal_i;
 
-// sprite list and palette writes (1.6)
+// sprite list and palette writes (1.6), with their own copy of the read
+// data (the line memories' wr_data has enough loads)
 reg        sl_we = 0, sp_we = 0;
 reg  [8:0] sl_wa = 0;
+(* preserve *) reg [63:0] sl_wd = 0;
 
 // line memory writes
 reg        wr_en = 0;
@@ -808,6 +810,7 @@ always @(posedge clk) begin : ctl
 	wr_data <= ddr_dout;
 	desc_wd <= ddr_dout;
 	pal_wd  <= {ddr_dout[55:32], ddr_dout[23:0]};   // two 0x00RRGGBB palette entries
+	sl_wd   <= ddr_dout;
 	seq_we  <= 0;
 	if(seq_we) seq2 <= desc_wd[31:0];
 	if(m_dout_ready) begin
@@ -1180,7 +1183,7 @@ always @(posedge clk) begin : ctl
 
 		// landed: the fetcher checks the sprites
 		S_SWAIT:
-			if(!ff_n && !push && !sl_we && !sp_we) begin
+			if(!ff_n && !sl_we && !sp_we) begin
 				spr_parse <= 1;
 				sk_wait   <= 2'd3;
 				st        <= S_SPARSE;
@@ -1646,7 +1649,7 @@ wire  [63:0] spr_wd;
 mst_spr_fetch #(.INFLIGHT(INFLIGHT)) spr_fetch
 (
 	.clk(clk),
-	.lw_en(sl_we), .lw_addr(sl_wa), .lw_data(wr_data),
+	.lw_en(sl_we), .lw_addr(sl_wa), .lw_data(sl_wd),
 	.count(cs_cnt), .npal(cs_npal), .H(H_cfg),
 	.parse(spr_parse), .parse_busy(spr_pbusy), .rej(spr_rej),
 	.start(st == S_APPLY), .abort(fr_pend), .idle(spr_idle),
@@ -1668,7 +1671,7 @@ mst_spr_layer layer_spr
 	.clk(clk_px), .wclk(clk),
 	.we(spr_we), .waddr(spr_wa), .wdata(spr_wd),
 	.swe(spr_swe), .swaddr(spr_swa), .swdata(spr_swd),
-	.pwe(sp_we), .pwaddr(sl_wa), .pwdata(wr_data),
+	.pwe(sp_we), .pwaddr(sl_wa), .pwdata(sl_wd),
 	.ld_go(ld_go), .ld_slot(p_line[1:0]), .ld_n(b_sn), .ld_mask(b_sm),
 	.lstart(i_de && !de0), .line_en(p_line == yl && p_sok), .act(de0), .hc_n(hc_n),
 	.o_r(sp_r), .o_g(sp_g), .o_b(sp_b), .o_a(sp_a), .o_op(sp_op), .o_pm(sp_pm)
@@ -1710,7 +1713,7 @@ mst_yuv_layer layer_v
 ////////////////////////////  blending  ////////////////////////////
 
 // align: the UI comes out at stage 7, the background and the video at
-// stage 15, the sprites at stage 16 (1.6), ascal's pixel is at stage 0;
+// stage 15, the sprites at stage 17 (1.6), ascal's pixel is at stage 0;
 // blending starts at stage 15 (5 stages per blend):
 //   15 - 20 background over the base
 //   20 - 25 video, or with VIDEO_ABOVE_UI the sprites
@@ -1720,7 +1723,7 @@ mst_yuv_layer layer_v
 // would start the blends' paths)
 (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [31:0] ui_d[0:22];  // ui_d[i] = stage 8 + i
 (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [24:0] v_d[0:14];   // v_d[i]  = stage 16 + i
-(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [40:0] s_d[0:8];    // s_d[i]  = stage 17 + i
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [40:0] s_d[0:7];    // s_d[i]  = stage 18 + i
 (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [23:0] rgb_d[0:14]; // rgb_d[i] = stage 1 + i
 
 always @(posedge clk_px) begin : align
@@ -1730,7 +1733,7 @@ always @(posedge clk_px) begin : align
 	v_d[0] <= {v_in, v_r, v_g, v_b};
 	for(i = 1; i < 15; i = i + 1) v_d[i] <= v_d[i-1];
 	s_d[0] <= {sp_pm, sp_op, sp_a, sp_r, sp_g, sp_b};
-	for(i = 1; i < 9; i = i + 1) s_d[i] <= s_d[i-1];
+	for(i = 1; i < 8; i = i + 1) s_d[i] <= s_d[i-1];
 	rgb_d[0] <= rgb0;
 	for(i = 1; i < 15; i = i + 1) rgb_d[i] <= rgb_d[i-1];
 end
@@ -1751,7 +1754,7 @@ mst_blend blend_bg
 
 // stage 20: the video, or the sprites
 wire [24:0] v20  = v_d[4];
-wire [40:0] s20  = s_d[3];
+wire [40:0] s20  = s_d[2];
 wire [31:0] x20  = cf_vabove ? s20[31:0] : {{8{v20[24]}}, v20[23:0]};
 wire  [7:0] x20_op = cf_vabove ? s20[39:32] : cv_op;
 wire        x20_pm = cf_vabove && s20[40];
@@ -1768,7 +1771,7 @@ mst_blend blend_x
 
 // stage 25: the sprites, or the UI
 wire [31:0] ui25 = ui_d[17];
-wire [40:0] s25  = s_d[8];
+wire [40:0] s25  = s_d[7];
 wire [31:0] y25  = cf_vabove ? ui25 : s25[31:0];
 wire  [7:0] y25_op = cf_vabove ? cl_op[0] : s25[39:32];
 wire        y25_pm = cf_vabove ? cl_fmt[0] == 3'd2 : s25[40];

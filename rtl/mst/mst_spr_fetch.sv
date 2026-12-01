@@ -278,9 +278,9 @@ reg  [9:0] rec_e[0:31];      // {line[1:0], span}: {bottom entry, top entry}
 
 ////////////////////////////  the job queue  ////////////////////////////
 
-reg  [4:0] jq_e[0:15];
-reg [28:0] jq_a[0:15];
-reg  [7:0] jq_l[0:15];       // words, 1 - 128
+(* ramstyle = "logic" *) reg  [4:0] jq_e[0:15];
+(* ramstyle = "logic" *) reg [28:0] jq_a[0:15];
+(* ramstyle = "logic" *) reg  [7:0] jq_l[0:15];       // words, 1 - 128
 reg  [3:0] jq_w = 0, jq_r = 0;
 reg  [4:0] jq_n = 0;
 wire       jq_full = jq_n >= 5'd15;
@@ -334,9 +334,9 @@ wire [15:0] w1_stride = w1[15:0];
 
 ////////////////////////////  issue  ////////////////////////////
 
-localparam IS_LOAD = 2'd0, IS_SET = 2'd1, IS_DEC = 2'd2, IS_ACC = 2'd3;
+localparam IS_LOAD = 3'd0, IS_SET = 3'd1, IS_DEC = 3'd2, IS_ACC = 3'd3, IS_UPD = 3'd4;
 
-reg  [1:0] is = IS_LOAD;
+reg  [2:0] is = IS_LOAD;
 reg        hc = 0;                 // a current job
 reg  [4:0] ce = 0;
 reg [28:0] ca = 0;
@@ -350,10 +350,18 @@ reg        wt = 0;                 // a clock after presenting: granted?
 reg        mgl = 0;                // mg and nb of the burst presented
 reg  [7:0] nbl = 0;
 
-// per port: bursts in flight {eA, wA, nA, eB, nB}, and the data FIFO
-reg  [4:0] f1_ea[0:7], f2_ea[0:7], f1_eb[0:7], f2_eb[0:7];
-reg  [6:0] f1_wa[0:7], f2_wa[0:7];
-reg  [7:0] f1_na[0:7], f2_na[0:7], f1_nb[0:7], f2_nb[0:7];
+// per port: bursts in flight {eA, wA, nA, eB, nB} (registers: their head
+// is read in the clock a beat lands), and the data FIFO
+(* ramstyle = "logic" *) reg [4:0] f1_ea[0:7];
+(* ramstyle = "logic" *) reg [4:0] f2_ea[0:7];
+(* ramstyle = "logic" *) reg [4:0] f1_eb[0:7];
+(* ramstyle = "logic" *) reg [4:0] f2_eb[0:7];
+(* ramstyle = "logic" *) reg [6:0] f1_wa[0:7];
+(* ramstyle = "logic" *) reg [6:0] f2_wa[0:7];
+(* ramstyle = "logic" *) reg [7:0] f1_na[0:7];
+(* ramstyle = "logic" *) reg [7:0] f2_na[0:7];
+(* ramstyle = "logic" *) reg [7:0] f1_nb[0:7];
+(* ramstyle = "logic" *) reg [7:0] f2_nb[0:7];
 reg  [2:0] f1_w = 0, f1_r = 0, f2_w = 0, f2_r = 0;
 reg  [3:0] f1_n = 0, f2_n = 0;
 reg  [7:0] c1 = 0, c2 = 0;         // beats of the head burst already landed
@@ -376,6 +384,16 @@ mst_ram #(.AW(8), .DW(DW)) dfifo1(.wclk(clk), .rclk(clk), .we(dw1), .waddr(wp1),
 mst_ram #(.AW(8), .DW(DW)) dfifo2(.wclk(clk), .rclk(clk), .we(dw2), .waddr(wp2), .wdata(dd2), .raddr(ra2), .q(dq2));
 
 reg  [1:0] dv1 = 0, dv2 = 0;       // a pop of port 1 / 2, one and two clocks ago
+
+// each port's read data, registered as it comes from the port
+reg        r1v = 0, r2v = 0;
+reg [63:0] r1d = 0, r2d = 0;
+always @(posedge clk) begin
+	r1v <= p1_dout_ready;
+	r2v <= p2_dout_ready;
+	r1d <= p1_dout;
+	r2d <= p2_dout;
+end
 reg        rr = 0;
 
 // arrival: the beat's destination from its burst's record
@@ -400,8 +418,8 @@ endfunction
 wire last1 = (c1 + 1'd1 == f1_na[f1_r] + f1_nb[f1_r]);
 wire last2 = (c2 + 1'd1 == f2_na[f2_r] + f2_nb[f2_r]);
 
-assign idle = (sc == SC_STOP) && !rd1_r && !rd2_r && !f1_n && !f2_n && !dn1 && !dn2 && !dv1 && !dv2 &&
-              !dw1 && !dw2;
+assign idle = (sc == SC_STOP) && !rd1_r && !rd2_r && is != IS_UPD && !f1_n && !f2_n && !r1v && !r2v &&
+              !dn1 && !dn2 && !dv1 && !dv2 && !dw1 && !dw2;
 
 ////////////////////////////  control  ////////////////////////////
 
@@ -671,10 +689,24 @@ always @(posedge clk) begin : ctl
 				end
 				is <= IS_ACC;
 			end
-		default: // IS_ACC: the burst accepted
+		IS_ACC:
 			if(acc1 || acc2) begin
+				// accepted: the request ends now, the books a clock later
 				rd1_r <= 0;
 				rd2_r <= 0;
+				is    <= IS_UPD;
+			end
+			// not granted a clock after it was presented (the port's
+			// primary master went first): withdrawn, the ports picked again
+			else if(!wt) wt <= 1;
+			else if(!(pport ? p2_gnt : p1_gnt)) begin
+				rd1_r <= 0;
+				rd2_r <= 0;
+				is    <= IS_DEC;
+			end
+
+		default: // IS_UPD: the burst accepted last clock
+			begin
 				inc_av = 1;
 				inc_a  = ce;
 				if(pport) begin
@@ -716,28 +748,20 @@ always @(posedge clk) begin : ctl
 					else is <= IS_SET;
 				end
 			end
-			// not granted a clock after it was presented (the port's
-			// primary master went first): withdrawn, the ports picked again
-			else if(!wt) wt <= 1;
-			else if(!(pport ? p2_gnt : p1_gnt)) begin
-				rd1_r <= 0;
-				rd2_r <= 0;
-				is    <= IS_DEC;
-			end
 	endcase
 
 	//////// landing: each port's beats into its FIFO, with their destination
 	dw1 <= 0;
 	dw2 <= 0;
-	if(p1_dout_ready) begin
+	if(r1v) begin
 		dw1 <= 1;
-		dd1 <= land(p1_dout, f1_ea[f1_r], f1_wa[f1_r], f1_na[f1_r], f1_eb[f1_r], f1_nb[f1_r], c1);
+		dd1 <= land(r1d, f1_ea[f1_r], f1_wa[f1_r], f1_na[f1_r], f1_eb[f1_r], f1_nb[f1_r], c1);
 		if(last1) begin c1 <= 0; f1_r <= f1_r + 1'd1; end
 		else c1 <= c1 + 1'd1;
 	end
-	if(p2_dout_ready) begin
+	if(r2v) begin
 		dw2 <= 1;
-		dd2 <= land(p2_dout, f2_ea[f2_r], f2_wa[f2_r], f2_na[f2_r], f2_eb[f2_r], f2_nb[f2_r], c2);
+		dd2 <= land(r2d, f2_ea[f2_r], f2_wa[f2_r], f2_na[f2_r], f2_eb[f2_r], f2_nb[f2_r], c2);
 		if(last2) begin c2 <= 0; f2_r <= f2_r + 1'd1; end
 		else c2 <= c2 + 1'd1;
 	end
@@ -770,10 +794,10 @@ always @(posedge clk) begin : ctl
 
 	dn1 <= dn1 + (dw1 ? 9'd1 : 9'd0) - ((dn1 != 9'd0 && (dn2 == 9'd0 || rr)) ? 9'd1 : 9'd0);
 	dn2 <= dn2 + (dw2 ? 9'd1 : 9'd0) - ((!(dn1 != 9'd0 && (dn2 == 9'd0 || rr)) && dn2 != 9'd0) ? 9'd1 : 9'd0);
-	cred1 <= cred1 + (acc1 ? {1'b0, b1_r} : 9'd0) - ((dn1 != 9'd0 && (dn2 == 9'd0 || rr)) ? 9'd1 : 9'd0);
-	cred2 <= cred2 + (acc2 ? {1'b0, b2_r} : 9'd0) - ((!(dn1 != 9'd0 && (dn2 == 9'd0 || rr)) && dn2 != 9'd0) ? 9'd1 : 9'd0);
-	f1_n  <= f1_n + ((acc1 && is == IS_ACC) ? 4'd1 : 4'd0) - ((p1_dout_ready && last1) ? 4'd1 : 4'd0);
-	f2_n  <= f2_n + ((acc2 && is == IS_ACC) ? 4'd1 : 4'd0) - ((p2_dout_ready && last2) ? 4'd1 : 4'd0);
+	cred1 <= cred1 + ((is == IS_UPD && !pport) ? {1'b0, b1_r} : 9'd0) - ((dn1 != 9'd0 && (dn2 == 9'd0 || rr)) ? 9'd1 : 9'd0);
+	cred2 <= cred2 + ((is == IS_UPD && pport) ? {1'b0, b2_r} : 9'd0) - ((!(dn1 != 9'd0 && (dn2 == 9'd0 || rr)) && dn2 != 9'd0) ? 9'd1 : 9'd0);
+	f1_n  <= f1_n + ((is == IS_ACC && acc1) ? 4'd1 : 4'd0) - ((r1v && last1) ? 4'd1 : 4'd0);
+	f2_n  <= f2_n + ((is == IS_ACC && acc2) ? 4'd1 : 4'd0) - ((r2v && last2) ? 4'd1 : 4'd0);
 
 	for(i = 0; i < NE; i = i + 1)
 		sl_cnt[i] <= sl_cnt[i] + ((inc_av && inc_a == i) ? 4'd1 : 4'd0) + ((inc_bv && inc_b == i) ? 4'd1 : 4'd0)
