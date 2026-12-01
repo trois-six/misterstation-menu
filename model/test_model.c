@@ -141,12 +141,36 @@ static void test_pack(void)
 	d.video.offs_x = -19661;
 	d.video.coffs_y = -1234;
 	d.video.csc = mst_csc_bt709_limited;
+	d.spr_list = 0x30000000;
+	d.spr_count = 64;
+	d.spr_npal = 4;
 
 	mst_desc_pack(&d, raw);
 	mst_desc_unpack(raw, &e);
 	CHECK(memcmp(&d, &e, sizeof(d)) == 0, "pack / unpack");
 	CHECK(raw[0] == 'M' && raw[1] == 'S' && raw[2] == 'T' && raw[3] == 'C', "magic bytes");
 	CHECK((raw[MST_OFF_BG + 1] & 2) && !(raw[MST_OFF_UI + 1] & 2), "1.5: BILINEAR is bit 9 of the background's ctrl");
+	CHECK(raw[MST_OFF_SPR_CTRL] == 64 && raw[MST_OFF_SPR_CTRL + 1] == 4, "1.6: sprite count and palettes");
+
+	/* a table without sprites packs as before 1.6: 0x018 and 0x01C zero */
+	d.spr_list = 0; d.spr_count = 0; d.spr_npal = 0;
+	mst_desc_pack(&d, raw);
+	CHECK(!raw[0x18] && !raw[0x19] && !raw[0x1A] && !raw[0x1B] && !raw[0x1C] && !raw[0x1D] && !raw[0x1E] && !raw[0x1F],
+	      "no sprites: the reserved words of 1.5 stay zero");
+
+	/* a sprite descriptor: an RGB layer's layout, PAL in ctrl[11:10] */
+	{
+		struct mst_sprite a = { 1, 1, 1, MST_FMT_PPAL8, 77, 3, 0x30001003, 1234, 300, 200, 10, 20, 450, 300,
+		                        43690, 43690, -12345, 0x18000 }, b;
+		uint8_t r[MST_SPR_SIZE];
+		mst_sprite_pack(&a, r);
+		mst_sprite_unpack(r, &b);
+		CHECK(!memcmp(&a, &b, sizeof(a)), "sprite pack / unpack");
+		CHECK(r[MST_L_CTRL] == 0x71 && r[MST_L_CTRL + 1] == 0x0F && r[MST_L_CTRL + 2] == 77, "sprite ctrl %02x %02x",
+		      r[0], r[1]);
+		CHECK(mst_sprite_bpp(0) == 4 && mst_sprite_bpp(2) == 4 && mst_sprite_bpp(3) == 2 && mst_sprite_bpp(5) == 2 &&
+		      mst_sprite_bpp(6) == 1 && mst_sprite_bpp(7) == 1, "sprite bytes per pixel");
+	}
 }
 
 /* 1.5: the bilinear background. At whole-pixel positions it is the nearest
@@ -389,6 +413,220 @@ static void test_bounds(void)
 	CHECK(bounds_state(&t, &cfg) == 0, "a disabled layer is not checked");
 }
 
+/* 1.6: the sprite layer */
+static uint8_t spr_mem[0x80000];        /* at MST_CLEAR_ADDR: the sprite block, then sources */
+static uint8_t spr_table[MST_DESC_SIZE];
+
+static uint8_t spr_rd(void *ctx, uint32_t a)
+{
+	(void)ctx;
+	if (a >= MST_DESC_ADDR && a < MST_DESC_ADDR + MST_DESC_SIZE)
+		return spr_table[a - MST_DESC_ADDR];
+	return a >= MST_CLEAR_ADDR && a - MST_CLEAR_ADDR < sizeof(spr_mem) ? spr_mem[a - MST_CLEAR_ADDR] : 0;
+}
+
+#define SPR_W 96
+#define SPR_H 24
+#define SPR_SRC (MST_CLEAR_ADDR + 0x2000u)
+
+static void spr_frame(struct mst_frame *f)
+{
+	bil_frame(f);
+	f->out_w = SPR_W;
+	f->out_h = SPR_H;
+	f->lfb.width = SPR_W; f->lfb.height = SPR_H; f->lfb.stride = SPR_W * 4;
+	f->lfb.hmax = SPR_W - 1; f->lfb.vmax = SPR_H - 1;
+	f->rd = spr_rd;
+}
+
+/* the frame of table d with sprites s[0..n-1] */
+static uint32_t spr_compose(struct mst_desc *d, const struct mst_sprite *s, unsigned n, uint8_t *out,
+                            struct mst_config *cfg)
+{
+	static struct mst_config c;
+	struct mst_frame f;
+	struct mst_config *k = cfg ? cfg : &c;
+	spr_frame(&f);
+	d->spr_list = MST_CLEAR_ADDR;
+	d->spr_count = n;
+	for (unsigned i = 0; i < n; i++) mst_sprite_pack(&s[i], spr_mem + i * MST_SPR_SIZE);
+	mst_desc_pack(d, spr_table);
+	mst_ref_config(&f, NULL, k);
+	mst_ref_compose(&f, k, out);
+	return k->state;
+}
+
+static struct mst_sprite spr_make(unsigned fmt, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+	struct mst_sprite s;
+	memset(&s, 0, sizeof(s));
+	s.enable = 1; s.fmt = fmt; s.opacity = 255;
+	s.base = SPR_SRC + 8; s.stride = 512; s.src_w = 40; s.src_h = 30;
+	s.dst_x = x; s.dst_y = y; s.dst_w = w; s.dst_h = h;
+	s.step_x = 0x10000; s.step_y = 0x10000;
+	return s;
+}
+
+static void test_sprites(void)
+{
+	static uint8_t a[SPR_W * SPR_H * 3], b[SPR_W * SPR_H * 3], c[SPR_W * SPR_H * 3];
+	struct mst_desc d;
+	struct mst_config cfg;
+	struct mst_sprite s[10];
+
+	for (uint32_t i = 0; i < sizeof(spr_mem); i++) spr_mem[i] = rnd8();
+	memset(&d, 0, sizeof(d));
+	d.seq = 2;
+	d.flags = MST_FLAG_ENABLE;
+	d.bg_color = 0x406080;
+	d.spr_npal = 4;
+
+	/* no sprite: the frame of 1.5 */
+	spr_compose(&d, s, 0, a, NULL);
+	for (uint32_t i = 0; i < SPR_W * SPR_H; i++)
+		CHECK(a[3 * i] == 0x40 && a[3 * i + 1] == 0x60 && a[3 * i + 2] == 0x80, "no sprite: bg_color");
+
+	/* bilinear at whole pixels = nearest, in all eight formats */
+	for (unsigned fmt = 0; fmt <= 7; fmt++)
+		for (int sw = 0; sw < 2; sw++) {
+			s[0] = spr_make(fmt, 5, 3, 50, 15);
+			s[0].swap_rb = sw; s[0].pal = fmt & 3; s[0].offs_x = 3 << 16; s[0].offs_y = -(2 << 16);
+			s[0].opacity = 200;
+			CHECK(spr_compose(&d, s, 1, a, &cfg) == (MST_ST_DESC_ACTIVE | MST_ST_FB_SHOWN | MST_ST_LFB_EN) &&
+			      cfg.spr_ok[0], "sprite fmt %u kept (%x)", fmt, cfg.state);
+			s[0].bilinear = 1;
+			spr_compose(&d, s, 1, b, NULL);
+			CHECK(!memcmp(a, b, sizeof(a)), "sprite bilinear at whole pixels = nearest, fmt %u", fmt);
+		}
+
+	/* ARGB4444 and palettes decode */
+	{
+		struct mst_sprite t = spr_make(MST_FMT_ARGB4444, 0, 0, 1, 1);
+		t.src_w = 1; t.src_h = 1;
+		spr_mem[0x2008] = 0x5A; spr_mem[0x2009] = 0xF3;   /* A F, R 3, G 5, B A */
+		spr_compose(&d, &t, 1, a, NULL);
+		CHECK(a[0] == 0x33 && a[1] == 0x55 && a[2] == 0xAA, "ARGB4444 %02x %02x %02x", a[0], a[1], a[2]);
+		t.fmt = MST_FMT_PAL8; t.pal = 2; t.swap_rb = 1;
+		spr_mem[0x2008] = 7;
+		memcpy(spr_mem + MST_SPR_PAL_OFF + 2 * MST_SPR_PAL_SIZE + 4 * 7, "\x11\x22\x33\xFF", 4);
+		spr_compose(&d, &t, 1, a, NULL);
+		CHECK(a[0] == 0x11 && a[1] == 0x22 && a[2] == 0x33, "PAL8 swapped %02x %02x %02x", a[0], a[1], a[2]);
+		/* premultiplied entries: alpha 0 adds the colour */
+		t.fmt = MST_FMT_PPAL8; t.swap_rb = 0;
+		memcpy(spr_mem + MST_SPR_PAL_OFF + 2 * MST_SPR_PAL_SIZE + 4 * 7, "\x01\x02\x03\x00", 4);
+		spr_compose(&d, &t, 1, a, NULL);
+		CHECK(a[0] == 0x43 && a[1] == 0x62 && a[2] == 0x81, "PPAL8 %02x %02x %02x", a[0], a[1], a[2]);
+		t.fmt = MST_FMT_PAL8;
+		spr_compose(&d, &t, 1, a, NULL);
+		CHECK(a[0] == 0x40 && a[1] == 0x60 && a[2] == 0x80, "PAL8 alpha 0");
+	}
+
+	/* the walker: a later span cuts the one before from its start; the first
+	 * eight sprites of a line only; one span starts per pixel */
+	for (int i = 0; i < 10; i++) {
+		s[i] = spr_make(MST_FMT_XRGB8888, (uint32_t)(10 * i), 0, 8, SPR_H);
+		s[i].base = SPR_SRC + 8 + 0x1000u * (uint32_t)i;
+	}
+	spr_compose(&d, s, 10, a, &cfg);
+	for (int y = 0; y < SPR_H; y++)
+		for (int x = 0; x < SPR_W; x++) {
+			int k = x / 10, n = x % 10;
+			int in = k < 8 && n < 8;
+			const uint8_t *o = &a[3 * (y * SPR_W + x)];
+			if (!in)
+				CHECK(o[0] == 0x40 && o[1] == 0x60 && o[2] == 0x80, "walker gap %d,%d", x, y);
+			else {
+				const uint8_t *m = &spr_mem[0x2000 + 0x1000 * k + 8 + 512 * y + 4 * n];
+				CHECK(o[0] == m[2] && o[1] == m[1] && o[2] == m[0], "walker sprite %d at %d,%d", k, x, y);
+			}
+		}
+	/* overlapping: sprite 1 starts at 4 and cuts sprite 0 (which would end
+	 * at 12); sprite 1 ends at 9, then nothing until sprite 2 */
+	s[0].dst_x = 0; s[0].dst_w = 12;
+	s[1].dst_x = 4; s[1].dst_w = 5;
+	s[2].dst_x = 20; s[2].dst_w = 3;
+	spr_compose(&d, s, 3, a, NULL);
+	for (int x = 0; x < 30; x++) {
+		const uint8_t *o = &a[3 * x];
+		int k = x < 4 ? 0 : x < 9 ? 1 : (x >= 20 && x < 23) ? 2 : -1;
+		int n = k == 0 ? x : k == 1 ? x - 4 : x - 20;
+		if (k < 0)
+			CHECK(o[0] == 0x40, "overlap gap %d", x);
+		else
+			CHECK(o[2] == spr_mem[0x2000 + 0x1000 * k + 8 + 4 * n], "overlap %d", x);
+	}
+	/* equal starts: the second span starts a pixel later, from its pixel 0 */
+	s[1].dst_x = 0;
+	spr_compose(&d, s, 2, a, NULL);
+	CHECK(a[2] == spr_mem[0x2008] && a[5] == spr_mem[0x3008] && a[8] == spr_mem[0x300C], "equal starts");
+
+	/* z-order: under the UI (UI opaque hides it), over the background */
+	{
+		struct mst_sprite t = spr_make(MST_FMT_XRGB8888, 0, 0, SPR_W, SPR_H);
+		struct mst_desc e = d;
+		e.ui.enable = 1; e.ui.fmt = MST_FMT_XRGB8888; e.ui.opacity = 255; e.ui.base = SPR_SRC + 0x40000;
+		e.ui.stride = 4 * SPR_W; e.ui.src_w = SPR_W; e.ui.src_h = SPR_H; e.ui.dst_w = SPR_W; e.ui.dst_h = SPR_H;
+		e.ui.step_x = e.ui.step_y = 0x10000;
+		spr_compose(&e, &t, 1, a, NULL);
+		spr_compose(&e, &t, 0, b, NULL);
+		CHECK(!memcmp(a, b, sizeof(a)), "an opaque UI hides the sprites");
+		e.ui.opacity = 0;
+		e.flags |= MST_FLAG_VIDEO_ABOVE_UI;
+		spr_compose(&e, &t, 1, c, NULL);
+		CHECK(c[2] == spr_mem[0x2008], "VIDEO_ABOVE_UI: the sprites under a transparent UI");
+	}
+
+	/* left out: outside the regions, rows too long, palette not loaded,
+	 * disabled (no bit); the block outside the regions */
+	{
+		struct mst_sprite t = spr_make(MST_FMT_RGB565, 0, 0, 10, 10);
+		t.stride = 1024; t.src_w = 509; t.base = SPR_SRC + 6;     /* 1018 bytes after 6: fits */
+		spr_compose(&d, &t, 1, a, &cfg);
+		CHECK(cfg.spr_ok[0] && !(cfg.state & MST_ST_REJ_SPRITE), "a 1024-byte row with its offset fits");
+		t.src_w = 510;
+		CHECK(spr_compose(&d, &t, 1, a, &cfg) & MST_ST_REJ_SPRITE && !cfg.spr_ok[0], "a row past 1024 bytes");
+		t.src_w = 512; t.base = SPR_SRC;
+		CHECK(!(spr_compose(&d, &t, 1, a, &cfg) & MST_ST_REJ_SPRITE), "1024 aligned bytes fit");
+		t.stride = 1026;
+		CHECK(spr_compose(&d, &t, 1, a, &cfg) & MST_ST_REJ_SPRITE, "an odd stride: rows taken at offset 7");
+		t = spr_make(MST_FMT_PAL8, 0, 0, 10, 10); t.pal = 3;
+		d.spr_npal = 3;
+		CHECK(spr_compose(&d, &t, 1, a, &cfg) & MST_ST_REJ_SPRITE, "palette 3 of 3 loaded");
+		d.spr_npal = 4;
+		CHECK(!(spr_compose(&d, &t, 1, a, &cfg) & MST_ST_REJ_SPRITE), "palette 3 of 4");
+		t.base = MST_LAYER_END - 100;
+		CHECK(spr_compose(&d, &t, 1, a, &cfg) & MST_ST_REJ_SPRITE, "a sprite past the regions' end");
+		t.enable = 0;
+		CHECK(!(spr_compose(&d, &t, 1, a, &cfg) & MST_ST_REJ_SPRITE), "a disabled sprite is not checked");
+		/* the block: 4 KiB of descriptors and its palettes in the regions */
+		{
+			struct mst_frame f;
+			spr_frame(&f);
+			d.spr_list = MST_LAYER_END - MST_SPR_PAL_OFF - 4 * MST_SPR_PAL_SIZE;
+			d.spr_count = 1;
+			mst_desc_pack(&d, spr_table);
+			mst_ref_config(&f, NULL, &cfg);
+			CHECK(!(cfg.state & MST_ST_REJ_SPRLIST) && cfg.spr_n == 1, "a block up to the end");
+			d.spr_list += 8;
+			mst_desc_pack(&d, spr_table);
+			mst_ref_config(&f, NULL, &cfg);
+			CHECK((cfg.state & MST_ST_REJ_SPRLIST) && cfg.spr_n == 0, "a block past the end");
+			d.spr_list = MST_BUF0_ADDR - 8;
+			mst_desc_pack(&d, spr_table);
+			mst_ref_config(&f, NULL, &cfg);
+			CHECK((cfg.state & MST_ST_REJ_SPRLIST) && cfg.spr_n == 0, "a block below the regions");
+			d.spr_count = 0;
+			mst_desc_pack(&d, spr_table);
+			mst_ref_config(&f, NULL, &cfg);
+			CHECK(!(cfg.state & MST_ST_REJ_SPRLIST), "no sprites: the block is not checked");
+			d.spr_count = 100; d.spr_list = MST_CLEAR_ADDR;
+			mst_desc_pack(&d, spr_table);
+			mst_ref_config(&f, NULL, &cfg);
+			CHECK(cfg.spr_n == 64, "a count over 64 taken as 64 (%u)", cfg.spr_n);
+		}
+	}
+}
+
 /* 1.3: what the core clears at its load is what the official menu core
  * clears, and none of it is where the layers, the table or the status block
  * may lie; the state bits do not collide */
@@ -403,7 +641,9 @@ static void test_clear(void)
 	CHECK(MST_S_CLEAR_CYCLES + 4 <= MST_STAT_SIZE, "the clear's length inside the status block");
 	CHECK(!((MST_ST_DDR_CLEARED | MST_ST_SDR_CLEARED) & (MST_ST_REJ_VIDEO * 2 - 1)) &&
 	      MST_ST_DDR_CLEARED != MST_ST_SDR_CLEARED, "clear bits above the 1.2 bits");
-	CHECK(MST_VERSION == 0x00010005u, "version 1.5");
+	CHECK(!((MST_ST_REJ_SPRLIST | MST_ST_REJ_SPRITE) & (MST_ST_SDR_CLEARED * 2 - 1)) &&
+	      MST_ST_REJ_SPRLIST != MST_ST_REJ_SPRITE, "1.6: sprite bits above the clear bits");
+	CHECK(MST_VERSION == 0x00010006u, "version 1.6");
 }
 
 int main(void)
@@ -416,6 +656,7 @@ int main(void)
 	test_bilinear_layer();
 	test_checksum();
 	test_bounds();
+	test_sprites();
 	test_clear();
 	printf("%s (%d failures)\n", failures ? "FAILED" : "ok", failures);
 	return failures ? 1 : 0;

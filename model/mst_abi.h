@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
- * MiSTerStation menu core: compositor descriptor ABI, version 1.5.
+ * MiSTerStation menu core: compositor descriptor ABI, version 1.6.
  *
  * The descriptor table is 256 bytes at physical address MST_DESC_ADDR,
  * little-endian 32-bit fields. The core reads it once per frame during its
- * vertical blank and writes a 40-byte status block at MST_STAT_ADDR. See
- * docs/compositor-abi.md for the rules (sequence lock, alignment, limits).
+ * vertical blank and writes a 40-byte status block at MST_STAT_ADDR. From
+ * 1.6 the table may point to a sprite block (sprite descriptors and their
+ * palettes), read in the same vertical blank. See docs/compositor-abi.md
+ * for the rules (sequence lock, alignment, limits).
  *
  * Copyright (C) 2026 MiSTerStation contributors
  */
@@ -40,7 +42,7 @@
 
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
-#define MST_VERSION        0x00010005u   /* major 1, minor 5 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3, 1.5: bilinear background, read through a second port) */
+#define MST_VERSION        0x00010006u   /* major 1, minor 6 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3, 1.5: bilinear background, read through a second port, 1.6: sprite layer) */
 
 /* header */
 #define MST_OFF_MAGIC      0x000
@@ -49,6 +51,8 @@
 #define MST_OFF_FLAGS      0x00C
 #define MST_OFF_BG_COLOR   0x010   /* 0x00RRGGBB */
 #define MST_OFF_LFB_GUARD  0x014   /* 0, or LFB width | height << 16 */
+#define MST_OFF_SPR_LIST   0x018   /* 1.6: physical address of the sprite block (8-byte aligned), or 0 */
+#define MST_OFF_SPR_CTRL   0x01C   /* 1.6: sprites [6:0] (0 - 64), palettes [10:8] (0 - 4) */
 
 #define MST_FLAG_ENABLE         (1u << 0)
 #define MST_FLAG_VIDEO_ABOVE_UI (1u << 1)
@@ -111,6 +115,29 @@ enum mst_rgb_fmt {
 #define MST_C_B            0x0C   /* c_by | c_bu << 16 */
 #define MST_C_BV_YOFF      0x10   /* c_bv | y_off << 16 */
 
+/* 1.6: the sprite layer. The table's spr_list points to a sprite block:
+ * MST_SPR_MAX descriptors of MST_SPR_SIZE bytes (the first spr_count are
+ * read), then, at MST_SPR_PAL_OFF, spr_npal palettes of 256 u32
+ * 0xAARRGGBB entries. The block (MST_SPR_PAL_OFF + npal * MST_SPR_PAL_SIZE
+ * bytes) must lie in the regions. A sprite descriptor is laid out as an
+ * RGB layer (MST_L_* offsets, 64 bytes) with PAL in ctrl[11:10]. */
+#define MST_SPR_SIZE       64u
+#define MST_SPR_MAX        64u
+#define MST_SPR_PAL_OFF    0x1000u
+#define MST_SPR_PAL_SIZE   0x400u
+#define MST_SPR_PAL_MAX    4u
+#define MST_SPR_LINE_MAX   8u      /* sprites drawn on one output line */
+#define MST_SPR_ROW_MAX    1024u   /* bytes of a sprite row, with its first word's offset */
+#define MST_SPR_CTRL(n, npal)  (((uint32_t)(n) & 0x7Fu) | ((uint32_t)(npal) & 7u) << 8)
+#define MST_CTRL_PAL(p)    (((uint32_t)(p) & 3u) << 10)
+
+enum mst_spr_fmt {
+	/* 0 - 4: enum mst_rgb_fmt */
+	MST_FMT_ARGB4444 = 5,   /* u16 AAAARRRRGGGGBBBB, straight alpha */
+	MST_FMT_PAL8 = 6,       /* 8-bit index into palette PAL, entries straight alpha */
+	MST_FMT_PPAL8 = 7       /* 8-bit index, entries premultiplied */
+};
+
 /* status block, written by the core after each read */
 #define MST_S_MAGIC        0x00
 #define MST_S_VERSION      0x04
@@ -136,6 +163,8 @@ enum mst_rgb_fmt {
 #define MST_ST_REJ_VIDEO   (1u << 10)   /* 1.2: a video plane, likewise */
 #define MST_ST_DDR_CLEARED (1u << 11)   /* 1.3: the DDR3 from MST_CLEAR_ADDR is cleared since the core's load */
 #define MST_ST_SDR_CLEARED (1u << 12)   /* 1.3: the SDRAM's first 32 MiB, likewise */
+#define MST_ST_REJ_SPRLIST (1u << 13)   /* 1.6: the sprite block lies outside the regions: no sprites */
+#define MST_ST_REJ_SPRITE  (1u << 14)   /* 1.6: a sprite is left out (outside the regions, rows too long, palette not loaded) */
 
 /* 1.3: what the core clears with zeros when it is loaded, as the official
  * menu core does (it clears them while Main hides its framebuffer) */

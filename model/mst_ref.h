@@ -84,10 +84,30 @@ struct mst_desc {
 	uint32_t seq, flags, bg_color, lfb_guard;
 	struct mst_rgb_layer ui, bg;
 	struct mst_video_layer video;
+	/* 1.6: the sprite block (0 sprites: no sprite layer, as before 1.6) */
+	uint32_t spr_list;
+	unsigned spr_count, spr_npal;
 };
 
 void mst_desc_pack(const struct mst_desc *d, uint8_t out[MST_DESC_SIZE]);
 void mst_desc_unpack(const uint8_t in[MST_DESC_SIZE], struct mst_desc *d);
+
+/* 1.6: a sprite of the sprite block, laid out as an RGB layer (fmt 0 - 7,
+ * enum mst_rgb_fmt and enum mst_spr_fmt) with its palette pal (0 - 3,
+ * PAL8 formats) */
+struct mst_sprite {
+	int enable, swap_rb, bilinear;
+	unsigned fmt, opacity, pal;
+	uint32_t base, stride;
+	uint32_t src_w, src_h, dst_x, dst_y, dst_w, dst_h;
+	uint32_t step_x, step_y;
+	int32_t offs_x, offs_y;
+};
+
+void mst_sprite_pack(const struct mst_sprite *s, uint8_t out[MST_SPR_SIZE]);
+void mst_sprite_unpack(const uint8_t in[MST_SPR_SIZE], struct mst_sprite *s);
+/* bytes per pixel of a sprite format: 4, 2 or 1 */
+uint32_t mst_sprite_bpp(unsigned fmt);
 
 /* ---- whole frame --------------------------------------------------------- */
 
@@ -120,6 +140,13 @@ struct mst_config {
 	struct mst_rgb_layer layer[2];   /* 0 UI, 1 background */
 	struct mst_video_layer video;
 	uint32_t state;                  /* MST_ST_* bits */
+	/* 1.6: the sprite layer, between the video (or the background with
+	 * VIDEO_ABOVE_UI) and the UI. spr_ok[i]: sprite i is drawn (enabled,
+	 * inside the regions, its rows short enough, its palette loaded) */
+	unsigned spr_n, spr_npal;
+	uint32_t spr_pal;                /* address of palette 0 */
+	struct mst_sprite spr[MST_SPR_MAX];
+	int spr_ok[MST_SPR_MAX];
 };
 
 /* Decode the descriptor at MST_DESC_ADDR as the core does. prev is the
