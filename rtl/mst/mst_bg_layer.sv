@@ -18,7 +18,8 @@
 //
 // the four pixels decoded (formats as mst_rgb_layer: 0 XRGB8888,
 // 1 ARGB8888, 2 ARGB8888 premultiplied, 3 RGB565, 4 ARGB1555; swap
-// exchanges red and blue), then each channel, alpha too:
+// exchanges red and blue), then each channel, alpha too (mst_sampler, which
+// the sprite layer's row cache feeds too, ABI 1.6):
 //
 //   ht  = A * 256 + (B - A) * fx      (top line, i0 and i1)
 //   hb  = C * 256 + (D - C) * fx      (bottom line)
@@ -65,10 +66,10 @@ module mst_bg_layer
 	input      [11:0] hc_n,
 
 	// pixel out, 15 clocks after stage 0
-	output reg  [7:0] o_r,
-	output reg  [7:0] o_g,
-	output reg  [7:0] o_b,
-	output reg  [7:0] o_a
+	output      [7:0] o_r,
+	output      [7:0] o_g,
+	output      [7:0] o_b,
+	output      [7:0] o_a
 );
 
 wire b32 = ~fmt[2] & ~(fmt[1] & fmt[0]);   // 0, 1, 2
@@ -215,107 +216,15 @@ always @(posedge clk) begin
 	in6 <= in5;
 end
 
-// stage 7: decoded to {a, r, g, b}
-function [31:0] decode;
-	input [31:0] p;
-	input  [2:0] f;
-	input        sw;
-	reg    [7:0] r, g, b, a;
-	begin
-		r = 0; g = 0; b = 0; a = 0;
-		case(f)
-			3'd0, 3'd1, 3'd2: begin
-				r = sw ? p[7:0]   : p[23:16];
-				g = p[15:8];
-				b = sw ? p[23:16] : p[7:0];
-				a = (f == 3'd0) ? 8'd255 : p[31:24];
-			end
-			3'd3: begin
-				r = sw ? {p[4:0], p[4:2]}     : {p[15:11], p[15:13]};
-				g = {p[10:5], p[10:9]};
-				b = sw ? {p[15:11], p[15:13]} : {p[4:0], p[4:2]};
-				a = 8'd255;
-			end
-			3'd4: begin
-				r = sw ? {p[4:0], p[4:2]}     : {p[14:10], p[14:12]};
-				g = {p[9:5], p[9:7]};
-				b = sw ? {p[14:10], p[14:12]} : {p[4:0], p[4:2]};
-				a = p[15] ? 8'd255 : 8'd0;
-			end
-			default: ;
-		endcase
-		decode = {a, r, g, b};
-	end
-endfunction
-
-reg [31:0] da7, db7, dc7, dd7;
-reg  [7:0] fx7;
-reg        in7;
-always @(posedge clk) begin
-	da7 <= decode(pa6, fmt, swap);
-	db7 <= decode(pb6, fmt, swap);
-	dc7 <= decode(pc6, fmt, swap);
-	dd7 <= decode(pd6, fmt, swap);
-	fx7 <= fx6;
-	in7 <= in6;
-end
-
-// stages 8 - 13: bilinear, per channel (c = 0 b, 1 g, 2 r, 3 a)
-reg signed  [8:0] dt8[0:3], db8[0:3];
-reg         [7:0] at8[0:3], ab8[0:3], fx8;
-reg signed [17:0] pt9[0:3], pb9[0:3];
-reg         [7:0] at9[0:3], ab9[0:3];
-reg signed [17:0] ht10[0:3], hb10[0:3];
-reg signed [17:0] d11[0:3], ht11[0:3];
-reg signed [26:0] p12[0:3];
-reg signed [17:0] ht12[0:3];
-reg         [7:0] o13[0:3];
-reg         [5:0] in_d;   // in_d[k] = stage 8 + k
-
-always @(posedge clk) begin : bilin
-	integer c;
-	fx8  <= fx7;
-	in_d <= {in_d[4:0], in7};
-	for(c = 0; c < 4; c = c + 1) begin
-		// 8: horizontal differences
-		dt8[c] <= $signed({1'b0, db7[8*c +: 8]}) - $signed({1'b0, da7[8*c +: 8]});
-		db8[c] <= $signed({1'b0, dd7[8*c +: 8]}) - $signed({1'b0, dc7[8*c +: 8]});
-		at8[c] <= da7[8*c +: 8];
-		ab8[c] <= dc7[8*c +: 8];
-		// 9: horizontal products
-		pt9[c] <= dt8[c] * $signed({1'b0, fx8});
-		pb9[c] <= db8[c] * $signed({1'b0, fx8});
-		at9[c] <= at8[c];
-		ab9[c] <= ab8[c];
-		// 10: horizontal results (0..65280)
-		ht10[c] <= $signed({2'b00, at9[c], 8'd0}) + pt9[c];
-		hb10[c] <= $signed({2'b00, ab9[c], 8'd0}) + pb9[c];
-		// 11: vertical difference
-		d11[c]  <= hb10[c] - ht10[c];
-		ht11[c] <= ht10[c];
-		// 12: vertical product
-		p12[c]  <= d11[c] * $signed({1'b0, fy});
-		ht12[c] <= ht11[c];
-		// 13: result
-		o13[c]  <= sum13(ht12[c], p12[c]);
-	end
-end
-
-function [7:0] sum13;
-	input signed [17:0] ht;
-	input signed [26:0] p;
-	reg   signed [27:0] s;
-	begin
-		s = $signed({ht, 8'd0}) + p + 28'sd32768;
-		sum13 = s[23:16];
-	end
-endfunction
-
-// stages 14 - 15: aligned with the video's output; 0 outside the layer
-reg [31:0] o14;
-always @(posedge clk) begin
-	o14 <= in_d[5] ? {o13[3], o13[2], o13[1], o13[0]} : 32'd0;
-	{o_a, o_r, o_g, o_b} <= o14;
-end
+// stages 7 - 15: decoded and interpolated (mst_sampler, without the
+// sprite formats: 5 - 7 decode to 0, as they always did here)
+mst_sampler #(.SPR(0)) sampler
+(
+	.clk(clk),
+	.wclk(wclk), .pwe(1'b0), .pwaddr(9'd0), .pwdata(64'd0),
+	.ta(pa6), .tb(pb6), .tc(pc6), .td(pd6),
+	.fx(fx6), .fy(fy), .fmt(fmt), .swap(swap), .pal(2'd0), .in(in6),
+	.o_r(o_r), .o_g(o_g), .o_b(o_b), .o_a(o_a)
+);
 
 endmodule
