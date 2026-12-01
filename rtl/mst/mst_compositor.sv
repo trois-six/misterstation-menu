@@ -11,14 +11,18 @@
 //   background RGB layer, nearest-neighbour or (ABI 1.5) bilinear scaling
 //              (layer 1), read through the core's second DDR port
 //   video      planar YUV 4:2:0, bilinear scaling, RGB matrix
+//   sprites    (ABI 1.6) up to 64 sprites a frame, 8 a line, each scaled
+//              (nearest or bilinear) with its opacity, from a row cache
+//              (mst_spr_fetch, mst_spr_layer), right under the UI
 //   UI         RGB layer, nearest-neighbour scaling (layer 0), by default
 //              Main's Linux framebuffer, per-pixel alpha
 //
-// (video and UI swap places with the VIDEO_ABOVE_UI flag), each with an
-// opacity, in HDMI pixels. The layers are described by a 256-byte
-// descriptor table in DDR at DESC_ADDR, read once per frame after the
-// vertical sync (sequence lock); the core writes a 40-byte status block
-// at DESC_ADDR + 0x100. See docs/compositor-abi.md.
+// (video and UI swap places with the VIDEO_ABOVE_UI flag: background,
+// sprites, UI, video), each with an opacity, in HDMI pixels. The layers
+// are described by a 256-byte descriptor table in DDR at DESC_ADDR, read
+// once per frame after the vertical sync (sequence lock), with the sprite
+// block it points to; the core writes a 40-byte status block at
+// DESC_ADDR + 0x100. See docs/compositor-abi.md.
 //
 // Without a valid, enabled descriptor (or while Main does not show the
 // Linux framebuffer) the output is the official menu's: Main's
@@ -27,8 +31,9 @@
 //
 // Two clocks: clk (memory side: descriptor, status, line fetching, a
 // 64-bit Avalon master on the core's port for the table, the status, the
-// UI and the video, and a read master on the second port for the
-// background, mst_bg_fetch) and clk_px (HDMI pixel side: layers and
+// UI and the video, a read master on the second port for the background,
+// mst_bg_fetch, and the sprite fetcher on both, mst_spr_fetch, each port's
+// masters behind mst_spr_arb) and clk_px (HDMI pixel side: layers and
 // blending). Line slots are dual-clock RAMs; the pixel side reports the
 // end of each line and the vertical sync with toggles, the memory side
 // sends each line's state (slots, offsets, fractions, readiness) as a
@@ -65,18 +70,19 @@ module mst_compositor #(
 
 
 	// DDR (64-bit Avalon master, in words of 8 bytes)
-	output reg [28:0] ddr_addr = 0,
-	output reg  [7:0] ddr_burst = 0,
-	output reg        ddr_rd = 0,
-	output reg        ddr_we = 0,
-	output reg [63:0] ddr_din = 0,
+	output     [28:0] ddr_addr,
+	output      [7:0] ddr_burst,
+	output            ddr_rd,
+	output            ddr_we,
+	output     [63:0] ddr_din,
 	output      [7:0] ddr_be,
 	input             ddr_busy,
 	input      [63:0] ddr_dout,
 	input             ddr_dout_ready,
 
 	// the second DDR port (64-bit Avalon read master, ABI 1.5): the
-	// background layer, through mst_ram2_arb (shared with ALSA)
+	// background layer (and the sprites, 1.6), through mst_ram2_arb
+	// (shared with ALSA)
 	output     [28:0] ddr2_addr,
 	output      [7:0] ddr2_burst,
 	output            ddr2_rd,
@@ -102,17 +108,24 @@ module mst_compositor #(
 localparam [31:0] MAGIC      = 32'h4354534D; // "MSTC"
 localparam [31:0] ST_MAGIC   = 32'h5354534D; // "MSTS"
 localparam [15:0] VER_MAJOR  = 16'd1;
-localparam [31:0] VERSION    = 32'h00010005;   // 1.2: layers outside the regions rejected; 1.3: clear status; 1.4: the cores' DDR3 for layers; 1.5: bilinear background on a second port
+localparam [31:0] VERSION    = 32'h00010006;   // 1.2: layers outside the regions rejected; 1.3: clear status; 1.4: the cores' DDR3 for layers; 1.5: bilinear background on a second port; 1.6: sprite layer
 localparam [32:0] LAYER_MIN  = 33'h021801000;  // layers lie in 0x21801000 - 0x3FFFFFFF (1.4; 0x23FFFFFF before)
 localparam [32:0] LAYER_END  = 33'h040000000;
 localparam [28:0] DESC_W     = DESC_ADDR[31:3];
 localparam [28:0] STAT_W     = DESC_W + 29'd32;   // DESC_ADDR + 0x100
 localparam        BURST      = 64;
-localparam        PIPE       = 31;                // stage of the video output
+localparam        PIPE       = 36;                // stage of the video output
 
 reg               desc_mode = 0;                  // the table's configuration is in use
 
-assign ddr_be = 8'hFF;
+// the main master (table, status, palette, UI and video lines), through
+// mst_spr_arb to the port
+reg  [28:0] m_addr = 0;
+reg   [7:0] m_burst = 0;
+reg         m_rd = 0;
+reg         m_we = 0;
+reg  [63:0] m_din = 0;
+wire        m_busy, m_dout_ready, m_pace_ok;
 
 ////////////////////////////  pixel side: timing  ////////////////////////////
 
@@ -235,6 +248,11 @@ reg [15:0] cl_stride[0:1];
 reg [11:0] cl_sw[0:1], cl_sh[0:1], cl_dx[0:1], cl_dy[0:1], cl_dw[0:1], cl_dh[0:1];
 reg [31:0] cl_sx[0:1], cl_sy[0:1], cl_ox[0:1], cl_oy[0:1];
 
+// sprites (1.6): the block's word address, the sprites and palettes
+reg [28:0] cs_list = 0;
+reg  [6:0] cs_cnt = 0;
+reg  [2:0] cs_npal = 0;
+
 // video layer
 reg        cv_en = 0;
 reg  [7:0] cv_op;
@@ -343,10 +361,10 @@ mst_div #(.NW(28), .DW(12)) div
 
 ////////////////////////////  fetcher / control  ////////////////////////////
 
-localparam K_LINE = 2'd0, K_DESC = 2'd1, K_SEQ = 2'd2, K_PAL = 2'd3;
+localparam K_LINE = 3'd0, K_DESC = 3'd1, K_SEQ = 3'd2, K_PAL = 3'd3, K_SLIST = 3'd4, K_SPAL = 3'd5;
 
 // read FIFO: one entry per burst in flight
-reg  [1:0] ff_kind[0:7];
+reg  [2:0] ff_kind[0:7];
 reg  [2:0] ff_dest[0:7];    // 0 UI, 2 Y, 3 U, 4 V
 reg  [1:0] ff_grp[0:7];     // slot group counting the burst
 reg  [1:0] ff_slot[0:7];
@@ -440,8 +458,13 @@ wire [1:0] bg_st, bg_sb;
 wire [2:0] bg_pt, bg_pb;
 wire [7:0] bg_fy;
 
+// the sprites': mst_spr_fetch
+wire       rdy_spr, spr_lok;
+wire [3:0] spr_n;
+wire [7:0] spr_mask;
+
 reg       v_need = 0, rdy_ui = 0, rdy_v = 0;
-wire      line_rdy = rdy_ui && rdy_bg && rdy_v;
+wire      line_rdy = rdy_ui && rdy_bg && rdy_v && rdy_spr;
 wire [1:0] d_su = f_u[1:0], d_ya = f_ya[1:0], d_yb = f_yb[1:0], d_ca = f_ca[1:0], d_cb = f_cb[1:0];
 always @(posedge clk) begin
 	v_need <= cv_en && dr_v;
@@ -457,6 +480,10 @@ reg  [6:0] pal_wa;
 reg [47:0] pal_wd;
 reg        pal_i;
 
+// sprite list and palette writes (1.6)
+reg        sl_we = 0, sp_we = 0;
+reg  [8:0] sl_wa = 0;
+
 // line memory writes
 reg        wr_en = 0;
 reg  [2:0] wr_dest;
@@ -468,7 +495,7 @@ reg [63:0] wr_data;
 reg [31:0] frame_cnt = 0;
 reg [31:0] applied_seq = 0;
 reg [31:0] underruns = 0;
-reg [10:0] st_bits = 0;
+reg [14:0] st_bits = 0;
 reg [31:0] seq2 = 0;
 reg        seq_we = 0;
 reg        started = 0;
@@ -486,6 +513,9 @@ reg  [1:0] b_su = 0, b_sbt = 0, b_sbb = 0, b_yst = 0, b_ysb = 0, b_cst = 0, b_cs
 reg  [2:0] b_pui = 0, b_pbt = 0, b_pbb = 0;
 reg [17:0] b_pv = 0;
 reg  [7:0] b_fy = 0, b_cfy = 0, b_bfy = 0;
+reg        b_sok = 0;
+reg  [3:0] b_sn = 0;
+reg  [7:0] b_sm = 0;
 
 // state machine
 localparam S_WAITVBL = 5'd0,
@@ -509,7 +539,12 @@ localparam S_WAITVBL = 5'd0,
            S_FNEXT   = 5'd18,
            S_DEFAULT = 5'd19,
            S_FADDR2  = 5'd20,
-           S_PAL     = 5'd21;
+           S_PAL     = 5'd21,
+           S_SCHK    = 5'd22,
+           S_SCHK2   = 5'd23,
+           S_SLIST   = 5'd24,
+           S_SWAIT   = 5'd25,
+           S_SPARSE  = 5'd26;
 
 reg  [4:0] st = S_WAITVBL;
 reg  [1:0] fsel_wait;
@@ -531,6 +566,16 @@ reg [15:0] ck_stride;
 reg [13:0] ck_bytes;
 reg [27:0] ck_prod;
 reg [32:0] ck_sum, ck_end;
+
+// the sprite block's read (S_SCHK - S_SPARSE): its end, the beats left,
+// the next word, palettes or descriptors
+reg [29:0] sk_end;
+reg  [9:0] sk_left;
+reg  [8:0] sk_word;
+reg [28:0] sk_addr;
+reg        sk_pal;
+reg  [1:0] sk_wait;
+reg        spr_parse = 0;
 
 // the frame's checksum has arrived since the vertical sync (S_STAT)
 reg        ck_new = 0;
@@ -731,10 +776,10 @@ wire        li = (k >= 6'd13);      // RGB layer being parsed: 0 UI, 1 backgroun
 
 
 // FIFO head
-wire [1:0] h_kind  = ff_kind[ff_r];
+wire [2:0] h_kind  = ff_kind[ff_r];
 wire [1:0] h_grp   = ff_grp[ff_r];
 wire [1:0] h_slot  = ff_slot[ff_r];
-wire       h_pop   = ddr_dout_ready && (ff_beats[ff_r] == 7'd1);
+wire       h_pop   = m_dout_ready && (ff_beats[ff_r] == 7'd1);
 
 always @(posedge clk) begin : ctl
 	reg       push;
@@ -753,6 +798,9 @@ always @(posedge clk) begin : ctl
 	desc_we   <= 0;
 	wr_en     <= 0;
 	pal_we    <= 0;
+	sl_we     <= 0;
+	sp_we     <= 0;
+	spr_parse <= 0;
 	div_start <= 0;
 
 	//////// data path: read data into line slots / descriptor
@@ -762,7 +810,7 @@ always @(posedge clk) begin : ctl
 	pal_wd  <= {ddr_dout[55:32], ddr_dout[23:0]};   // two 0x00RRGGBB palette entries
 	seq_we  <= 0;
 	if(seq_we) seq2 <= desc_wd[31:0];
-	if(ddr_dout_ready) begin
+	if(m_dout_ready) begin
 		case(h_kind)
 			K_LINE: begin
 				wr_en   <= 1;
@@ -775,9 +823,17 @@ always @(posedge clk) begin : ctl
 				desc_wa <= ff_word[ff_r][4:0];
 			end
 			K_SEQ: seq_we <= 1;
-			default: begin
+			K_PAL: begin
 				pal_we <= 1;
 				pal_wa <= ff_word[ff_r][6:0];
+			end
+			K_SLIST: begin
+				sl_we <= 1;
+				sl_wa <= ff_word[ff_r][8:0];
+			end
+			default: begin
+				sp_we <= 1;
+				sl_wa <= ff_word[ff_r][8:0];
 			end
 		endcase
 		ff_word[ff_r]  <= ff_word[ff_r] + 1'd1;
@@ -810,21 +866,21 @@ always @(posedge clk) begin : ctl
 	//////// state machine
 	case(st)
 		S_WAITVBL:
-			if(fr_pend && !ddr_rd && !ddr_we && bg_idle) begin
+			if(fr_pend && !m_rd && !m_we && bg_idle && spr_idle) begin
 				fr_pend <= 0;
 				st      <= S_DESC0;
 			end
 
 		// descriptor: 32 words, then the sequence word again
 		S_DESC0:
-			if(!ddr_rd) begin
+			if(!m_rd) begin
 				lfb_a     <= lfb_meta;
-				ddr_addr  <= DESC_W;
-				ddr_burst <= 8'd32;
-				ddr_rd    <= 1;
+				m_addr  <= DESC_W;
+				m_burst <= 8'd32;
+				m_rd    <= 1;
 			end
-			else if(!ddr_busy) begin
-				ddr_rd <= 0;
+			else if(!m_busy) begin
+				m_rd <= 0;
 				ff_kind[ff_w] <= K_DESC; ff_dest[ff_w] <= 0; ff_grp[ff_w] <= 0; ff_slot[ff_w] <= 0; ff_word[ff_w] <= 0; ff_beats[ff_w] <= 7'd32;
 				ff_w <= ff_w + 1'd1;
 				push = 1;
@@ -834,15 +890,15 @@ always @(posedge clk) begin : ctl
 		// once the table's burst has landed, so that the second read of seq
 		// is executed after the first whatever the controller's ordering
 		S_DESC1:
-			if(!ddr_rd) begin
+			if(!m_rd) begin
 				if(!ff_n) begin
-					ddr_addr  <= DESC_W + 29'd1;
-					ddr_burst <= 8'd1;
-					ddr_rd    <= 1;
+					m_addr  <= DESC_W + 29'd1;
+					m_burst <= 8'd1;
+					m_rd    <= 1;
 				end
 			end
-			else if(!ddr_busy) begin
-				ddr_rd <= 0;
+			else if(!m_busy) begin
+				m_rd <= 0;
 				ff_kind[ff_w] <= K_SEQ; ff_dest[ff_w] <= 0; ff_grp[ff_w] <= 0; ff_slot[ff_w] <= 0; ff_word[ff_w] <= 0; ff_beats[ff_w] <= 7'd1;
 				ff_w <= ff_w + 1'd1;
 				push = 1;
@@ -906,6 +962,10 @@ always @(posedge clk) begin : ctl
 						st_bits[0]  <= 1;
 						desc_mode   <= 1;
 						applied_seq <= w1[31:0];
+						// 1.6: the sprite block (word 3: 0x018, 0x01C)
+						cs_list     <= lo[31:3];
+						cs_cnt      <= (hi[6:0] > 7'd64) ? 7'd64 : hi[6:0];
+						cs_npal     <= (hi[10:8] > 3'd4) ? 3'd4 : hi[10:8];
 						cf_vabove   <= w1[33];
 						cf_bg       <= hd_bg;
 						cf_noise    <= 0;
@@ -1061,14 +1121,82 @@ always @(posedge clk) begin : ctl
 					end
 					ck_ph <= 0;
 					ck_i  <= ck_i + 1'd1;
-					if(ck_i == 3'd4) st <= S_DIV0;
+					if(ck_i == 3'd4) st <= S_SCHK;
 				end
 			endcase
 		end
 
+		// 1.6: the sprite block lies in the regions (4 KiB of descriptors,
+		// then the palettes), or there are no sprites
+		S_SCHK: begin
+			sk_end <= {1'b0, cs_list} + 30'd512 + {20'd0, cs_npal, 7'd0};
+			st     <= S_SCHK2;
+		end
+
+		S_SCHK2:
+			if(cs_cnt == 7'd0) st <= S_DIV0;
+			else if({cs_list, 3'd0} < LAYER_MIN[31:0] || {sk_end, 3'd0} > LAYER_END) begin
+				cs_cnt      <= 0;
+				st_bits[13] <= 1;
+				st          <= S_DIV0;
+			end
+			else begin
+				sk_addr <= cs_list;
+				sk_left <= {cs_cnt, 3'd0};
+				sk_word <= 0;
+				sk_pal  <= 0;
+				st      <= S_SLIST;
+			end
+
+		// the descriptors (8 words each) into the sprite fetcher, then the
+		// palettes (128 words each) into the sampler, in bursts of 64
+		S_SLIST:
+			if(!m_rd) begin
+				if(sk_left == 10'd0) begin
+					if(!sk_pal && cs_npal != 3'd0) begin
+						sk_pal  <= 1;
+						sk_addr <= cs_list + 29'd512;
+						sk_left <= {cs_npal, 7'd0};
+						sk_word <= 0;
+					end
+					else st <= S_SWAIT;
+				end
+				else if(ff_n < INFLIGHT[3:0]) begin
+					m_addr  <= sk_addr;
+					m_burst <= (sk_left > 10'd64) ? 8'd64 : sk_left[7:0];
+					m_rd    <= 1;
+				end
+			end
+			else if(!m_busy) begin
+				m_rd <= 0;
+				ff_kind[ff_w] <= sk_pal ? K_SPAL : K_SLIST; ff_dest[ff_w] <= 0; ff_grp[ff_w] <= 0; ff_slot[ff_w] <= 0;
+				ff_word[ff_w] <= {1'b0, sk_word}; ff_beats[ff_w] <= m_burst[6:0];
+				ff_w <= ff_w + 1'd1;
+				push = 1;
+				sk_addr <= sk_addr + m_burst;
+				sk_word <= sk_word + m_burst;
+				sk_left <= sk_left - m_burst;
+			end
+
+		// landed: the fetcher checks the sprites
+		S_SWAIT:
+			if(!ff_n && !push && !sl_we && !sp_we) begin
+				spr_parse <= 1;
+				sk_wait   <= 2'd3;
+				st        <= S_SPARSE;
+			end
+
+		S_SPARSE:
+			if(sk_wait) sk_wait <= sk_wait - 1'd1;
+			else if(!spr_pbusy) begin
+				st_bits[14] <= spr_rej;
+				st          <= S_DIV0;
+			end
+
 		// default: the official menu's behaviour
 		S_DEFAULT: begin
 			desc_mode    <= 0;
+			cs_cnt       <= 0;
 			cf_noise     <= ~s_en;
 			cf_bg        <= 0;
 			cf_vabove    <= 0;
@@ -1146,22 +1274,22 @@ always @(posedge clk) begin : ctl
 
 		// status block: five single-beat writes
 		S_STAT:
-			if(!ddr_we) begin
+			if(!m_we) begin
 				// the checksum of the frame that just ended: at low pixel
 				// clocks it arrives after the other words are written
-				if(stat_i != 3'd4 || ck_new || &ck_to) ddr_we <= 1;
-				ddr_addr  <= STAT_W + stat_i;
-				ddr_burst <= 8'd1;
+				if(stat_i != 3'd4 || ck_new || &ck_to) m_we <= 1;
+				m_addr  <= STAT_W + stat_i;
+				m_burst <= 8'd1;
 				case(stat_i)
-					3'd0: ddr_din <= {VERSION, ST_MAGIC};
-					3'd1: ddr_din <= {applied_seq, frame_cnt};
-					3'd2: ddr_din <= {underruns, 19'd0, clr_done[1], clr_done[0], st_bits};
-					3'd3: ddr_din <= {4'd0, s_h, 4'd0, s_w, 4'd0, H_cfg, 4'd0, W_cfg};
-					default: ddr_din <= {clr_cycles, chk_m};
+					3'd0: m_din <= {VERSION, ST_MAGIC};
+					3'd1: m_din <= {applied_seq, frame_cnt};
+					3'd2: m_din <= {underruns, 17'd0, st_bits[14:13], clr_done[1], clr_done[0], st_bits[10:0]};
+					3'd3: m_din <= {4'd0, s_h, 4'd0, s_w, 4'd0, H_cfg, 4'd0, W_cfg};
+					default: m_din <= {clr_cycles, chk_m};
 				endcase
 			end
-			else if(!ddr_busy) begin
-				ddr_we <= 0;
+			else if(!m_busy) begin
+				m_we <= 0;
 				stat_i <= stat_i + 1'd1;
 				pal_i  <= 0;
 				if(stat_i == 3'd4) st <= S_PAL;
@@ -1172,13 +1300,13 @@ always @(posedge clk) begin : ctl
 		// lines, so it lands before line 0
 		S_PAL:
 			if(!(cl_en[0] && cl_pal)) st <= S_FWAIT;
-			else if(!ddr_rd) begin
-				ddr_addr  <= s_base[31:3] - 29'd512 + {22'd0, pal_i, 6'd0};
-				ddr_burst <= 8'd64;
-				ddr_rd    <= 1;
+			else if(!m_rd) begin
+				m_addr  <= s_base[31:3] - 29'd512 + {22'd0, pal_i, 6'd0};
+				m_burst <= 8'd64;
+				m_rd    <= 1;
 			end
-			else if(!ddr_busy) begin
-				ddr_rd <= 0;
+			else if(!m_busy) begin
+				m_rd <= 0;
 				ff_kind[ff_w] <= K_PAL; ff_dest[ff_w] <= 0; ff_grp[ff_w] <= 0; ff_slot[ff_w] <= 0; ff_word[ff_w] <= {3'd0, pal_i, 6'd0}; ff_beats[ff_w] <= 7'd64;
 				ff_w  <= ff_w + 1'd1;
 				push  = 1;
@@ -1190,7 +1318,7 @@ always @(posedge clk) begin : ctl
 		// the f_* flags are registered from P: a clock after P changed
 		S_FWAIT:
 			if(fr_pend) begin
-				if(!ff_n && bg_idle) begin
+				if(!ff_n && bg_idle && spr_idle) begin
 					fr_pend <= 0;
 					st      <= S_DESC0;
 				end
@@ -1274,39 +1402,39 @@ always @(posedge clk) begin : ctl
 		end
 
 		S_FISSUE:
-			if(!ddr_rd) begin
+			if(!m_rd) begin
 				if(!j_left) begin
 					// all bursts counted: the line is ready once they have
 					// landed (chroma once V's are counted too)
 					if(j_dest != 3'd3) sl_v[{j_grp, j_slot}] <= 1;
 					st <= S_FNEXT;
 				end
-				else if(ff_n < INFLIGHT[3:0] && !thr) begin
-					ddr_addr  <= j_addr;
-					ddr_burst <= (j_left > BURST) ? BURST[7:0] : j_left[7:0];
-					ddr_rd    <= 1;
+				else if(ff_n < INFLIGHT[3:0] && !thr && m_pace_ok) begin
+					m_addr  <= j_addr;
+					m_burst <= (j_left > BURST) ? BURST[7:0] : j_left[7:0];
+					m_rd    <= 1;
 					// the next burst no earlier than 1.25 clocks per beat
 					// from now: whatever a table asks, the compositor
 					// leaves a fifth of its port's peak to the controller
 					thr       <= (j_left > BURST) ? 7'd80 : j_left[6:0] + {2'b00, j_left[6:2]};
 				end
 			end
-			else if(!ddr_busy) begin
-				ddr_rd <= 0;
+			else if(!m_busy) begin
+				m_rd <= 0;
 				ff_kind[ff_w]  <= K_LINE;
 				ff_dest[ff_w]  <= j_dest;
 				ff_grp[ff_w]   <= j_grp;
 				ff_slot[ff_w]  <= j_slot;
 				ff_word[ff_w]  <= j_word;
-				ff_beats[ff_w] <= ddr_burst[6:0];
+				ff_beats[ff_w] <= m_burst[6:0];
 				ff_w <= ff_w + 1'd1;
 				push      = 1;
 				push_line = 1;
 				push_grp  = j_grp;
 				push_slot = j_slot;
-				j_addr <= j_addr + ddr_burst;
-				j_word <= j_word + ddr_burst;
-				j_left <= j_left - ddr_burst;
+				j_addr <= j_addr + m_burst;
+				j_word <= j_word + m_burst;
+				j_left <= j_left - m_burst;
 			end
 
 		S_FNEXT:
@@ -1358,6 +1486,9 @@ always @(posedge clk) begin : ctl
 		b_pv     <= {m_v[d_cb], m_v[d_ca], m_u[d_cb], m_u[d_ca], m_y[d_yb], m_y[d_ya]};
 		b_fy     <= da_vy[15:8];
 		b_cfy    <= da_vc[15:8];
+		b_sok    <= spr_lok && spr_n != 4'd0;
+		b_sn     <= spr_n;
+		b_sm     <= spr_mask;
 	end
 
 	//////// FIFO and slot counters
@@ -1376,6 +1507,8 @@ reg  [1:0] p_su = 0, p_sbt = 0, p_sbb = 0, p_yst = 0, p_ysb = 0, p_cst = 0, p_cs
 reg  [2:0] p_pui = 0, p_pbt = 0, p_pbb = 0;
 reg [17:0] p_pv = 0;
 reg  [7:0] p_fy = 0, p_cfy = 0, p_bfy = 0;
+reg        p_sok = 0;
+reg        ld_go = 0;
 
 reg        ln_ui = 0, ln_bg = 0, ln_v = 0;
 reg  [1:0] ln_su = 0, ln_sbt = 0, ln_sbb = 0;
@@ -1387,7 +1520,9 @@ reg  [7:0] ln_fy = 0, ln_cfy = 0, ln_bfy = 0;
 always @(posedge clk_px) begin : lnstate
 	// the bundle is stable when its toggle arrives
 	pub_s <= {pub_s[1:0], pub_t};
+	ld_go <= pub_s[2] ^ pub_s[1];
 	if(pub_s[2] ^ pub_s[1]) begin
+		p_sok <= b_sok;
 		p_line <= b_line;
 		{p_ok_ui, p_ok_bg, p_ok_v, p_ui, p_bg, p_v} <= {b_ok_ui, b_ok_bg, b_ok_v, b_ui, b_bg, b_v};
 		{p_su, p_sbt, p_sbb, p_yst, p_ysb, p_cst, p_csb} <= {b_su, b_sbt, b_sbb, b_yst, b_ysb, b_cst, b_csb};
@@ -1446,6 +1581,37 @@ mst_rgb_layer #(.PAL(1)) layer_ui
 	.o_r(ui_r), .o_g(ui_g), .o_b(ui_b), .o_a(ui_a)
 );
 
+// the ports: each one's primary master first, the sprite fetcher with
+// what it leaves (1.6)
+wire [28:0] s1_addr, s2_addr, b2_addr;
+wire  [7:0] s1_burst, s2_burst, b2_burst;
+wire        s1_rd, s2_rd, s1_busy, s2_busy, s1_free, s2_free, s1_gnt, s2_gnt, s1_dr, s2_dr;
+wire        b2_rd, b2_busy, b2_dr, b2_pace_ok;
+
+mst_spr_arb arb1
+(
+	.clk(clk),
+	.a_addr(m_addr), .a_burst(m_burst), .a_rd(m_rd), .a_we(m_we), .a_din(m_din), .a_be(8'hFF),
+	.a_busy(m_busy), .a_dout_ready(m_dout_ready), .a_pace_ok(m_pace_ok),
+	.b_addr(s1_addr), .b_burst(s1_burst), .b_rd(s1_rd), .b_busy(s1_busy), .b_dout_ready(s1_dr), .b_free(s1_free), .b_gnt(s1_gnt),
+	.ddr_addr(ddr_addr), .ddr_burst(ddr_burst), .ddr_rd(ddr_rd), .ddr_we(ddr_we), .ddr_din(ddr_din), .ddr_be(ddr_be),
+	.ddr_busy(ddr_busy), .ddr_dout_ready(ddr_dout_ready)
+);
+
+wire        a2_we_unused;
+wire [63:0] a2_din_unused;
+wire  [7:0] a2_be_unused;
+
+mst_spr_arb arb2
+(
+	.clk(clk),
+	.a_addr(b2_addr), .a_burst(b2_burst), .a_rd(b2_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),
+	.a_busy(b2_busy), .a_dout_ready(b2_dr), .a_pace_ok(b2_pace_ok),
+	.b_addr(s2_addr), .b_burst(s2_burst), .b_rd(s2_rd), .b_busy(s2_busy), .b_dout_ready(s2_dr), .b_free(s2_free), .b_gnt(s2_gnt),
+	.ddr_addr(ddr2_addr), .ddr_burst(ddr2_burst), .ddr_rd(ddr2_rd), .ddr_we(a2_we_unused), .ddr_din(a2_din_unused),
+	.ddr_be(a2_be_unused), .ddr_busy(ddr2_busy), .ddr_dout_ready(ddr2_dout_ready)
+);
+
 // the background: its fetcher on the second port, its pixel path (1.5)
 wire        bg_idle;
 wire        bg_we;
@@ -1464,9 +1630,48 @@ mst_bg_fetch #(.INFLIGHT(INFLIGHT)) bg_fetch
 	.start(st == S_APPLY), .abort(fr_pend), .idle(bg_idle),
 	.Ld(Ld), .line_adv(line_done && ld_lt_h),
 	.need(bg_need), .rdy(rdy_bg), .slot_t(bg_st), .slot_b(bg_sb), .poff_t(bg_pt), .poff_b(bg_pb), .fy(bg_fy),
-	.ddr_addr(ddr2_addr), .ddr_burst(ddr2_burst), .ddr_rd(ddr2_rd), .ddr_busy(ddr2_busy),
-	.ddr_dout(ddr2_dout), .ddr_dout_ready(ddr2_dout_ready),
+	.ddr_addr(b2_addr), .ddr_burst(b2_burst), .ddr_rd(b2_rd), .ddr_busy(b2_busy), .pace_ok(b2_pace_ok),
+	.ddr_dout(ddr2_dout), .ddr_dout_ready(b2_dr),
 	.wr_en(bg_we), .wr_slot(bg_wslot), .wr_word(bg_wword), .wr_data(bg_wdata)
+);
+
+// the sprites (1.6): their fetcher on both ports, their pixel path
+wire         spr_idle, spr_pbusy, spr_rej;
+wire         spr_swe, spr_we;
+wire   [4:0] spr_swa;
+wire [139:0] spr_swd;
+wire  [11:0] spr_wa;
+wire  [63:0] spr_wd;
+
+mst_spr_fetch #(.INFLIGHT(INFLIGHT)) spr_fetch
+(
+	.clk(clk),
+	.lw_en(sl_we), .lw_addr(sl_wa), .lw_data(wr_data),
+	.count(cs_cnt), .npal(cs_npal), .H(H_cfg),
+	.parse(spr_parse), .parse_busy(spr_pbusy), .rej(spr_rej),
+	.start(st == S_APPLY), .abort(fr_pend), .idle(spr_idle),
+	.Ld(Ld), .line_adv(line_done && ld_lt_h),
+	.rdy(rdy_spr), .lok(spr_lok), .n(spr_n), .mask(spr_mask),
+	.sw_en(spr_swe), .sw_addr(spr_swa), .sw_data(spr_swd),
+	.wr_en(spr_we), .wr_addr(spr_wa), .wr_data(spr_wd),
+	.p1_addr(s1_addr), .p1_burst(s1_burst), .p1_rd(s1_rd), .p1_busy(s1_busy), .p1_free(s1_free), .p1_gnt(s1_gnt),
+	.p1_dout_ready(s1_dr), .p1_dout(ddr_dout),
+	.p2_addr(s2_addr), .p2_burst(s2_burst), .p2_rd(s2_rd), .p2_busy(s2_busy), .p2_free(s2_free), .p2_gnt(s2_gnt),
+	.p2_dout_ready(s2_dr), .p2_dout(ddr2_dout)
+);
+
+wire [7:0] sp_r, sp_g, sp_b, sp_a, sp_op;
+wire       sp_pm;
+
+mst_spr_layer layer_spr
+(
+	.clk(clk_px), .wclk(clk),
+	.we(spr_we), .waddr(spr_wa), .wdata(spr_wd),
+	.swe(spr_swe), .swaddr(spr_swa), .swdata(spr_swd),
+	.pwe(sp_we), .pwaddr(sl_wa), .pwdata(wr_data),
+	.ld_go(ld_go), .ld_slot(p_line[1:0]), .ld_n(b_sn), .ld_mask(b_sm),
+	.lstart(i_de && !de0), .line_en(p_line == yl && p_sok), .act(de0), .hc_n(hc_n),
+	.o_r(sp_r), .o_g(sp_g), .o_b(sp_b), .o_a(sp_a), .o_op(sp_op), .o_pm(sp_pm)
 );
 
 mst_bg_layer layer_bg
@@ -1505,20 +1710,27 @@ mst_yuv_layer layer_v
 ////////////////////////////  blending  ////////////////////////////
 
 // align: the UI comes out at stage 7, the background and the video at
-// stage 15, ascal's pixel is at stage 0; blending starts at stage 15 (5
-// stages per blend).
+// stage 15, the sprites at stage 16 (1.6), ascal's pixel is at stage 0;
+// blending starts at stage 15 (5 stages per blend):
+//   15 - 20 background over the base
+//   20 - 25 video, or with VIDEO_ABOVE_UI the sprites
+//   25 - 30 the sprites, or the UI
+//   30 - 35 the UI, or the video
 // (registers, not RAM-based shift registers: a RAM's clock-to-output
 // would start the blends' paths)
-(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [31:0] ui_d[0:17];  // ui_d[i] = stage 8 + i
-(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [24:0] v_d[0:9];    // v_d[i]  = stage 16 + i
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [31:0] ui_d[0:22];  // ui_d[i] = stage 8 + i
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [24:0] v_d[0:14];   // v_d[i]  = stage 16 + i
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [40:0] s_d[0:8];    // s_d[i]  = stage 17 + i
 (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [23:0] rgb_d[0:14]; // rgb_d[i] = stage 1 + i
 
 always @(posedge clk_px) begin : align
 	integer i;
 	ui_d[0] <= {ui_a, ui_r, ui_g, ui_b};
-	for(i = 1; i < 18; i = i + 1) ui_d[i] <= ui_d[i-1];
+	for(i = 1; i < 23; i = i + 1) ui_d[i] <= ui_d[i-1];
 	v_d[0] <= {v_in, v_r, v_g, v_b};
-	for(i = 1; i < 10; i = i + 1) v_d[i] <= v_d[i-1];
+	for(i = 1; i < 15; i = i + 1) v_d[i] <= v_d[i-1];
+	s_d[0] <= {sp_pm, sp_op, sp_a, sp_r, sp_g, sp_b};
+	for(i = 1; i < 9; i = i + 1) s_d[i] <= s_d[i-1];
 	rgb_d[0] <= rgb0;
 	for(i = 1; i < 15; i = i + 1) rgb_d[i] <= rgb_d[i-1];
 end
@@ -1537,41 +1749,58 @@ mst_blend blend_bg
 	.o_r(m1_r), .o_g(m1_g), .o_b(m1_b)
 );
 
-// stage 20: lower of video / UI
-wire [31:0] ui17 = ui_d[12];
-wire [24:0] v17  = v_d[4];
-wire [31:0] lo17 = cf_vabove ? ui17 : {{8{v17[24]}}, v17[23:0]};
-wire  [7:0] lo17_op = cf_vabove ? cl_op[0] : cv_op;
-wire        lo17_pm = cf_vabove && cl_fmt[0] == 3'd2;
+// stage 20: the video, or the sprites
+wire [24:0] v20  = v_d[4];
+wire [40:0] s20  = s_d[3];
+wire [31:0] x20  = cf_vabove ? s20[31:0] : {{8{v20[24]}}, v20[23:0]};
+wire  [7:0] x20_op = cf_vabove ? s20[39:32] : cv_op;
+wire        x20_pm = cf_vabove && s20[40];
 
 wire [7:0] m2_r, m2_g, m2_b;   // stage 25
-mst_blend blend_lo
+mst_blend blend_x
 (
 	.clk(clk_px),
-	.s_r(lo17[23:16]), .s_g(lo17[15:8]), .s_b(lo17[7:0]), .s_a(lo17[31:24]),
-	.op(lo17_op), .premul(lo17_pm),
+	.s_r(x20[23:16]), .s_g(x20[15:8]), .s_b(x20[7:0]), .s_a(x20[31:24]),
+	.op(x20_op), .premul(x20_pm),
 	.d_r(m1_r), .d_g(m1_g), .d_b(m1_b),
 	.o_r(m2_r), .o_g(m2_g), .o_b(m2_b)
 );
 
-// stage 25: upper of video / UI
-wire [31:0] ui20 = ui_d[17];
-wire [24:0] v20  = v_d[9];
-wire [31:0] up20 = cf_vabove ? {{8{v20[24]}}, v20[23:0]} : ui20;
-wire  [7:0] up20_op = cf_vabove ? cv_op : cl_op[0];
-wire        up20_pm = !cf_vabove && cl_fmt[0] == 3'd2;
+// stage 25: the sprites, or the UI
+wire [31:0] ui25 = ui_d[17];
+wire [40:0] s25  = s_d[8];
+wire [31:0] y25  = cf_vabove ? ui25 : s25[31:0];
+wire  [7:0] y25_op = cf_vabove ? cl_op[0] : s25[39:32];
+wire        y25_pm = cf_vabove ? cl_fmt[0] == 3'd2 : s25[40];
 
 wire [7:0] m3_r, m3_g, m3_b;   // stage 30
-mst_blend blend_up
+mst_blend blend_y
 (
 	.clk(clk_px),
-	.s_r(up20[23:16]), .s_g(up20[15:8]), .s_b(up20[7:0]), .s_a(up20[31:24]),
-	.op(up20_op), .premul(up20_pm),
+	.s_r(y25[23:16]), .s_g(y25[15:8]), .s_b(y25[7:0]), .s_a(y25[31:24]),
+	.op(y25_op), .premul(y25_pm),
 	.d_r(m2_r), .d_g(m2_g), .d_b(m2_b),
 	.o_r(m3_r), .o_g(m3_g), .o_b(m3_b)
 );
 
-// sync: stage 0 -> stage 31
+// stage 30: the UI, or the video
+wire [31:0] ui30 = ui_d[22];
+wire [24:0] v30  = v_d[14];
+wire [31:0] z30  = cf_vabove ? {{8{v30[24]}}, v30[23:0]} : ui30;
+wire  [7:0] z30_op = cf_vabove ? cv_op : cl_op[0];
+wire        z30_pm = !cf_vabove && cl_fmt[0] == 3'd2;
+
+wire [7:0] m4_r, m4_g, m4_b;   // stage 35
+mst_blend blend_z
+(
+	.clk(clk_px),
+	.s_r(z30[23:16]), .s_g(z30[15:8]), .s_b(z30[7:0]), .s_a(z30[31:24]),
+	.op(z30_op), .premul(z30_pm),
+	.d_r(m3_r), .d_g(m3_g), .d_b(m3_b),
+	.o_r(m4_r), .o_g(m4_g), .o_b(m4_b)
+);
+
+// sync: stage 0 -> stage 36
 (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [3:0] sync_d[0:PIPE-1];
 always @(posedge clk_px) begin : syncd
 	integer i;
@@ -1579,11 +1808,11 @@ always @(posedge clk_px) begin : syncd
 	for(i = 1; i < PIPE; i = i + 1) sync_d[i] <= sync_d[i-1];
 end
 
-wire [3:0] sync30 = sync_d[PIPE-2];   // stage PIPE - 1
+wire [3:0] sync35 = sync_d[PIPE-2];   // stage PIPE - 1
 
 always @(posedge clk_px) begin
-	{o_de, o_hs, o_vs, o_brd} <= sync30;
-	o_rgb <= {m3_r, m3_g, m3_b};
+	{o_de, o_hs, o_vs, o_brd} <= sync35;
+	o_rgb <= {m4_r, m4_g, m4_b};
 end
 
 // checksum of each composed frame (before the OSD), for tests on the board:

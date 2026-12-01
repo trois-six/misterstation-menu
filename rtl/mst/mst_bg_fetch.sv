@@ -73,6 +73,7 @@ module mst_bg_fetch #(
 	output      [7:0] ddr_burst,
 	output            ddr_rd,
 	input             ddr_busy,
+	input             pace_ok,      // 1.6: the port's sprite bursts are paid for (mst_spr_arb)
 	input      [63:0] ddr_dout,
 	input             ddr_dout_ready,
 
@@ -382,7 +383,7 @@ always @(posedge clk) begin : ctl
 					sl_v[j_slot] <= 1;
 					st <= F_NEXT;
 				end
-				else if(ff_n < INFLIGHT[3:0] && !thr) begin
+				else if(ff_n < INFLIGHT[3:0] && !thr && pace_ok) begin
 					addr_r    <= j_addr;
 					burst_r   <= (j_left > BURST) ? BURST[7:0] : j_left[7:0];
 					rd_r      <= 1;

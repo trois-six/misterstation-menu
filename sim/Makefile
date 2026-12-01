@@ -29,7 +29,8 @@ MODEL     := ../model
 
 SRCS := $(RTL)/mst_compositor.sv $(RTL)/mst_rgb_layer.sv $(RTL)/mst_yuv_layer.sv \
         $(RTL)/mst_bilin_plane.sv $(RTL)/mst_blend.sv $(RTL)/mst_div.sv $(RTL)/mst_ram.sv \
-        $(RTL)/mst_bg_fetch.sv $(RTL)/mst_bg_layer.sv $(RTL)/mst_sampler.sv
+        $(RTL)/mst_bg_fetch.sv $(RTL)/mst_bg_layer.sv $(RTL)/mst_sampler.sv \
+        $(RTL)/mst_spr_arb.sv $(RTL)/mst_spr_fetch.sv $(RTL)/mst_spr_layer.sv
 TB_SRCS := tb_top.sv $(RTL)/mst_ddr_arb.sv $(RTL)/mst_ddr_clear.sv $(RTL)/mst_ram2_arb.sv $(SRCS)
 
 VFLAGS := --cc --exe --build -O3 --x-assign fast --x-initial fast \
