@@ -17,6 +17,10 @@
 // with a ready pulse back); every word must be the memory's, and come back
 // within 10 us.
 //
+// The sprite layer (ABI 1.6) reads through both ports: the bench counts the
+// read bursts that fall in the sprites' sources, per port, and those that
+// cross from one of their rows into the next (the fetcher's merged bursts).
+//
 // The DDR3 clear is held (the core's reset) until the 1080p scenario with
 // a 1:1 ARGB UI and a 720p video, the heaviest, then runs under it and the
 // scenarios after it, pulsed once by a hold that makes it start over. The
@@ -91,6 +95,10 @@ static const uint64_t AUD_PS = 40690;                                        // 
 static const uint32_t ALSA_RING = MST_TEST_ADDR + 0x300000u;
 static const uint32_t ALSA_RING_SIZE = 0x10000u;
 
+// the state bits a scenario checks: all but the clears' (11, 12), which run
+// on their own
+static const uint32_t ST_MASK = 0x7FFu | MST_ST_REJ_SPRLIST | MST_ST_REJ_SPRITE;
+
 // the scaler's picture (the core's noise in the real thing)
 static void scaler_px(uint32_t x, uint32_t y, uint8_t rgb[3])
 {
@@ -101,6 +109,9 @@ static void scaler_px(uint32_t x, uint32_t y, uint8_t rgb[3])
 static void model_scaler(void *, uint32_t x, uint32_t y, uint8_t rgb[3]) { scaler_px(x, y, rgb); }
 
 struct Read { uint32_t addr; int beats; uint64_t ready_at; };
+
+// a sprite source: its first byte, bytes, row stride
+struct SprSrc { uint32_t base, size, stride; };
 
 // the DDR3 clear's range, in 8-byte words
 static const uint32_t CLR_WORDS = MST_CLEAR_SIZE / 8;
@@ -119,6 +130,10 @@ struct Bench {
 	std::deque<Read> reads2;
 	int inflight2 = 0, max_inflight2 = 0;
 	uint64_t beats2 = 0, frame_beats2 = 0;
+	// the sprites' reads: beats per port, in the last frame, bursts across
+	// two rows (merged)
+	std::vector<SprSrc> spr_src;
+	uint64_t spr_beats[2] = { 0, 0 }, frame_spr[2] = { 0, 0 }, spr_bursts[2] = { 0, 0 }, spr_cross = 0;
 	// ALSA
 	uint64_t acyc = 0, t_aud = 0;
 	bool alsa_wait = false;
@@ -201,6 +216,16 @@ struct Bench {
 		wr_left--;
 	}
 
+	void spr_read(int port, uint32_t a, uint32_t beats) {
+		for (const SprSrc &r : spr_src)
+			if (a >= r.base && a - r.base < r.size) {
+				spr_beats[port] += beats;
+				spr_bursts[port]++;
+				if ((a - r.base) % r.stride + 8 * beats > r.stride) spr_cross++;
+				return;
+			}
+	}
+
 	uint64_t clr_covered() const {
 		uint64_t n = 0;
 		for (uint64_t v : clr_seen) n += __builtin_popcountll(v);
@@ -275,6 +300,7 @@ struct Bench {
 			if (bump_seq && a == MST_DESC_ADDR + 8 && dut->ddr_burst == 1)
 				mem.wr32(MST_DESC_ADDR + MST_OFF_SEQ, mem.rd32(MST_DESC_ADDR + MST_OFF_SEQ) + 2);
 			reads.push_back({ a, dut->ddr_burst, t });
+			spr_read(0, a, dut->ddr_burst);
 			inflight += dut->ddr_burst;
 			if (inflight > max_inflight) max_inflight = inflight;
 		}
@@ -289,6 +315,7 @@ struct Bench {
 				reads_out++;
 			}
 			reads2.push_back({ a, dut->ddr2_burst, t });
+			spr_read(1, a, dut->ddr2_burst);
 			inflight2 += dut->ddr2_burst;
 			if (inflight2 > max_inflight2) max_inflight2 = inflight2;
 		}
@@ -369,9 +396,12 @@ struct Bench {
 				frames_done++;
 				frame_beats = beats;
 				frame_beats2 = beats2;
+				frame_spr[0] = spr_beats[0];
+				frame_spr[1] = spr_beats[1];
 			}
 			beats = 0;
 			beats2 = 0;
+			spr_beats[0] = spr_beats[1] = 0;
 			in_frame = true;
 			cap_x = cap_y = 0;
 			out_w = 0;
@@ -512,8 +542,8 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		printf("[%s] FAIL status magic/version\n", name);
 		bad++;
 	}
-	if ((mem.rd32(st + MST_S_STATE) & 0x7FF) != cfg.state) {
-		printf("[%s] FAIL status state %03x, expected %03x\n", name, mem.rd32(st + MST_S_STATE) & 0x7FF, cfg.state);
+	if ((mem.rd32(st + MST_S_STATE) & ST_MASK) != cfg.state) {
+		printf("[%s] FAIL status state %03x, expected %03x\n", name, mem.rd32(st + MST_S_STATE) & ST_MASK, cfg.state);
 		bad++;
 	}
 	uint32_t clr_bits = mem.rd32(st + MST_S_STATE) & (MST_ST_DDR_CLEARED | MST_ST_SDR_CLEARED);
@@ -531,6 +561,11 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		bad++;
 	}
 	g_u0 = -1;
+	if (!b.spr_src.empty())
+		printf("[%s] sprites read %.0f MB/s through port 1, %.0f MB/s through port 2 at 60 Hz; %llu + %llu bursts so far, "
+		       "%llu across two rows (merged)\n", name, b.frame_spr[0] * 8 * 60 / 1e6, b.frame_spr[1] * 8 * 60 / 1e6,
+		       (unsigned long long)b.spr_bursts[0], (unsigned long long)b.spr_bursts[1],
+		       (unsigned long long)b.spr_cross);
 	printf("[%s] %s: %ux%u, %d mismatches, checksum %08x, frame %u, underruns %u, state %02x, DDR reads %.0f + %.0f MB/s at 60 Hz\n",
 	       name, bad ? "FAIL" : "ok", f.out_w, f.out_h, bad, mem.rd32(st + MST_S_CHECKSUM), mem.rd32(st + MST_S_FRAME),
 	       mem.rd32(st + MST_S_UNDERRUNS), mem.rd32(st + MST_S_STATE) & 0xFF, b.frame_beats * 8 * 60 / 1e6,
@@ -850,6 +885,198 @@ int main(int argc, char **argv)
 			run_frames(b, 2);
 			prev = check(b, "1080p ui + 1080p xrgb nearest background", lfb, 1, hw, hh, &prev);
 
+			// 8f - 8l (1.6). The sprite layer, under the DDR3 clear, with the
+			//     page on port 2 and the UI on port 1 as above
+			{
+				const uint32_t blk = HI_BASE + 0x800000u;     // the sprite block
+				const uint32_t src = HI_BASE + 0x810000u;     // sources
+				auto spr_put = [&](int i, const mst_sprite &sp) {
+					uint8_t raw[MST_SPR_SIZE];
+					mst_sprite_pack(&sp, raw);
+					for (uint32_t k = 0; k < MST_SPR_SIZE; k++) mem.wr(blk + i * MST_SPR_SIZE + k, raw[k]);
+				};
+				auto spr_reg = [&](const mst_sprite &sp) {
+					b.spr_src.push_back({ sp.base, sp.src_h * sp.stride, sp.stride });
+				};
+				auto premul = [&](uint32_t a, uint32_t n) {   // n ARGB8888 pixels
+					for (uint32_t i = 0; i < n; i++) {
+						uint8_t al = mem.rd(a + 4 * i + 3);
+						for (int c = 0; c < 3; c++) mem.wr(a + 4 * i + c, (uint8_t)(mem.rd(a + 4 * i + c) % (al + 1)));
+					}
+				};
+				// four palettes, the last premultiplied
+				fill_random(blk + MST_SPR_PAL_OFF, MST_SPR_PAL_MAX * MST_SPR_PAL_SIZE);
+				premul(blk + MST_SPR_PAL_OFF + 3 * MST_SPR_PAL_SIZE, 256);
+
+				// 8f. A carousel: the bilinear page at a sub-pixel position,
+				//     the 720p video and the 1:1 UI, five logos of 480x167
+				//     scaled 0.6 to 1.2 at sub-pixel positions, palettized
+				//     (straight and premultiplied) and one ARGB4444, their
+				//     rows end to end (stride = row: merged bursts)
+				static const struct { uint32_t x, w, h; uint32_t step; int32_t ox, oy; unsigned fmt, pal, op; } lg[5] = {
+					{ 10, 400, 139, 0x13333, 0, 0x2000, MST_FMT_PAL8, 0, 255 },
+					{ 420, 480, 166, 0x10000, 0x4000, 0x8000, MST_FMT_PPAL8, 3, 200 },
+					{ 905, 576, 200, 0xD555, -0x2000, 0x3000, MST_FMT_PAL8, 1, 128 },
+					{ 1490, 300, 104, 0x1999A, 0x1000, 0, MST_FMT_ARGB4444, 0, 255 },
+					{ 1795, 200, 167, 0x10000, 0, 0x7000, MST_FMT_PAL8, 2, 90 },
+				};
+				b.spr_src.clear();
+				for (int i = 0; i < 5; i++) {
+					mst_sprite sp;
+					memset(&sp, 0, sizeof(sp));
+					sp.enable = 1; sp.fmt = lg[i].fmt; sp.pal = lg[i].pal; sp.opacity = lg[i].op; sp.bilinear = 1;
+					sp.src_w = 480; sp.src_h = 167; sp.stride = 480 * mst_sprite_bpp(sp.fmt);
+					sp.base = src + i * 0x30000u;
+					sp.dst_x = lg[i].x; sp.dst_y = 400; sp.dst_w = lg[i].w; sp.dst_h = lg[i].h;
+					sp.step_x = sp.step_y = lg[i].step; sp.offs_x = lg[i].ox; sp.offs_y = lg[i].oy;
+					fill_random(sp.base, sp.src_h * sp.stride);
+					spr_put(i, sp);
+					spr_reg(sp);
+				}
+				d.seq += 2;
+				d.bg.bilinear = 1; d.bg.offs_x = 0x3A10; d.bg.offs_y = 0x8E00;
+				v.enable = 1;
+				d.spr_list = blk; d.spr_count = 5; d.spr_npal = 4;
+				write_desc(d);
+				run_frames(b, 2);
+				prev = check(b, "carousel: page + 720p video + ui + 5 sprites", lfb, 1, hw, hh, &prev);
+				if (!b.spr_cross) {
+					printf("[carousel] FAIL no merged burst\n");
+					total_fail++;
+				}
+
+				// 8g. Bandwidth: 8 ARGB4444 sprites on every line, 500 pixels
+				//     shrunk to 238 (1,000 bytes a row each: 8 KB a line on top
+				//     of the page's 7.7 KB and the UI's 7.7 KB)
+				{
+					const uint32_t hsrc = BUF0 + 0x200000u;
+					fill_random(hsrc, 500 * 1081 * 2);
+					b.spr_src.clear();
+					for (int i = 0; i < 8; i++) {
+						mst_sprite sp;
+						memset(&sp, 0, sizeof(sp));
+						sp.enable = 1; sp.fmt = MST_FMT_ARGB4444; sp.opacity = 255; sp.bilinear = 1; sp.swap_rb = i & 1;
+						sp.base = hsrc; sp.stride = 1000; sp.src_w = 500; sp.src_h = 1081;
+						sp.dst_x = 240 * i; sp.dst_y = 0; sp.dst_w = 238; sp.dst_h = 1080;
+						mst_scale_centered(500, 238, &sp.step_x, &sp.offs_x);
+						sp.step_y = 0x10000; sp.offs_y = 0x5000;
+						spr_put(i, sp);
+					}
+					b.spr_src.push_back({ hsrc, 1081 * 1000, 1000 });
+					d.seq += 2;
+					v.enable = 0;
+					d.spr_count = 8;
+					write_desc(d);
+					run_frames(b, 2);
+					prev = check(b, "8 sprites a line over the page and the ui", lfb, 1, hw, hh, &prev);
+				}
+
+				// 8h. Every format, nearest and bilinear, swapped, odd bases and
+				//     strides, scaled up and down, offsets off the source; ten
+				//     sprites on one band (the ninth and tenth left out); a
+				//     sprite cutting another, two starting together; three
+				//     left out (below the regions, a row of 1,200 bytes, its
+				//     palette not loaded): state bit 14
+				b.spr_src.clear();
+				{
+					int n = 0;
+					for (int i = 0; i < 10; i++) {
+						mst_sprite sp;
+						memset(&sp, 0, sizeof(sp));
+						sp.enable = 1; sp.fmt = (unsigned)(i % 8); sp.pal = (unsigned)(i % 3); sp.swap_rb = i % 3 == 0;
+						sp.bilinear = i & 1; sp.opacity = 255 - 17 * i;
+						uint32_t bpp = mst_sprite_bpp(sp.fmt);
+						sp.src_w = 96; sp.src_h = 64;
+						// bases off the 8-byte words, strides not multiples of 8
+						sp.base = src + 0x100000u + i * 0x8000u + (bpp == 4 ? 4 : bpp == 2 ? 2 : 3);
+						sp.stride = bpp == 4 ? 96 * 4 + 12 : bpp == 2 ? 96 * 2 + 6 : 96 + 5;
+						sp.dst_x = 10 + 160 * i; sp.dst_y = 100 + 3 * i; sp.dst_w = 150; sp.dst_h = 200 - 5 * i;
+						if (i % 3 == 0) { mst_scale_centered(96, 150, &sp.step_x, &sp.offs_x); mst_scale_centered(64, 200, &sp.step_y, &sp.offs_y); }
+						else if (i % 3 == 1) { sp.step_x = 0xB000; sp.step_y = 0x5000; sp.offs_x = -0x18000; sp.offs_y = 0x12345; }
+						else { sp.step_x = 0x14000; sp.step_y = 0x9000; sp.offs_x = 0x7FFF; sp.offs_y = -0x4000; }
+						fill_random(sp.base, sp.src_h * sp.stride);
+						if (sp.fmt == MST_FMT_PARGB8888)
+							for (uint32_t r = 0; r < sp.src_h; r++) premul(sp.base + r * sp.stride, sp.src_w);
+						spr_put(n++, sp);
+						spr_reg(sp);
+					}
+					// overlapping: A from 100 to 500, B from 300 (cuts A) to 400,
+					// C from 300 too (starts a pixel after B, cuts it), to 330
+					static const uint32_t ov[3][2] = { { 100, 400 }, { 300, 100 }, { 300, 30 } };
+					for (int i = 0; i < 3; i++) {
+						mst_sprite sp;
+						memset(&sp, 0, sizeof(sp));
+						sp.enable = 1; sp.fmt = MST_FMT_ARGB8888; sp.opacity = 230; sp.bilinear = i == 1;
+						sp.base = src + 0x200000u + i * 0x10000u; sp.stride = 256 * 4; sp.src_w = 256; sp.src_h = 50;
+						sp.dst_x = ov[i][0]; sp.dst_y = 500; sp.dst_w = ov[i][1]; sp.dst_h = 100;
+						sp.step_x = 0x8000; sp.step_y = 0x8000; sp.offs_x = 0x4000; sp.offs_y = 0x4000;
+						fill_random(sp.base, sp.src_h * sp.stride);
+						spr_put(n++, sp);
+						spr_reg(sp);
+					}
+					// left out
+					for (int i = 0; i < 3; i++) {
+						mst_sprite sp;
+						memset(&sp, 0, sizeof(sp));
+						sp.enable = 1; sp.opacity = 255; sp.src_w = 100; sp.src_h = 20;
+						sp.dst_x = 300 * i; sp.dst_y = 800; sp.dst_w = 100; sp.dst_h = 20; sp.step_x = sp.step_y = 0x10000;
+						if (i == 0) { sp.fmt = MST_FMT_RGB565; sp.base = MST_BUF0_ADDR - 0x1000; sp.stride = 200; }
+						if (i == 1) { sp.fmt = MST_FMT_ARGB4444; sp.src_w = 600; sp.base = src + 0x300000u; sp.stride = 1200; }
+						if (i == 2) { sp.fmt = MST_FMT_PAL8; sp.pal = 3; sp.base = src + 0x300000u; sp.stride = 100; }
+						spr_put(n++, sp);
+					}
+					d.seq += 2;
+					d.bg.enable = 0;
+					d.spr_count = (unsigned)n; d.spr_npal = 3;
+					write_desc(d);
+					run_frames(b, 2);
+					prev = check(b, "sprite formats, overlaps, ten on a band, three left out", lfb, 1, hw, hh, &prev);
+
+					// 8i. The same under the UI under the video (VIDEO_ABOVE_UI):
+					//     background, sprites, UI, video
+					d.seq += 2;
+					d.flags = MST_FLAG_ENABLE | MST_FLAG_VIDEO_ABOVE_UI;
+					d.bg.enable = 1;
+					v.enable = 1; v.opacity = 140;
+					write_desc(d);
+					run_frames(b, 2);
+					prev = check(b, "sprites with VIDEO_ABOVE_UI", lfb, 1, hw, hh, &prev);
+					v.opacity = 255;
+					d.flags = MST_FLAG_ENABLE;
+				}
+
+				// 8j. Eight bilinear RGB565 sprites shrunk 3x vertically: each
+				//     line needs 16 new rows (the cache holds 32)
+				b.spr_src.clear();
+				for (int i = 0; i < 8; i++) {
+					mst_sprite sp;
+					memset(&sp, 0, sizeof(sp));
+					sp.enable = 1; sp.fmt = MST_FMT_RGB565; sp.opacity = 255; sp.bilinear = 1;
+					sp.base = src + 0x400000u + i * 0x60000u; sp.stride = 400; sp.src_w = 200; sp.src_h = 900;
+					sp.dst_x = 240 * i; sp.dst_y = 200; sp.dst_w = 200; sp.dst_h = 300;
+					sp.step_x = 0x10000; mst_scale_centered(900, 300, &sp.step_y, &sp.offs_y);
+					fill_random(sp.base, sp.src_h * sp.stride);
+					spr_put(i, sp);
+					spr_reg(sp);
+				}
+				d.seq += 2;
+				d.bg.enable = 0; v.enable = 0;
+				d.spr_count = 8; d.spr_npal = 0;
+				write_desc(d);
+				run_frames(b, 2);
+				prev = check(b, "8 sprites shrunk 3x vertically", lfb, 1, hw, hh, &prev);
+
+				// 8k. A block past the regions' end: no sprites, state bit 13
+				d.seq += 2;
+				d.spr_list = MST_LAYER_END - MST_SPR_PAL_OFF - 2 * MST_SPR_PAL_SIZE; d.spr_npal = 3;
+				write_desc(d);
+				run_frames(b, 2);
+				prev = check(b, "sprite block past the regions", lfb, 1, hw, hh, &prev);
+
+				b.spr_src.clear();
+				d.spr_list = 0; d.spr_count = 0; d.spr_npal = 0;
+			}
+
 			d.bg.enable = 0;
 			v.enable = 1;
 		}
@@ -1029,9 +1256,9 @@ int main(int argc, char **argv)
 				f.out_w = hw; f.out_h = hh; f.lfb = lfb; f.fb_shown = 1; f.rd = model_rd;
 				mst_config c;
 				mst_ref_config(&f, nullptr, &c);
-				if ((mem.rd32(MST_STAT_ADDR + MST_S_STATE) & 0x7FF) != c.state) {
+				if ((mem.rd32(MST_STAT_ADDR + MST_S_STATE) & ST_MASK) != c.state) {
 					if (wrong < 5) printf("[corrupt %d] state %03x, expected %03x\n", t,
-					                      mem.rd32(MST_STAT_ADDR + MST_S_STATE) & 0x7FF, c.state);
+					                      mem.rd32(MST_STAT_ADDR + MST_S_STATE) & ST_MASK, c.state);
 					wrong++;
 				}
 			}
