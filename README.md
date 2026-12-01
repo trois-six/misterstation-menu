@@ -12,7 +12,8 @@ with the official core), but its background generator is replaced by a
   per-pixel alpha;
 * a video layer: planar YUV 4:2:0 (what FFmpeg decodes to), converted to
   RGB and scaled bilinearly into any rectangle;
-* an optional background image layer and a background colour;
+* an optional background image layer (nearest or bilinear, on a DDR
+  port of its own) and a background colour;
 * an opacity per layer, all described by a small table in DDR that
   MiSTerStation writes and the core reads once per frame.
 
@@ -48,6 +49,13 @@ layers are read from DDR by the core itself.
   clear); the fixed build passes the simulations and the synthesis
   check but is **not tested on the board yet** (design notes,
   section 13).
+
+* Stage B's first part (ABI 1.5, 2026-11-29): the background layer read
+  through a second DDR port (`ram2`, shared with ALSA, whose reads go
+  first) so that a full-width XRGB8888 page fits under a 1:1 1080p UI
+  and a video, and its bilinear sampling (sub-pixel camera positions);
+  bit-exact with the model in the simulations, **not tested on the
+  board yet** (design notes, section 14).
 
 See [docs/](docs/index.md): the [descriptor ABI](docs/compositor-abi.md)
 and the [design notes](docs/design.md).

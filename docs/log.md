@@ -1,6 +1,11 @@
 # Directory Update Log
 
+## 2026-12-01
+* **Update**: [Compositor menu core design](design.md): the ABI 1.5 bitstream (seed 1, 4 processors), its resources and timing against 1.4, all clocks met; what stage B leaves for stage C's sprite layer (section 14).
+
 ## 2026-11-29
+* **Update**: [Compositor menu core design](design.md): stage B's first part (ABI 1.5): `ram2` handed to the core under `MISTER_COMPOSITOR` (section 3, item 5), the second port's arbiter with ALSA first and the background's fetcher (section 4, "The second port"), the bilinear background's pixel path, the budgets with two ports, the bench's second port, ALSA model and new scenarios, the build, and in section 14 what MiSTerStation must do and what to test on the board.
+* **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.5: `BILINEAR` (bit 9 of the background's `ctrl`), the bilinear background's formulas, the background read through a second port (853 MB/s each).
 * **Update**: [Compositor menu core design](design.md) "Build results": the ABI 1.4 bitstream (seed 1), its resources and timing, all clocks met.
 * **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.4: layers may lie in the cores' DDR3 too (`0x21801000` - `0x3FFFFFFF`), for MiSTerStation's camera pages drawn ahead; written there only once the core's clear is done (state bit 11).
 

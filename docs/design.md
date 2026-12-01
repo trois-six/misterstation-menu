@@ -1,10 +1,10 @@
 ---
 type: Architecture
 title: Compositor menu core design
-description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, the memory clears at the core's load, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review and the fast clear still to test on the board, and the answers to the FPGA study's open questions."
+description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, the memory clears at the core's load, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review and the fast clear still to test on the board, stage B's second port and bilinear background (ABI 1.5), and the answers to the FPGA study's open questions."
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-29T18:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-01T07:00:00Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
@@ -14,6 +14,7 @@ sources:
   - { id: study, resource: "https://github.com/trois-six/misterstation/blob/main/docs/research/mister-fpga-acceleration.md", title: "MiSTerStation FPGA acceleration study" }
   - { id: clearing, resource: "https://github.com/trois-six/misterstation/blob/main/docs/research/mister-core-memory-clearing.md", title: "MiSTerStation: clearing the cores' memory under MiSTerStation (study, and the owner's decision of 2026-11-28)" }
   - { id: terminator, resource: ../sys/f2sdram_safe_terminator.sv, title: "The framework's f2sdram_safe_terminator (bursts completed on the port during a reset)" }
+  - { id: layers, resource: "https://github.com/trois-six/misterstation/blob/main/docs/research/mister-fpga-layered-composition.md", title: "MiSTerStation: a layered composition in the MiSTer's FPGA (stage B: the second port, the bilinear background)" }
 ---
 
 # Compositor menu core design
@@ -66,8 +67,17 @@ the composed picture.
 4. Command `0x40` (Main's `get_video_info`) reports Main's framebuffer
    while `LFB_EN` (`FB_EN` set, its format, size, base and stride), as the
    official menu's `FB_*` registers do; `ascal` still takes `FB_*`.
+5. **The second DDR port goes to the core** (ABI 1.5). The Template gives
+   the f2sdram port `ram2` to its `ddr_svc`, at the audio clock
+   (24.576 MHz), for ALSA's ring buffer and `ascal`'s 8 bpp palette. Under
+   the macro `ascal` never shows Main's framebuffer (`FB_EN` stays 0), so
+   the palette is never read: `ddr_svc` is left out, the port runs at the
+   core's `DDRAM_CLK` (133.33 MHz) and goes to `emu` (`DDRAM2_*`, reads
+   only), with ALSA's read requests (`ALSA_*`, in the audio clock, the
+   protocol of `sys/alsa.sv`). The core serves ALSA first and reads its
+   background layer with the rest (section 4, "The second port").
 
-About 100 changed lines in `sys_top.v` and `emu_ports.vh`, all behind
+About 130 changed lines in `sys_top.v` and `emu_ports.vh`, all behind
 the macro; without it `sys` is the Template's.
 
 # 4. Architecture
@@ -90,7 +100,10 @@ at any mode up to the line memories' limits.
 | Module | Role |
 |---|---|
 | `mst_compositor` | both sides: timing extraction, events and line-state exchange, descriptor read and status write, configuration, fetcher and DDR read master, blending chain, frame checksum |
-| `mst_rgb_layer` | UI and background pixel path: 4 source-line slots of 1024 x 64 bits, nearest sampling, pixel decoding, the UI's 8 bpp palette (latency 7) |
+| `mst_rgb_layer` | UI pixel path: 4 source-line slots of 1024 x 64 bits, nearest sampling, pixel decoding, the UI's 8 bpp palette (latency 7) |
+| `mst_bg_layer` | background pixel path (1.5): 4 source-line slots of 1024 x 64 bits in even / odd word banks, two copies (top / bottom line), nearest or bilinear sampling of the four decoded neighbours, every channel (latency 15) |
+| `mst_bg_fetch` | the background's line fetcher on the second port (1.5): its own slots, line, vertical DDAs, read FIFO and pace |
+| `mst_ram2_arb` | the second port (`ram2`) shared by ALSA's reads (first, across the audio clock) and `mst_bg_fetch` (1.5) |
 | `mst_yuv_layer` | video pixel path: luma and chroma DDAs, three `mst_bilin_plane`, colour matrix (latency 15) |
 | `mst_bilin_plane` | one 8-bit plane: 4 source-line slots in even / odd word banks, two copies (top / bottom line), bilinear interpolation |
 | `mst_blend` | source over destination with opacity, straight or premultiplied (latency 5) |
@@ -115,7 +128,9 @@ at any mode up to the line memories' limits.
   is left out of that line (the others are drawn); a bundle for another
   line leaves the line without layers.
 * Layers, blending: background over the base, then the lower and upper
-  of video / UI. The base is `ascal`'s pixel when Main's framebuffer is
+  of video / UI. The UI comes out of its path at stage 7 and is delayed;
+  the background (1.5) and the video come out at stage 15, where the
+  blends start. The base is `ascal`'s pixel when Main's framebuffer is
   off and no table is in use (the menu's noise, as on the official menu),
   else the table's colour (black by default). Output at stage 31; the
   syncs are delayed alike.
@@ -179,7 +194,40 @@ at any mode up to the line memories' limits.
   landed.
 * Line bursts are spaced by at least 1.25 clocks per beat: whatever a
   table asks, the compositor reads at most 853 MB/s (80 % of its
-  port's peak) on average.
+  port's peak) on average, on each of its two ports.
+
+## The second port (ABI 1.5)
+
+* **Why.** One port gives at most 853 MB/s, 12.6 KB a 1080p line: a
+  1:1 1080p ARGB UI (7.7 KB) and a full-width XRGB8888 background
+  (7.7 KB) need 15.4 KB, and the board underran every line at 996 MB/s
+  (the background study's step 0). The background now has a port of its
+  own: the Template's `ram2` (section 3, item 5), which ALSA uses at
+  about 0.2 MB/s.
+* **`mst_bg_fetch`**: the main fetcher's algorithm for one layer, on
+  `ram2`: four slots found by tag, each source line fetched once, up to
+  3 lines ahead (one line ahead when each output line needs new lines),
+  at most 3 bursts of 64 beats in flight, 853 MB/s at most. A bilinear
+  layer needs the top and the bottom source line of each output line;
+  at 1:1 consecutive lines share one, so it reads one new line per
+  output line, as the nearest layer. The compositor starts it with the
+  frame's configuration and stops it at the vertical sync; it reads the
+  next table once both fetchers are idle. The main fetcher keeps the
+  table, the status block, the palette, the UI and the video.
+* **`mst_ram2_arb`**: ALSA's request (a toggle and an address in the
+  audio clock) is synchronized (three registers) and put on the port as
+  soon as the background's fetcher presents no command or its command
+  is accepted; the fetcher then waits. ALSA's data comes after the beats
+  of the bursts already accepted, which the arbiter counts (at most 192
+  beats, about 1.5 us); it is latched and a ready toggle crosses back.
+  A command presented to the port is never withdrawn before it is
+  accepted. A read whose data never comes (a port reset) is forgotten
+  after 30 us without data.
+* **Power-up values.** The fetcher's read request and every other output
+  register get their power-up values in the module bodies (section 4,
+  "Power-up values in the module body"); `tools/check-kept.sh` also
+  checks that the second port's grant, ALSA's ready toggle and the
+  fetcher's read request are in the netlist.
 
 ## Memory clears (at the core's load)
 
@@ -272,6 +320,8 @@ GHDL for `ascal`, see section 6), 1080p60 output:
 | This core, no table, Main's 640x360 console x3 | 55 MB/s | noise: under 30 (estimate) | ~85 |
 | This core, 960x540 ARGB UI x2 + 640x360 video window (MiSTerStation's default today) | 145 MB/s | ~30 | ~175 |
 | This core, 1920x1080 ARGB UI + full-screen 720p video | 581 MB/s | ~30 | ~610 |
+| ABI 1.5, the same + a 1921x1081 XRGB8888 bilinear background on `ram2` | 581 + 499 MB/s | ~30 | ~1,110 |
+| ABI 1.5, 1920x1080 ARGB UI + the same background | 498 + 499 MB/s | ~30 | ~1,030 |
 | First design, 1080p UI + 720p video (for reference) | 581 | 746 | 1,327 |
 
 So the composed 1080p UI costs about what showing the same framebuffer
@@ -283,6 +333,15 @@ costs for the framebuffer alone. A 960x540 ARGB background x2 adds
 The DDR3 clear adds at most 853 MB/s of writes on the core's port for
 about 0.55 s after each load of the core, behind the compositor's reads
 (section 4, "Memory clears").
+
+From 1.5 the core reads through two ports, each capped at 853 MB/s
+(12.6 KB a 1080p line): `ram1` (the table, the status block, the UI, the
+video, and the DDR3 clear's writes) and `ram2` (the background, and
+ALSA's 8-byte reads, about 0.2 MB/s). The ceiling of the composition is
+then the DDR3 itself, shared with the CPU: about 1.3 GB/s for the FPGA
+with the CPU running (estimate of the layered composition study), and
+every 100 MB/s the FPGA reads slows the renderer by about 3.7 % (its
+step 0).
 
 **Port priorities.** The HPS SDRAM controller arbitrates its ports by
 priority and weight registers (`mppriority`, `mpweight_*` in the
@@ -355,6 +414,25 @@ See section 6 for the build's figures. Line memories: UI and background
   ends at `0x1807` (bits 11 and 12) and whose `0x124` holds the clear's
   length: 94.2 M clocks, 0.706 s, the restart included (the clear only
   uses the compositor's idle time).
+* **ABI 1.5** (2026-11-29): the bench gives the second port its own
+  random waits, latency and gaps, and runs an ALSA model in the audio
+  clock (24.576 MHz) all along: a read of its ring every 200 to 1,100
+  audio clocks, as `sys/alsa.sv` asks (address, toggle; data and a ready
+  pulse back). New scenarios, under the DDR3 clear: the 1:1 1080p ARGB
+  UI with the full-screen 720p video over a 1921x1081 XRGB8888 bilinear
+  page in the cores' DDR3 at a sub-pixel position (581 MB/s on `ram1`,
+  499 MB/s on `ram2`), the same without the video (498 + 499), a
+  premultiplied page scaled 1.5x with R/B swapped and partly off the
+  left and top edges at opacity 200, RGB565 and ARGB1555 pages shrunk 3x
+  vertically and 1.7x horizontally with odd bases and strides, and the
+  nearest page (`BILINEAR` clear) at 498 + 498 MB/s. **All match the
+  model with 0 mismatching pixels and no underrun**, every earlier
+  scenario still does (their backgrounds are nearest: 1.4's pixels),
+  and ALSA's 84,149 reads all return the ring's words, at most 1.22 us
+  after the request (its samples are 20.8 us apart). The whole bench
+  takes about 4 minutes. Under `just sim-stress` (both ports 40 % busy,
+  20 % gaps, latencies up to 200 clocks) every scenario passes too, 1.5's
+  included, and ALSA's reads take at most 2.24 us.
 * **DDR stress** (`MST_BUSY`, `MST_GAP`, `MST_LAT`), the 1:1 1080p UI +
   720p video case: no underrun up to 50 % wait states, 25 % read gaps and
   300 clocks (2.3 us) of latency; with 400 clocks the 3-burst limit no
@@ -431,6 +509,37 @@ menu`, fitter seed 1 in `menu.qsf`, about 8 minutes on an idle machine),
 `output_files/menu.rbf`; the script keeps the timing summary of each
 bitstream with its MD5 in `output_files/menu.timing.txt` and analyses
 the HDMI clock at Main's mode clocks (`tools/sta-hdmi.tcl`).
+
+Build of ABI 1.5 (stage B's second port and bilinear background,
+2026-12-01, commit `eb17695`, fitter seed 1, Quartus limited to 4
+processors (`QUARTUS_THREADS=4`), `menu.rbf` MD5
+`4a82b906cb4a5e64852d95872bd344d6`, not tested on the board), against
+the ABI 1.4 build below:
+
+| | Whole core | 1.4 | Compositor | `mst_bg_layer` | `mst_bg_fetch` | `mst_ram2_arb` |
+|---|---|---|---|---|---|---|
+| ALMs | 11,866 / 41,910 (28 %) | 11,072 | 4,551 (3,720) | 588 | 588 | 62 |
+| M10K blocks | 184 / 553 (33 %) | 163 | 124 (103) | 53 | 0 | 0 |
+| DSP blocks | 75 / 112 (67 %) | 62 | 42 (29) | 12 | 1 | 0 |
+| Registers | 20,798 | 19,622 | 9,244 | 940 | 752 | 135 |
+
+The UI's `mst_rgb_layer` is 165 ALMs and 34 M10K as before; the
+background's nearest `mst_rgb_layer` (143 ALMs, 34 M10K) is gone, its
+place taken by `mst_bg_layer` (bilinear: two copies of its lines, 12 DSP
+blocks for the four channels' interpolation). `tools/check-kept.sh`
+passes. Timing, slow 1100 mV 100 C model, all clocks met: worst setup
+slack +0.178 ns on the 100 MHz clock (`CLK_VIDEO`: the Template's
+`yc_out`, untouched; +1.115 ns in 1.4: the fit's variation), +0.371 ns on
+the HDMI clock (148.5 MHz; `ascal`'s output divider, the compositor's own
+paths +1.011 ns), +0.701 ns on `clk_mem` (the main fetcher's slot
+counters, as in 1.4), +1.623 ns on `clk_sys`, +1.819 ns on the HPS
+clock; worst hold +0.245 ns, recovery +3.471 ns, removal +1.044 ns. At
+Main's other modes: 185.203 MHz -0.962 ns (compositor -0.324 ns),
+209.318 MHz -1.584 ns (compositor -0.946 ns), both better than 1.4's.
+A first build of the same design (`ee54625`, all processors) met timing
+with +0.128 ns on the HDMI clock, its worst path the background layer's
+column plus line offset into the M10K blocks' address registers (5.9 ns
+of 6.7): that sum has its own pipeline stage since `538bd18`.
 
 Build of ABI 1.4 (layers in the cores' DDR3 too, 2026-11-29, commit
 `7ec6845`, fitter seed 1, `menu.rbf` MD5
@@ -834,3 +943,128 @@ MiSTerStation as found:
 [^study]: MiSTerStation FPGA acceleration study
 [^clearing]: MiSTerStation: clearing the cores' memory under MiSTerStation
 [^terminator]: The framework's f2sdram_safe_terminator
+[^layers]: MiSTerStation: a layered composition in the MiSTer's FPGA
+
+
+# 14. Stage B, first part: the second port and the bilinear background (ABI 1.5, 2026-11-29, not tested on the board)
+
+Stage B of MiSTerStation's layered composition study[^layers], the
+core's side of its first two items, decided by the owner on 2026-11-29:
+the background layer on a second DDR port, so that a full-width
+XRGB8888 camera page fits under a 1:1 1080p UI, and the background in
+XRGB8888 with bilinear sampling (sub-pixel camera positions, smooth
+zooms), the RGB565 and nearest paths kept. The master fade, a third
+plane, wrap, the UI's occupancy map and the video's effects are not
+done yet.
+
+| What | Change |
+|---|---|
+| `sys/sys_top.v`, `sys/emu_ports.vh` | under `MISTER_COMPOSITOR`: `ram2` at `DDRAM_CLK` and to `emu` (`DDRAM2_*`), ALSA's reads to `emu` (`ALSA_*`), `ddr_svc` left out (section 3, item 5) |
+| `rtl/mst/mst_ram2_arb.sv` | the second port: ALSA first, across the audio clock; the background's reads with the rest |
+| `rtl/mst/mst_bg_fetch.sv` | the background's fetcher on `ram2`: the main fetcher's slots and pace, the top and bottom lines of a bilinear layer |
+| `rtl/mst/mst_bg_layer.sv` | the background's pixel path: even / odd banks, two copies, the four neighbours decoded and interpolated per channel, nearest = bilinear without fractions |
+| `rtl/mst/mst_compositor.sv` | the background taken out of the main fetcher and its line state; `BILINEAR` parsed; the next table read once both fetchers are idle; version 1.5 |
+| `menu.sv` | `mst_ram2_arb` between `ram2`, ALSA and the compositor |
+| `model/` | `BILINEAR` in the model and its tests (whole-pixel positions give the nearest picture in every format) |
+| `sim/` | the second port, the ALSA model, the scenarios of section 6 |
+| `tools/mstctl.c` | `mstctl page UIOP` and `mstctl pan SECONDS` (below); `verify` reads the page |
+| `tools/check-kept.sh` | the second port's grant, ALSA's ready toggle and the fetcher's read request in the netlist |
+
+## Bandwidth
+
+Per 1080p60 output line (14.81 us), the study's census case of a camera
+page under the full UI:
+
+| Layer set | `ram1` | `ram2` | Total |
+|---|---|---|---|
+| 1:1 ARGB UI + XRGB8888 page | 7,680 B (498 MB/s) | 7,688 B (499 MB/s) | 997 MB/s |
+| + full-screen 720p video | 8,960 B (581 MB/s) | 7,688 B (499 MB/s) | 1,080 MB/s |
+| either port's cap | 12,630 B (853 MB/s) | 12,630 B (853 MB/s) | 1,707 MB/s |
+
+A bilinear page at 1:1 reads one new source line per output line (the
+line below is the next line's top one), as a nearest one: bilinear costs
+no bandwidth there. Shrunk 2x or more, each output line needs two new
+lines (as the video's shrinks). The renderer's slowdown at about
+1,000 MB/s of FPGA reads is about 37 %, extrapolated from step 0 of the
+background study; to measure.
+
+## What MiSTerStation's side must do
+
+* Read the core's version (status `0x104`) and use the page as a 32-bit
+  bilinear background only from `0x00010005`: write `BILINEAR` (bit 9 of
+  the background's `ctrl`) and XRGB8888 pages (`FMT` 0, or 2 for a
+  premultiplied page with transparency), base moved by whole pixels and
+  the fraction in `offs_x` / `offs_y` (`step` `0x10000` at 1:1), the
+  source one pixel wider and taller than the screen (the bilinear right
+  and bottom neighbours: 1921x1081). Before 1.5 keep stage A's RGB565
+  nearest page, which 1.5 still draws as before.
+* Its port of the model (the ABI fixture of
+  `scripts/check-compositor-fixture.sh`): `bilinear` in the RGB layer,
+  the bilinear background's pixel for the software fallback.
+* The page buffers in the cores' DDR3, written once the clear is done
+  (state bit 11, as for 1.4).
+* Nothing for audio: ALSA's ring is read by the core now, from the same
+  addresses, with the same protocol.
+
+## What it leaves for stage C
+
+Stage C's sprite layer takes two inputs from the Voodoo FPGA study: a
+non-blocking texture cache in front of a bilinear sampler, and burst
+merging of consecutive accesses at the port's arbiter. Stage B is laid
+out for them:
+
+* **The sampler is separate from its memory.** `mst_bg_layer`'s stages
+  from the four raw pixels on (decode, then the per-channel bilinear
+  arithmetic, 12 DSP blocks) depend on nothing but four texels and the
+  fractions: they can become a module fed either by the background's
+  line slots or by a sprite tile cache. A non-blocking cache serves hits
+  while a miss is fetched; the sampler only needs a valid flag per
+  texel quad, as the line slots' readiness is today (a late layer is
+  left out of the line, the others drawn).
+* **The fetchers already track bursts by destination.** Each read FIFO
+  entry carries its slot, first word and beats, and the data lands in
+  order: a merged burst (two consecutive requests to consecutive
+  addresses issued as one, within the 8-bit burst count of the port)
+  needs one more field, the beat at which the destination changes, not
+  a new structure. `mst_ram2_arb` passes B's bursts through unchanged and
+  counts their beats only, so merging can live in the fetcher or in the
+  arbiter.
+* **Bandwidth.** The census puts C's sprites at 7.7 to 23 KB a line on
+  top of the pages: `ram2` has about 5 KB a line left beside a full-width
+  page, `ram1` about 3.7 KB beside the 1080p UI and a 720p video. C
+  should therefore read sprites from whichever port has room, and favour
+  16-bit or palettized sprite formats, as the study says.
+
+## To test on the board
+
+With the new `menu.rbf` (MD5 `4a82b906cb4a5e64852d95872bd344d6`) copied to
+`/media/fat/misterstation/misterstation-menu.rbf`, MiSTerStation as found
+(it writes 1.4 tables: nothing it shows may change):
+
+1. **Nothing else broke**: version `0x00010005`, the frame counter
+   running, MiSTerStation's UI as before at 1920x1080 (stage A's RGB565
+   page during a carousel slide included), `mstctl status` 0 underruns,
+   the clears done (section 13).
+2. **Audio on the shared port**: the 440 Hz tone test of 2026-11-15
+   (written to `/dev/MrAudio`, tracked by the microphone) for 60 s with
+   the core composing, then for 60 s under `mstctl page` + `mstctl pan
+   60` (below): no drop, as on the official menu. ALSA's ring is now read
+   at the core's clock on a port shared with the background: this is the
+   test that matters most.
+3. **The page**: MiSTerStation stopped (`misterstation.sh --stop`), Main's
+   framebuffer at 1920x1080 ARGB, `mstctl page 255` then `mstctl verify`:
+   MATCH (the bilinear background under Main's framebuffer, the model's
+   checksum); then `mstctl page 128` (the page through the half
+   transparent framebuffer) and `verify` again.
+4. **Underruns at about 1 GB/s**: `mstctl pan 60` (the camera moving by
+   0.3 and 0.1 pixels a frame): 0 underrun lines; the webcam sees the
+   page glide without stepping or tearing. Again with `devmem_bw --force`
+   running (the CPU loading the DDR3), and with MiSTerStation's video
+   playing in the video layer: underruns counted, the renderer's
+   slowdown measured (`devmem_bw`'s figures against step 2 of section
+   10).
+5. **The port priorities** (`0xFFC250AC`, `0xFFC250B0` - `0xFFC250BC`,
+   read only): port 2's priority and weight, now that it carries 500 MB/s
+   instead of 0.2.
+6. `mstctl wipe`, `mstctl clear`, MiSTerStation restarted as found (the
+   page lies in the cores' DDR3: the next load of the core clears it).

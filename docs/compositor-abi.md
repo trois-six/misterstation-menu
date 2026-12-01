@@ -1,19 +1,21 @@
 ---
 type: Reference
 title: Compositor descriptor ABI
-description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.4), the regions its layers must lie in, the status block the core writes back (with the memory clears' status), and the exact pixel formulas of every layer."
-tags: [abi, compositor, descriptor, mister, fpga, video, yuv]
+description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.5), the regions its layers must lie in, the status block the core writes back (with the memory clears' status), the two DDR ports it reads through, and the exact pixel formulas of every layer, the bilinear background's included."
+tags: [abi, compositor, descriptor, mister, fpga, video, yuv, bilinear]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-29T20:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-11-29T23:00:00Z }
 sources:
   - { id: rtl, resource: ../rtl/mst/mst_compositor.sv, title: "Compositor RTL (descriptor parsing, fetcher, blending)" }
+  - { id: bg, resource: ../rtl/mst/mst_bg_layer.sv, title: "The background layer's pixel path, nearest or bilinear (1.5)" }
+  - { id: ram2, resource: ../rtl/mst/mst_ram2_arb.sv, title: "The second DDR port, shared with ALSA (1.5)" }
   - { id: clear, resource: ../rtl/mst/mst_ddr_clear.sv, title: "The DDR3 clear at the core's load" }
   - { id: model, resource: ../model/mst_ref.c, title: "Bit-exact reference model" }
   - { id: abi-h, resource: ../model/mst_abi.h, title: "ABI constants (C header)" }
   - { id: main, resource: "https://github.com/MiSTer-devel/Main_MiSTer/blob/7912f7693a2328ef5b53ac83be74d5c99b932a47/video.cpp", title: "Main_MiSTer video.cpp (FB_ADDR, video_fb_enable, fb_cmd)" }
 ---
 
-# Compositor descriptor ABI (version 1.4)
+# Compositor descriptor ABI (version 1.5)
 
 The menu core composes up to three layers into the HDMI picture, after
 the scaler: a background image, a video (planar YUV 4:2:0) and the UI
@@ -95,8 +97,15 @@ that region.
 * Any vertical and horizontal scale works: a video shrunk 8x vertically
   is fetched one output line ahead of the display (the core keeps the
   two lines of the line on screen and of the next one).
-* The core never reads more than 4 beats per 5 clocks of its port on
-  average (853 MB/s), whatever the table asks.
+* The core never reads more than 4 beats per 5 clocks of each of its
+  ports on average (853 MB/s), whatever the table asks. From 1.5 it
+  reads through two ports: the table, the status block, the UI and the
+  video through the core's own (`ram1`), the background through the
+  second (`ram2`), which it shares with ALSA, whose reads go first[^ram2].
+  So the background no longer takes the UI's bandwidth: a full-width
+  XRGB8888 background (7,680 bytes a line at 1080p) fits under a 1:1
+  1080p UI and a video, which together would need about 18.4 KB a line
+  from one port (12.6 KB at most).
 
 ## Table layout
 
@@ -105,7 +114,7 @@ that region.
 | Offset | Field | |
 |---|---|---|
 | 0x000 | `MAGIC` | `0x4354534D` ("MSTC") |
-| 0x004 | `VERSION` | major 1 in the high half, minor in the low half (`0x00010003`; the core accepts any minor) |
+| 0x004 | `VERSION` | major 1 in the high half, minor in the low half (`0x00010005`; the core accepts any minor) |
 | 0x008 | `seq` | sequence lock, see above |
 | 0x00C | `flags` | bit 0 `ENABLE`, bit 1 `VIDEO_ABOVE_UI` |
 | 0x010 | `bg_color` | `0x00RRGGBB`, under every layer |
@@ -117,7 +126,7 @@ that region.
 
 | Offset | Field | |
 |---|---|---|
-| +0x00 | `ctrl` | bit 0 `EN`; bit 1 `FOLLOW_LFB` (UI only); bits 6:4 `FMT`; bit 8 `SWAP_RB`; bits 23:16 `OPACITY` |
+| +0x00 | `ctrl` | bit 0 `EN`; bit 1 `FOLLOW_LFB` (UI only); bits 6:4 `FMT`; bit 8 `SWAP_RB`; bit 9 `BILINEAR` (background only, 1.5; reserved on the UI); bits 23:16 `OPACITY` |
 | +0x04 | `base` | physical byte address |
 | +0x08 | `stride` | bytes, bits 15:0 |
 | +0x0C | `src` | `width \| height << 16` |
@@ -133,6 +142,18 @@ that region.
 premultiplied, 3 RGB565 (opaque), 4 ARGB1555 (1-bit alpha). Pixels are
 little-endian `u32 0xAARRGGBB` / `u16 RRRRRGGGGGGBBBBB` /
 `u16 ARRRRRGGGGGBBBBB`; `SWAP_RB` exchanges red and blue.
+
+`BILINEAR` (1.5, the background layer): the layer is sampled bilinearly[^bg],
+as the video's planes, in every format: a camera position may be a
+fraction of a pixel (`offs_x`, `offs_y`) and a zoom is smooth. Each
+output line then needs two source lines (the top and the bottom one of
+its position), which the core fetches once each, as for the video. With
+the bit clear the layer is nearest, exactly as in 1.4 and earlier; with
+the bit set and whole-pixel positions (`step` a multiple of `0x10000`,
+`offs` too) the picture is the nearest one, bit for bit. Bilinear sampling
+interpolates every channel separately, alpha too: a straight-alpha
+(`FMT` 1, 4) source then bleeds the colour of transparent pixels into
+its edges, a premultiplied one (`FMT` 2) does not.
 
 `FOLLOW_LFB` (UI): base, stride, size and pixel layout come from Main's
 framebuffer registers (`LFB_*`, what Main programmed with `fb_cmd` or for
@@ -198,7 +219,7 @@ Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
 | Offset | Field | |
 |---|---|---|
 | 0x100 | magic | `0x5354534D` ("MSTS") |
-| 0x104 | version | `0x00010003` (the core's ABI version) |
+| 0x104 | version | `0x00010005` (the core's ABI version) |
 | 0x108 | frame | frames since the core started |
 | 0x10C | applied seq | `seq` of the table in use |
 | 0x110 | state | bit 0 table in use, 1 Main shows the framebuffer, 2 `LFB_EN`, 3 last read torn, 4 guard mismatch, 5 bad magic or version, 6 `ENABLE` clear, 7 noise background, 8 UI layer outside the regions, 9 background layer outside the regions, 10 video plane outside the regions (bits 8 - 10: 1.2), 11 the DDR3 from `0x24000000` to `0x3FFFFFFF` cleared since the core's load, 12 the SDRAM add-on's first 32 MiB cleared since the core's last reset (bits 11 - 12: 1.3) |
@@ -227,8 +248,12 @@ nothing has to wait for them (a game's launch does not, as with the
 official menu core). 1.4 lets layers lie in the cores' DDR3 too
 (`0x24000000` - `0x3FFFFFFF`, see "Regions"): MiSTerStation's camera
 pages, drawn ahead there. A table that kept to the 1.2 regions is shown
-as by 1.3. The table's layout is unchanged, and the core accepts any
-table of major version 1.
+as by 1.3. 1.5 reads the background layer through a second port
+(`ram2`, shared with ALSA) and adds `BILINEAR` to its `ctrl` (bit 9,
+reserved and written as zero before): a table of 1.4 or earlier is shown
+as by 1.4, with more bandwidth left for the UI and the video. The
+table's layout is unchanged, and the core accepts any table of major
+version 1.
 
 ## Pixel formulas
 
@@ -246,9 +271,10 @@ wrapping).
 
 * Nearest (RGB layers): `i = clamp(ax >> 16, 0, w - 1)`, 0 when
   `ax < 0`; the same for lines.
-* Bilinear (video): `i0 = clamp(ax >> 16, 0, w - 1)`,
-  `i1 = i0 + 1`, except `i1 = i0` when `ax < 0` or `i0 = w - 1`;
-  `f = (ax >> 8) & 255`.
+* Bilinear (video, and the background with `BILINEAR`):
+  `i0 = clamp(ax >> 16, 0, w - 1)`, `i1 = i0 + 1`, except `i1 = i0`
+  when `ax < 0` or `i0 = w - 1`; `f = (ax >> 8) & 255`; the same for
+  lines (`j0`, `j1`, `fy` from `ay`). `i0` is the nearest `i`.
 
 **Bilinear sample** of a plane (A, B: top line at `i0`, `i1`; C, D:
 bottom line):
@@ -271,6 +297,12 @@ G, B likewise
 `v << 2 | v >> 4`; XRGB8888 and RGB565 have alpha 255, ARGB1555 255 or 0.
 The video's alpha is 255.
 
+**Bilinear background** (1.5): the four source pixels `(i0, j0)`,
+`(i1, j0)`, `(i0, j1)`, `(i1, j1)` are decoded first (R, G, B, A), then
+each of the four channels is the bilinear sample above with `A`, `B`,
+`C`, `D` the channel of those pixels in that order. With `fx = fy = 0`
+the result is the first pixel.
+
 **Blending**, per channel, source `s` with alpha `a` over destination
 `d`, layer opacity `op`:
 
@@ -287,6 +319,8 @@ out   = min(255, (s * ws + d * wd + 128) >> 8)
 (premultiplied pixels with `a = 0` must have `s = 0`).
 
 [^rtl]: Compositor RTL
+[^bg]: The background layer's pixel path
+[^ram2]: The second DDR port, shared with ALSA
 [^clear]: The DDR3 clear at the core's load
 [^model]: Bit-exact reference model
 [^abi-h]: ABI constants
