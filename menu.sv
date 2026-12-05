@@ -177,6 +177,14 @@ mst_ddr_clear ddr_clear
 	.ddr_busy(clr_busy)
 );
 
+// the ports as the masters below share them, before the rasterizer's
+// arbiters (p1, p2), and the rasterizer's side (r1, r2)
+wire [28:0] p1_addr, p2_addr, r1_addr, r2_addr;
+wire  [7:0] p1_burst, p1_be, p2_burst, r1_burst, r1_be, r2_burst;
+wire [63:0] p1_din, r1_din;
+wire        p1_rd, p1_we, p1_busy, p1_dout_ready, p2_rd, p2_busy, p2_dout_ready;
+wire        r1_rd, r1_we, r1_busy, r1_dout_ready, r2_rd, r2_busy, r2_dout_ready;
+
 wire [28:0] cmp_addr;
 wire  [7:0] cmp_burst, cmp_be;
 wire [63:0] cmp_din;
@@ -189,8 +197,8 @@ mst_ddr_arb ddr_arb
 	.a_addr(cmp_addr), .a_burst(cmp_burst), .a_rd(cmp_rd), .a_we(cmp_we), .a_din(cmp_din), .a_be(cmp_be), .a_busy(cmp_busy),
 	.b_addr(clr_addr), .b_burst(clr_burst), .b_rd(1'b0), .b_we(clr_we), .b_din(clr_din), .b_be(clr_be), .b_busy(clr_busy),
 
-	.ddr_addr(DDRAM_ADDR), .ddr_burst(DDRAM_BURSTCNT), .ddr_rd(DDRAM_RD), .ddr_we(DDRAM_WE),
-	.ddr_din(DDRAM_DIN), .ddr_be(DDRAM_BE), .ddr_busy(DDRAM_BUSY), .ddr_dout_ready(DDRAM_DOUT_READY)
+	.ddr_addr(p1_addr), .ddr_burst(p1_burst), .ddr_rd(p1_rd), .ddr_we(p1_we),
+	.ddr_din(p1_din), .ddr_be(p1_be), .ddr_busy(p1_busy), .ddr_dout_ready(p1_dout_ready)
 );
 
 // The second port (ram2, ABI 1.5): ALSA's reads first, the compositor's
@@ -209,8 +217,48 @@ mst_ram2_arb ram2_arb
 
 	.b_addr(bg_addr), .b_burst(bg_burst), .b_rd(bg_rd), .b_busy(bg_busy), .b_dout_ready(bg_dout_ready),
 
-	.ddr_addr(DDRAM2_ADDR), .ddr_burst(DDRAM2_BURSTCNT), .ddr_rd(DDRAM2_RD), .ddr_busy(DDRAM2_BUSY),
-	.ddr_dout(DDRAM2_DOUT), .ddr_dout_ready(DDRAM2_DOUT_READY)
+	.ddr_addr(p2_addr), .ddr_burst(p2_burst), .ddr_rd(p2_rd), .ddr_busy(p2_busy),
+	.ddr_dout(DDRAM2_DOUT), .ddr_dout_ready(p2_dout_ready)
+);
+
+// The rasterizer (ABI 1.7-draft, P0: docs/rasterizer.md) takes what the
+// port's masters above leave on each port (mst_rast_arb): they see their
+// own read data only, exactly as without it.
+
+mst_rast_arb rast_arb1
+(
+	.clk(clk_mem),
+	.a_addr(p1_addr), .a_burst(p1_burst), .a_rd(p1_rd), .a_we(p1_we), .a_din(p1_din), .a_be(p1_be),
+	.a_busy(p1_busy), .a_dout_ready(p1_dout_ready),
+	.b_addr(r1_addr), .b_burst(r1_burst), .b_rd(r1_rd), .b_we(r1_we), .b_din(r1_din), .b_be(r1_be),
+	.b_busy(r1_busy), .b_dout_ready(r1_dout_ready),
+	.ddr_addr(DDRAM_ADDR), .ddr_burst(DDRAM_BURSTCNT), .ddr_rd(DDRAM_RD), .ddr_we(DDRAM_WE), .ddr_din(DDRAM_DIN),
+	.ddr_be(DDRAM_BE), .ddr_busy(DDRAM_BUSY), .ddr_dout_ready(DDRAM_DOUT_READY)
+);
+
+wire        r2_we_unused;
+wire [63:0] r2_din_unused;
+wire  [7:0] r2_be_unused;
+
+mst_rast_arb rast_arb2
+(
+	.clk(clk_mem),
+	.a_addr(p2_addr), .a_burst(p2_burst), .a_rd(p2_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),
+	.a_busy(p2_busy), .a_dout_ready(p2_dout_ready),
+	.b_addr(r2_addr), .b_burst(r2_burst), .b_rd(r2_rd), .b_we(1'b0), .b_din(64'd0), .b_be(8'hFF),
+	.b_busy(r2_busy), .b_dout_ready(r2_dout_ready),
+	.ddr_addr(DDRAM2_ADDR), .ddr_burst(DDRAM2_BURSTCNT), .ddr_rd(DDRAM2_RD), .ddr_we(r2_we_unused), .ddr_din(r2_din_unused),
+	.ddr_be(r2_be_unused), .ddr_busy(DDRAM2_BUSY), .ddr_dout_ready(DDRAM2_DOUT_READY)
+);
+
+mst_raster raster
+(
+	.clk(clk_mem), .reset(rst_v[1]), .clr_done(ddr_clr_done),
+	.m1_addr(r1_addr), .m1_burst(r1_burst), .m1_rd(r1_rd), .m1_we(r1_we), .m1_din(r1_din), .m1_be(r1_be),
+	.m1_busy(r1_busy), .m1_dout(DDRAM_DOUT), .m1_dout_ready(r1_dout_ready),
+	.m2_addr(r2_addr), .m2_burst(r2_burst), .m2_rd(r2_rd),
+	.m2_busy(r2_busy), .m2_dout(DDRAM2_DOUT), .m2_dout_ready(r2_dout_ready),
+	.active()
 );
 
 ////////////////////////////  MT32pi  //////////////////////////////////
@@ -441,7 +489,7 @@ mst_compositor compositor
 	.ddr_be(cmp_be),
 	.ddr_busy(cmp_busy),
 	.ddr_dout(DDRAM_DOUT),
-	.ddr_dout_ready(DDRAM_DOUT_READY),
+	.ddr_dout_ready(p1_dout_ready),
 
 	.ddr2_addr(bg_addr),
 	.ddr2_burst(bg_burst),
