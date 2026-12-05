@@ -97,7 +97,7 @@ static const uint32_t ALSA_RING_SIZE = 0x10000u;
 
 // the state bits a scenario checks: all but the clears' (11, 12), which run
 // on their own
-static const uint32_t ST_MASK = 0x7FFu | MST_ST_REJ_SPRLIST | MST_ST_REJ_SPRITE;
+static const uint32_t ST_MASK = 0x7FFu | MST_ST_REJ_SPRLIST | MST_ST_REJ_SPRITE | MST_ST_REJ_LAYER2;
 
 // the scaler's picture (the core's noise in the real thing)
 static void scaler_px(uint32_t x, uint32_t y, uint8_t rgb[3])
@@ -472,9 +472,12 @@ static void fill_random(uint32_t a, uint32_t n)
 
 static void write_desc(const mst_desc &d)
 {
-	uint8_t raw[MST_DESC_SIZE];
+	uint8_t raw[MST_DESC_SIZE], l2[MST_L2_SIZE];
 	mst_desc_pack(&d, raw);
 	for (uint32_t i = 0; i < MST_DESC_SIZE; i++) mem.wr(MST_DESC_ADDR + i, raw[i]);
+	// 1.7: layer 2's descriptor, read by the core only with MST_FLAG_LAYER2
+	mst_layer2_pack(&d, l2);
+	for (uint32_t i = 0; i < MST_L2_SIZE; i++) mem.wr(MST_L2_ADDR + i, l2[i]);
 }
 
 static void clear_desc()
@@ -884,6 +887,82 @@ int main(int argc, char **argv)
 			write_desc(d);
 			run_frames(b, 2);
 			prev = check(b, "1080p ui + 1080p xrgb nearest background", lfb, 1, hw, hh, &prev);
+
+			// 8m - 8p (1.7). Layer 2, the background's twin right over it:
+			//     a cross-fade of two 1280x720 XRGB8888 pictures stretched
+			//     1.5x (a system carousel's backgrounds), the outgoing one
+			//     in the background fading out, the incoming one in layer 2
+			//     fading in and 24 pixels into its slide, under the 1:1
+			//     UI: port 2 about 6.8 KB a line, 10.2 KB at most
+			{
+				const uint32_t pa = pg, pb = pg + 0x400000u;
+				const mst_rgb_layer keep_bg = d.bg;
+				mst_rgb_layer pic;
+				memset(&pic, 0, sizeof(pic));
+				pic.enable = 1; pic.fmt = MST_FMT_XRGB8888; pic.bilinear = 1;
+				pic.stride = 1280 * 4; pic.src_w = 1280; pic.src_h = 720;
+				pic.dst_x = 0; pic.dst_y = 0; pic.dst_w = 1920; pic.dst_h = 1080;
+				mst_scale_centered(1280, 1920, &pic.step_x, &pic.offs_x);
+				mst_scale_centered(720, 1080, &pic.step_y, &pic.offs_y);
+				d.seq += 2;
+				d.flags |= MST_FLAG_LAYER2;
+				d.bg = pic; d.bg.base = pa; d.bg.opacity = 0x77;
+				d.layer2 = pic; d.layer2.base = pb; d.layer2.opacity = 0x87;
+				d.layer2.dst_x = 24; d.layer2.dst_w = 1896;
+				write_desc(d);
+				run_frames(b, 2);
+				prev = check(b, "1.7 cross-fade: 1280x720 background + layer 2, 1:1 ui", lfb, 1, hw, hh, &prev);
+
+				// the same with the 720p video over both (port 1 about 10.7 KB a line)
+				d.seq += 2;
+				v.enable = 1;
+				d.layer2.dst_x = 7; d.layer2.dst_w = 1913; d.layer2.offs_x += 0x5000;
+				write_desc(d);
+				run_frames(b, 2);
+				prev = check(b, "1.7 cross-fade under the 720p video and the ui", lfb, 1, hw, hh, &prev);
+
+				// the next step: the pictures swap layers, layer 2 swapped
+				// R/B, premultiplied, sliding out of the left edge (clipped
+				// by its offset), with VIDEO_ABOVE_UI
+				d.seq += 2;
+				d.flags |= MST_FLAG_VIDEO_ABOVE_UI;
+				d.bg.base = pb; d.bg.opacity = 255;
+				d.layer2.base = pa; d.layer2.opacity = 0x40; d.layer2.fmt = MST_FMT_PARGB8888; d.layer2.swap_rb = 1;
+				d.layer2.dst_x = 0; d.layer2.dst_w = 1900; d.layer2.offs_x = pic.offs_x + 20 * (int32_t)pic.step_x;
+				write_desc(d);
+				run_frames(b, 2);
+				prev = check(b, "1.7 swapped pictures, premultiplied layer 2 off the left edge, video above", lfb, 1,
+				             hw, hh, &prev);
+
+				// layer 2 outside the regions: left out, state bit 15
+				d.seq += 2;
+				d.flags &= ~MST_FLAG_VIDEO_ABOVE_UI;
+				d.layer2.fmt = MST_FMT_XRGB8888; d.layer2.swap_rb = 0;
+				d.layer2.base = 0x21000000u;
+				write_desc(d);
+				run_frames(b, 2);
+				prev = check(b, "1.7 layer 2 outside the regions", lfb, 1, hw, hh, &prev);
+				if (!(prev.state & MST_ST_REJ_LAYER2)) {
+					printf("[layer 2] FAIL no state bit 15\n");
+					total_fail++;
+				}
+
+				// without the flag a valid layer 2 at 0x200 is ignored (a
+				// writer of 1.6)
+				d.seq += 2;
+				d.layer2.base = pb;
+				d.flags &= ~MST_FLAG_LAYER2;
+				write_desc(d);
+				run_frames(b, 2);
+				prev = check(b, "1.7 layer 2 without its flag: ignored", lfb, 1, hw, hh, &prev);
+
+				// back to the page of 8b for what follows
+				d.seq += 2;
+				v.enable = 0;
+				d.bg = keep_bg;
+				memset(&d.layer2, 0, sizeof(d.layer2));
+				write_desc(d);
+			}
 
 			// 8f - 8l (1.6). The sprite layer, under the DDR3 clear, with the
 			//     page on port 2 and the UI on port 1 as above
