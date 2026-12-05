@@ -26,6 +26,7 @@ so a local run and a CI run check the same things.
 | `just clear` | `make -C sim clear`: the DDR3 clear through the arbiter (the whole range, under load, with resets) and the SDRAM's size probe and clear on the official controller against a model of the module | `verilator` |
 | `just sim` | `make -C sim`: the compositor testbench, every composed frame compared pixel for pixel with the C model, the DDR3 clear running under it | `verilator` |
 | `just sim-stress` | the same with the DDR under stress (`MST_BUSY=40 MST_GAP=20 MST_LAT=200`) | `verilator` |
+| `just raster` | `make -C sim raster`: the rasterizer (ABI 1.8-draft) behind its port arbiters against its model, under random port waits; `just raster-fast` runs the throughput scenes without waits | `verilator` |
 | `just tools` | `make -C tools`: `mstctl` and `devmem_bw` cross-built for the DE10-Nano | zig (`python-zig`) |
 | `just ci` | all of the above | |
 | `just release-rbf` | checks and packages a core compiled on the PC (below) | |

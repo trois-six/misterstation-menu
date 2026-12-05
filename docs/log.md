@@ -1,6 +1,7 @@
 # Directory Update Log
 
 ## 2026-12-05
+* **Creation**: [The rasterizer prototype (P0)](rasterizer.md): the textured-quad rasterizer's prototype (ABI 1.8-draft): what it draws, the control block, descriptor and status, the modules and the ports beside the compositor, the arithmetic without DSP blocks, the model's exactness against MiSTerStation's software renderer, the bench, the build, the board's measurements (132 Mpx/s on blended bilinear quads, carbon-batocera's half-size frame in 17 ms, no underrun with a half-size page, bit-exact), and how it sits beside layer 2.
 * **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.7: layer 2, the background's twin composed right over it, its descriptor at `0x200` behind the header's flag bit 2, state bit 15, the order of the layers.
 * **Update**: [Compositor menu core design](design.md): section 16, the second picture layer (ABI 1.7): the changes, the choices (the background's twin, a descriptor beside the table behind a flag, the second port behind the background), the bandwidth, the model's and the bench's checks, the build (fitter seed 3) and its timing.
 
