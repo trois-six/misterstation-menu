@@ -180,11 +180,15 @@ static uint8_t bil_mem[64 * 1024];
 static uint8_t bounds_raw_bil[MST_DESC_SIZE];
 static uint8_t rnd8(void);
 
+static uint8_t raw_l2[MST_L2_SIZE];
+
 static uint8_t bil_rd(void *ctx, uint32_t a)
 {
 	(void)ctx;
 	if (a >= MST_DESC_ADDR && a < MST_DESC_ADDR + MST_DESC_SIZE)
 		return bounds_raw_bil[a - MST_DESC_ADDR];
+	if (a >= MST_L2_ADDR && a < MST_L2_ADDR + MST_L2_SIZE)
+		return raw_l2[a - MST_L2_ADDR];
 	return a >= MST_BUF0_ADDR && a - MST_BUF0_ADDR < sizeof(bil_mem) ? bil_mem[a - MST_BUF0_ADDR] : 0;
 }
 
@@ -262,6 +266,131 @@ static void test_bilinear_layer(void)
 	mst_desc_pack(&d, bounds_raw_bil);
 	mst_ref_config(&f, NULL, &cfg);
 	CHECK(!cfg.layer[0].bilinear, "the UI is never bilinear");
+}
+
+/* 1.7: layer 2, the background's twin right over it, read at MST_L2_ADDR
+ * only with MST_FLAG_LAYER2 */
+static void compose_desc(const struct mst_desc *d, struct mst_config *cfg, uint8_t *rgb)
+{
+	struct mst_frame f;
+	bil_frame(&f);
+	mst_desc_pack(d, bounds_raw_bil);
+	mst_layer2_pack(d, raw_l2);
+	mst_ref_config(&f, NULL, cfg);
+	mst_ref_compose(&f, cfg, rgb);
+}
+
+static void test_layer2(void)
+{
+	static uint8_t a[64 * 32 * 3], b[64 * 32 * 3], c[64 * 32 * 3];
+	struct mst_desc d, e;
+	struct mst_config cfg;
+	struct mst_rgb_layer pic;
+	uint8_t raw[MST_L2_SIZE];
+
+	for (uint32_t i = 0; i < sizeof(bil_mem); i++) bil_mem[i] = rnd8();
+	memset(&pic, 0, sizeof(pic));
+	pic.enable = 1; pic.opacity = 255; pic.fmt = MST_FMT_XRGB8888; pic.bilinear = 1;
+	pic.base = MST_BUF0_ADDR + 16; pic.stride = 160; pic.src_w = 40; pic.src_h = 20;
+	pic.dst_x = 0; pic.dst_y = 0; pic.dst_w = 64; pic.dst_h = 32;
+	mst_scale_centered(40, 64, &pic.step_x, &pic.offs_x);
+	mst_scale_centered(20, 32, &pic.step_y, &pic.offs_y);
+
+	/* pack / unpack */
+	memset(&d, 0, sizeof(d));
+	d.layer2 = pic;
+	d.layer2.swap_rb = 1;
+	d.layer2.offs_x = -12345;
+	mst_layer2_pack(&d, raw);
+	memset(&e, 0, sizeof(e));
+	mst_layer2_unpack(raw, &e);
+	CHECK(!memcmp(&d.layer2, &e.layer2, sizeof(pic)), "layer 2 pack / unpack");
+	CHECK(raw[MST_L_CTRL + 1] & 2, "layer 2's BILINEAR is bit 9");
+
+	/* without the flag, whatever lies at 0x200 is ignored: the frame of 1.6 */
+	memset(&d, 0, sizeof(d));
+	d.seq = 2;
+	d.flags = MST_FLAG_ENABLE;
+	d.bg_color = 0x102030;
+	d.bg = pic;
+	d.bg.opacity = 200;
+	compose_desc(&d, &cfg, a);
+	d.layer2 = pic;
+	d.layer2.base += 4;
+	compose_desc(&d, &cfg, b);
+	CHECK(!cfg.layer[2].enable && !memcmp(a, b, sizeof(a)), "layer 2 ignored without its flag");
+
+	/* the background's twin: the same picture in layer 2 alone, the same frame */
+	memset(&d, 0, sizeof(d));
+	d.seq = 2;
+	d.flags = MST_FLAG_ENABLE | MST_FLAG_LAYER2;
+	d.bg_color = 0x102030;
+	d.layer2 = pic;
+	d.layer2.opacity = 200;
+	compose_desc(&d, &cfg, b);
+	CHECK(cfg.layer[2].enable && !memcmp(a, b, sizeof(a)), "layer 2 alone draws as the background");
+
+	/* a cross-fade: layer 2 over the background, each pixel the second
+	 * blend over the first */
+	d.bg = pic;
+	d.bg.opacity = 0x77;
+	d.layer2 = pic;
+	d.layer2.base = MST_BUF0_ADDR + 8000;
+	d.layer2.opacity = 0x87;
+	d.layer2.dst_x = 5;
+	d.layer2.dst_w = 59;
+	compose_desc(&d, &cfg, c);
+	e = d;
+	e.flags = MST_FLAG_ENABLE;
+	compose_desc(&e, &cfg, a);   /* the background alone */
+	{
+		int bad = 0;
+		for (uint32_t y = 0; y < 32; y++)
+			for (uint32_t x = 0; x < 64; x++) {
+				uint8_t px[4];
+				const uint8_t *o = c + 3 * (y * 64 + x), *u = a + 3 * (y * 64 + x);
+				if (x < 5) {
+					bad += memcmp(o, u, 3) != 0;
+					continue;
+				}
+				{
+					struct mst_frame f;
+					bil_frame(&f);
+					mst_desc_pack(&d, bounds_raw_bil);
+					mst_layer2_pack(&d, raw_l2);
+					mst_ref_config(&f, NULL, &cfg);
+				}
+				/* the layer's own pixel, from a frame of layer 2 alone over black */
+				(void)px;
+				for (int ch = 0; ch < 3; ch++) {
+					uint32_t ay = cfg.layer[2].offs_y + y * cfg.layer[2].step_y;
+					uint32_t ax = cfg.layer[2].offs_x + (x - 5) * cfg.layer[2].step_x;
+					uint32_t x0, x1, y0, y1;
+					uint8_t fx, fy, t[4];
+					mst_bilinear_index((int32_t)ax, 40, &x0, &x1, &fx);
+					mst_bilinear_index((int32_t)ay, 20, &y0, &y1, &fy);
+					t[0] = bil_mem[8000 + 160 * y0 + 4 * x0 + 2 - ch];
+					t[1] = bil_mem[8000 + 160 * y0 + 4 * x1 + 2 - ch];
+					t[2] = bil_mem[8000 + 160 * y1 + 4 * x0 + 2 - ch];
+					t[3] = bil_mem[8000 + 160 * y1 + 4 * x1 + 2 - ch];
+					bad += o[ch] != mst_blend(mst_bilinear(t[0], t[1], t[2], t[3], fx, fy), u[ch], 255, 0x87, 0);
+				}
+			}
+		CHECK(!bad, "cross-fade: layer 2 over the background (%d mismatches)", bad);
+	}
+
+	/* under the video and the UI, with VIDEO_ABOVE_UI too: the same order */
+	d.flags |= MST_FLAG_VIDEO_ABOVE_UI;
+	compose_desc(&d, &cfg, b);
+	CHECK(!memcmp(b, c, sizeof(b)), "layer 2 under the others with VIDEO_ABOVE_UI");
+
+	/* outside the regions: left out, state bit 15 */
+	d.flags = MST_FLAG_ENABLE | MST_FLAG_LAYER2;
+	d.layer2.base = 0x21000000u;
+	compose_desc(&d, &cfg, b);
+	CHECK(!cfg.layer[2].enable && (cfg.state & MST_ST_REJ_LAYER2) && !(cfg.state & MST_ST_REJ_BG),
+	      "layer 2 outside the regions: left out, bit 15 (state %#x)", cfg.state);
+	CHECK(!memcmp(a, b, sizeof(a)), "layer 2 left out: the background alone");
 }
 
 /* ABI 1.0's checksum, kept here to show the frames it could not tell apart */
@@ -643,7 +772,9 @@ static void test_clear(void)
 	      MST_ST_DDR_CLEARED != MST_ST_SDR_CLEARED, "clear bits above the 1.2 bits");
 	CHECK(!((MST_ST_REJ_SPRLIST | MST_ST_REJ_SPRITE) & (MST_ST_SDR_CLEARED * 2 - 1)) &&
 	      MST_ST_REJ_SPRLIST != MST_ST_REJ_SPRITE, "1.6: sprite bits above the clear bits");
-	CHECK(MST_VERSION == 0x00010006u, "version 1.6");
+	CHECK(MST_ST_REJ_LAYER2 == (MST_ST_REJ_SPRITE << 1), "1.7: the layer 2 bit after the sprite bits");
+	CHECK(MST_VERSION == 0x00010007u, "version 1.7");
+	CHECK(MST_L2_ADDR >= MST_STAT_ADDR + MST_STAT_SIZE && MST_L2_ADDR + MST_L2_SIZE <= MST_BUF0_ADDR, "1.7: layer 2 in the table's page, after the status");
 }
 
 int main(void)
@@ -654,6 +785,7 @@ int main(void)
 	test_index();
 	test_pack();
 	test_bilinear_layer();
+	test_layer2();
 	test_checksum();
 	test_bounds();
 	test_sprites();

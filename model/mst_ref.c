@@ -247,6 +247,17 @@ void mst_desc_unpack(const uint8_t in[MST_DESC_SIZE], struct mst_desc *d)
 	v->csc.y_off = (uint8_t)(get32(c + MST_C_BV_YOFF) >> 16);
 }
 
+void mst_layer2_pack(const struct mst_desc *d, uint8_t out[MST_L2_SIZE])
+{
+	memset(out, 0, MST_L2_SIZE);
+	pack_rgb(&d->layer2, out);
+}
+
+void mst_layer2_unpack(const uint8_t in[MST_L2_SIZE], struct mst_desc *d)
+{
+	unpack_rgb(in, &d->layer2);
+}
+
 uint32_t mst_sprite_bpp(unsigned fmt)
 {
 	return fmt <= 2 ? 4 : fmt <= 5 ? 2 : 1;
@@ -376,6 +387,7 @@ void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, st
 		cfg->video_above_ui = 0;
 		memset(&cfg->video, 0, sizeof(cfg->video));
 		memset(&cfg->layer[1], 0, sizeof(cfg->layer[1]));
+		memset(&cfg->layer[2], 0, sizeof(cfg->layer[2]));
 		memset(ui, 0, sizeof(*ui));
 		ui->enable = lfb_ok(s);
 		ui->follow_lfb = 1;
@@ -397,6 +409,16 @@ void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, st
 	cfg->layer[1] = d.bg;
 	cfg->layer[0].bilinear = 0;   /* the UI is nearest (bit 9 reserved there) */
 	cfg->layer[1].follow_lfb = 0;
+	/* 1.7: layer 2, read in the same vertical blank when the flag says so */
+	memset(&cfg->layer[2], 0, sizeof(cfg->layer[2]));
+	if (d.flags & MST_FLAG_LAYER2) {
+		uint8_t l2[MST_L2_SIZE];
+		for (uint32_t i = 0; i < MST_L2_SIZE; i++)
+			l2[i] = f->rd(f->ctx, MST_L2_ADDR + i);
+		mst_layer2_unpack(l2, &d);
+		cfg->layer[2] = d.layer2;
+		cfg->layer[2].follow_lfb = 0;
+	}
 	cfg->video = d.video;
 	cfg->video.enable = d.video.enable && d.video.fmt == 0;
 	if (cfg->layer[0].follow_lfb) {
@@ -408,12 +430,12 @@ void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, st
 			lfb_window(s, ui);
 		}
 	}
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < 3; i++) {
 		struct mst_rgb_layer *l = &cfg->layer[i];
 		if (l->enable && !l->follow_lfb &&
 		    !layer_bounded(l->base, l->src_w, l->src_h, l->stride, l->src_w * (l->fmt <= 2 ? 4 : 2))) {
 			l->enable = 0;
-			cfg->state |= i ? MST_ST_REJ_BG : MST_ST_REJ_UI;
+			cfg->state |= i == 2 ? MST_ST_REJ_LAYER2 : i ? MST_ST_REJ_BG : MST_ST_REJ_UI;
 		}
 	}
 	if (cfg->video.enable) {
@@ -688,7 +710,7 @@ static void over(uint8_t d[3], const uint8_t s[3], uint8_t a, uint8_t op, int pr
 
 void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, uint8_t *rgb)
 {
-	const struct mst_rgb_layer *ui = &cfg->layer[0], *bg = &cfg->layer[1];
+	const struct mst_rgb_layer *ui = &cfg->layer[0], *bg = &cfg->layer[1], *l2 = &cfg->layer[2];
 	const struct mst_video_layer *v = &cfg->video;
 	static int spr[MST_MAX_OUT_W];
 	static uint32_t sn[MST_MAX_OUT_W];
@@ -696,6 +718,7 @@ void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, ui
 	for (uint32_t y = 0; y < f->out_h; y++) {
 		int ui_y = ui->enable && inside(y, ui->dst_y, ui->dst_h);
 		int bg_y = bg->enable && inside(y, bg->dst_y, bg->dst_h);
+		int l2_y = l2->enable && inside(y, l2->dst_y, l2->dst_h);
 		int v_y = v->enable && inside(y, v->dst_y, v->dst_h);
 
 		sprite_line(cfg, y, f->out_w < MST_MAX_OUT_W ? f->out_w : MST_MAX_OUT_W, spr, sn);
@@ -720,6 +743,11 @@ void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, ui
 			if (bg_y && inside(x, bg->dst_x, bg->dst_w)) {
 				rgb_pixel(f, bg, x, y, px);
 				over(o, px, px[3], (uint8_t)bg->opacity, bg->fmt == MST_FMT_PARGB8888);
+			}
+			/* 1.7: layer 2, right over the background */
+			if (l2_y && inside(x, l2->dst_x, l2->dst_w)) {
+				rgb_pixel(f, l2, x, y, px);
+				over(o, px, px[3], (uint8_t)l2->opacity, l2->fmt == MST_FMT_PARGB8888);
 			}
 
 			if (v_in)

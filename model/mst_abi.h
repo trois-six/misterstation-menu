@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
- * MiSTerStation menu core: compositor descriptor ABI, version 1.6.
+ * MiSTerStation menu core: compositor descriptor ABI, version 1.7.
  *
  * The descriptor table is 256 bytes at physical address MST_DESC_ADDR,
  * little-endian 32-bit fields. The core reads it once per frame during its
  * vertical blank and writes a 40-byte status block at MST_STAT_ADDR. From
  * 1.6 the table may point to a sprite block (sprite descriptors and their
- * palettes), read in the same vertical blank. See docs/compositor-abi.md
+ * palettes), read in the same vertical blank; from 1.7 a second picture
+ * layer's descriptor at MST_L2_ADDR, valid with MST_FLAG_LAYER2. See
+ * docs/compositor-abi.md
  * for the rules (sequence lock, alignment, limits).
  *
  * Copyright (C) 2026 MiSTerStation contributors
@@ -42,7 +44,7 @@
 
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
-#define MST_VERSION        0x00010006u   /* major 1, minor 6 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3, 1.5: bilinear background, read through a second port, 1.6: sprite layer) */
+#define MST_VERSION        0x00010007u   /* major 1, minor 7 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3, 1.5: bilinear background, read through a second port, 1.6: sprite layer, 1.7: layer 2) */
 
 /* header */
 #define MST_OFF_MAGIC      0x000
@@ -56,6 +58,14 @@
 
 #define MST_FLAG_ENABLE         (1u << 0)
 #define MST_FLAG_VIDEO_ABOVE_UI (1u << 1)
+/* 1.7: the descriptor at MST_L2_ADDR is valid (layer 2, right over the
+ * background); written as zero before 1.7, so the core ignores it */
+#define MST_FLAG_LAYER2         (1u << 2)
+
+/* 1.7: layer 2, the background's twin, laid out as an RGB layer (MST_L_*
+ * offsets, BILINEAR as the background's), in the table's page */
+#define MST_L2_ADDR        (MST_DESC_ADDR + 0x200u)
+#define MST_L2_SIZE        64u
 
 /* RGB layers (UI, background): 64 bytes each */
 #define MST_OFF_UI         0x020
@@ -165,6 +175,7 @@ enum mst_spr_fmt {
 #define MST_ST_SDR_CLEARED (1u << 12)   /* 1.3: the SDRAM's first 32 MiB, likewise */
 #define MST_ST_REJ_SPRLIST (1u << 13)   /* 1.6: the sprite block lies outside the regions: no sprites */
 #define MST_ST_REJ_SPRITE  (1u << 14)   /* 1.6: a sprite is left out (outside the regions, rows too long, palette not loaded) */
+#define MST_ST_REJ_LAYER2  (1u << 15)   /* 1.7: layer 2 lies outside the regions */
 
 /* 1.3: what the core clears with zeros when it is loaded, as the official
  * menu core does (it clears them while Main hides its framebuffer) */

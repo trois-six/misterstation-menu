@@ -67,7 +67,7 @@ struct mst_rgb_layer {
 	uint32_t src_w, src_h, dst_x, dst_y, dst_w, dst_h;
 	uint32_t step_x, step_y;
 	int32_t offs_x, offs_y;
-	int bilinear;   /* 1.5, background only: bilinear sampling, else nearest */
+	int bilinear;   /* 1.5, background (1.7: and layer 2) only: bilinear sampling, else nearest */
 };
 
 struct mst_video_layer {
@@ -87,10 +87,16 @@ struct mst_desc {
 	/* 1.6: the sprite block (0 sprites: no sprite layer, as before 1.6) */
 	uint32_t spr_list;
 	unsigned spr_count, spr_npal;
+	/* 1.7: layer 2, at MST_L2_ADDR (not in the 256-byte table), used with
+	 * MST_FLAG_LAYER2 */
+	struct mst_rgb_layer layer2;
 };
 
 void mst_desc_pack(const struct mst_desc *d, uint8_t out[MST_DESC_SIZE]);
 void mst_desc_unpack(const uint8_t in[MST_DESC_SIZE], struct mst_desc *d);
+/* 1.7: layer 2's 64 bytes at MST_L2_ADDR (d->layer2) */
+void mst_layer2_pack(const struct mst_desc *d, uint8_t out[MST_L2_SIZE]);
+void mst_layer2_unpack(const uint8_t in[MST_L2_SIZE], struct mst_desc *d);
 
 /* 1.6: a sprite of the sprite block, laid out as an RGB layer (fmt 0 - 7,
  * enum mst_rgb_fmt and enum mst_spr_fmt) with its palette pal (0 - 3,
@@ -137,7 +143,7 @@ struct mst_frame {
 struct mst_config {
 	int desc_mode, noise, video_above_ui;
 	uint32_t bg_color;
-	struct mst_rgb_layer layer[2];   /* 0 UI, 1 background */
+	struct mst_rgb_layer layer[3];   /* 0 UI, 1 background, 2 layer 2 (1.7, right over the background) */
 	struct mst_video_layer video;
 	uint32_t state;                  /* MST_ST_* bits */
 	/* 1.6: the sprite layer, between the video (or the background with
