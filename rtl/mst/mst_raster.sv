@@ -703,7 +703,7 @@ mst_rast_pix pix
 	.rel(rel), .rel_t(rel_t), .rel_b(rel_b), .rel_two(rel_two),
 	.cw1_we(f1_cw_we), .cw1_slot(f1_cw_slot), .cw1_addr(f1_cw_addr), .cw1_data(f1_cw_data),
 	.cw2_we(f2_cw_we), .cw2_slot(f2_cw_slot), .cw2_addr(f2_cw_addr), .cw2_data(f2_cw_data),
-	.b_raddr(p_raddr), .b_rdata(dcopy ? {bo_q[1], be_q[1]} : {bo_q[0], be_q[0]}),
+	.b_raddr(p_raddr), .b_rdata0({bo_q[0], be_q[0]}), .b_rdata1({bo_q[1], be_q[1]}),
 	.b_we_e(p_we_e), .b_we_o(p_we_o), .b_waddr(p_waddr), .b_wdata(p_wdata),
 	.dcopy(dcopy), .copy_busy(copy_busy),
 	.band_done(band_done), .frame_done(pix_frame_done),
@@ -727,6 +727,8 @@ reg  [4:0] o_wr = 0;                // rows written
 reg  [9:0] o_wk = 0;                // words of the row in bursts
 wire [9:0] o_words = aw[10:1];
 reg        o_rv = 0;                // a read issued last clock
+reg        o_rv2 = 0;               // its words registered
+reg [63:0] o_q0 = 0, o_q1 = 0;
 reg  [3:0] o_n = 0;                 // the FIFO's words
 reg [63:0] o_f[0:7];
 reg  [2:0] o_fw = 0, o_fr = 0;
@@ -743,7 +745,7 @@ assign wo_idle = !o_act && !o_pend;
 
 wire w_we = (w_left != 8'd0) && (o_n != 4'd0);
 assign o_beat = draw && g_wo && w_we && !m1_busy;
-wire o_can_read = o_act && !o_rdone && ({1'b0, o_n} + {4'd0, o_rv} < 5'd7);
+wire o_can_read = o_act && !o_rdone && ({1'b0, o_n} + {4'd0, o_rv} + {4'd0, o_rv2} < 5'd7);
 wire [9:0] o_nb = (o_words - o_wk > 10'd64) ? 10'd64 : (o_words - o_wk);
 
 function automatic [31:0] crc64(input [31:0] c, input [63:0] d);
@@ -760,6 +762,7 @@ endfunction
 always @(posedge clk) begin
 	o_we    <= 0;
 	o_rv    <= 0;
+	o_rv2   <= o_rv;
 	o_crc_v <= 0;
 
 	// a band drawn (dcopy has already moved to the next copy): its copy
@@ -795,14 +798,18 @@ always @(posedge clk) begin
 		end
 		else o_k <= o_k + 1'd1;
 	end
-	if(o_rv) begin
-		o_f[o_fw] <= {bo_q[o_copy], be_q[o_copy]};
+	// the copies' words registered as they leave the RAMs, then the one
+	// read into the FIFO
+	o_q0 <= {bo_q[0], be_q[0]};
+	o_q1 <= {bo_q[1], be_q[1]};
+	if(o_rv2) begin
+		o_f[o_fw] <= o_copy ? o_q1 : o_q0;
 		o_fw      <= o_fw + 1'd1;
-		o_crc_d   <= {bo_q[o_copy], be_q[o_copy]};
+		o_crc_d   <= o_copy ? o_q1 : o_q0;
 		o_crc_v   <= 1;
 	end
 	if(o_crc_v) crc_r <= crc64(crc_r, o_crc_d);
-	o_n <= o_n + (o_rv ? 4'd1 : 4'd0) - (o_beat ? 4'd1 : 4'd0);
+	o_n <= o_n + (o_rv2 ? 4'd1 : 4'd0) - (o_beat ? 4'd1 : 4'd0);
 	if(o_beat) o_fr <= o_fr + 1'd1;
 
 	// the bursts: one at a time, up to 64 beats, within a row
@@ -838,7 +845,7 @@ always @(posedge clk) begin
 		o_fr   <= 0;
 	end
 	if(reset) begin
-		o_act <= 0; o_pend <= 0; w_left <= 0; o_n <= 0; o_fw <= 0; o_fr <= 0;
+		o_act <= 0; o_pend <= 0; w_left <= 0; o_n <= 0; o_fw <= 0; o_fr <= 0; o_rv2 <= 0;
 	end
 end
 
