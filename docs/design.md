@@ -1,10 +1,10 @@
 ---
 type: Architecture
 title: Compositor menu core design
-description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, the memory clears at the core's load, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review and the fast clear still to test on the board, stage B's second port and bilinear background (ABI 1.5), stage C's sprite layer (ABI 1.6), and the answers to the FPGA study's open questions."
+description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, the memory clears at the core's load, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review and the fast clear still to test on the board, stage B's second port and bilinear background (ABI 1.5), stage C's sprite layer (ABI 1.6), the second picture layer (ABI 1.7), and the answers to the FPGA study's open questions."
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano, sprites]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-01T14:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-05T19:00:00Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
@@ -106,7 +106,7 @@ at any mode up to the line memories' limits.
 | `mst_bg_fetch` | the background's line fetcher on the second port (1.5): its own slots, line, vertical DDAs, read FIFO and pace |
 | `mst_spr_fetch` | (1.6) the sprite list, each line's spans, the row cache's tags, the rows' fetching on both ports with merged bursts, each line's readiness |
 | `mst_spr_layer` | (1.6) the sprites' pixel path: span table, span walker, row cache data (32 x 128 words, even / odd banks, two copies), `mst_sampler` (latency 17) |
-| `mst_spr_arb` | (1.6) a port's primary master and the sprite fetcher: the sprites with what the primary leaves, one pace for both, data routed by order |
+| `mst_spr_arb` | (1.6) a port's primary master and the sprite fetcher: the sprites with what the primary leaves, one pace for both, data routed by order; (1.7) chained (`pace_in`): the background's and layer 2's fetchers, together the second port's primary master |
 | `mst_ram2_arb` | the second port (`ram2`) shared by ALSA's reads (first, across the audio clock) and `mst_bg_fetch` (1.5) |
 | `mst_yuv_layer` | video pixel path: luma and chroma DDAs, three `mst_bilin_plane`, colour matrix (latency 15) |
 | `mst_bilin_plane` | one 8-bit plane: 4 source-line slots in even / odd word banks, two copies (top / bottom line), bilinear interpolation |
@@ -1379,3 +1379,126 @@ With the new `menu.rbf` copied to
 6. `mstctl wipe`, `mstctl clear`, MiSTerStation restarted as found (the
    page and the sprite blocks lie in the cores' DDR3: the next load of
    the core clears them).
+
+# 16. A second picture layer (ABI 1.7, 2026-12-05)
+
+MiSTerStation's step 2 of its background layer study (the owner's
+decision of 2026-12-05): a second picture layer so that the FPGA itself
+composes two large pictures under the UI, a cross-fade (the outgoing
+picture fading out, the incoming one over it fading or sliding in) or a
+slide (two pictures side by side), carbon-batocera's held system carousel
+being the measured case (two 1280x720 pictures cross-fading over the
+whole screen, about 30 ms of the 71 to 77 ms of a half-size frame's work
+on the CPU). MiSTerStation uploads the pictures ahead, while the screen
+rests: a motion only changes the table. The ABI is in the [descriptor
+ABI](compositor-abi.md), "Layer 2".
+
+| What | Change |
+|---|---|
+| `rtl/mst/mst_compositor.sv` | layer 2's descriptor read after the table (8 beats at `0x200`, before the second read of `seq`) into words 32 - 39 of the descriptor memory, parsed with the header's flag bit 2; its bounds check (state bit 15); a second `mst_bg_fetch` and `mst_bg_layer`; the two fetchers behind an `mst_spr_arb` (the background first) in front of the second port's; one more blend (stages 20 - 25), the output at stage 41 instead of 36; version 1.7 |
+| `rtl/mst/mst_spr_arb.sv` | `pace_in`: an instance can be the primary master of another one (its B waits for the outer pace too, its `a_pace_ok` follows it); 16 bursts in its order FIFO (the second port may have the background's, layer 2's and the sprites' 3 each in flight) |
+| `model/` | `MST_FLAG_LAYER2`, `MST_L2_ADDR`, `MST_ST_REJ_LAYER2`, `mst_layer2_pack` / `unpack`, layer 2 in `mst_ref_config` and `mst_ref_compose`; tests |
+| `sim/` | layer 2's descriptor written with every table; the scenarios below |
+
+## Choices
+
+* **The background's twin, not a new kind of layer.** The same formats,
+  `BILINEAR`, opacity and placement: the table swaps two addresses at
+  each step of a carousel, the incoming picture becoming the outgoing one.
+  The 1.6 layers could hold two pictures (the background and the video),
+  but of different formats and in a fixed order; a second YUV layer would
+  cost 15 DSP blocks.
+* **A descriptor beside the table, behind a flag.** The 256-byte table is
+  full; the table's 4 KiB page has room after the status block. A writer
+  of 1.6 writes flag bit 2 as zero (reserved bits are written as zero),
+  so whatever lies at `0x200` is ignored: 1.6 tables draw as before (every
+  earlier scenario of the bench still matches).
+* **The second port, behind the background.** `mst_spr_arb` already
+  shares a port between a primary master and another one under one pace
+  and routes the data by order; chained (`pace_in`) it puts layer 2 behind
+  the background, both together the primary master of the port's sprite
+  arbiter. Layer 2 waits at most for the background's bursts in flight.
+
+## Bandwidth
+
+Per 1080p60 output line, the second port capped at 12,630 bytes: two
+1280x720 XRGB8888 pictures stretched to 1920x1080 read 6,827 bytes a line
+on average (443 MB/s, measured in the bench) and 10,240 on a line where
+both start a source line; two 1920x1080 ones at 1:1 would need 15,360 (a
+pair MiSTerStation does not ask for).
+
+## Verification
+
+The model's tests: layer 2 packed and unpacked; ignored without its flag
+(whatever lies at `0x200`); alone, the same frame as the background with
+the same picture; a cross-fade pixel by pixel the second blend over the
+first; the same order with `VIDEO_ABOVE_UI`; outside the regions, left
+out with state bit 15.
+
+The bench (`make -C sim`), every pixel against the model, no underrun:
+a cross-fade of two 1280x720 XRGB8888 bilinear pictures stretched 1.5x
+under the 1:1 1080p UI (498 + 443 MB/s), the same under the 720p video
+(581 + 443 MB/s), the pictures swapped with layer 2 premultiplied, R/B
+swapped and cut at the left edge by its offset with `VIDEO_ABOVE_UI`,
+layer 2 outside the regions (state bit 15), and a valid layer 2 without
+its flag (ignored). **All match the model with 0 mismatching pixels and
+no underrun**, every earlier scenario too; ALSA's reads at most 1.22 us.
+Under `just sim-stress` all pass too, ALSA's reads at most 3.58 us (3.17
+in 1.6).
+
+## Build
+
+Built with Quartus Prime Lite 17.0.2, `tools/build.sh`, 4 processors
+(`QUARTUS_THREADS=4`), from the sources of commit `7c3c697`, **fitter
+seed 3** (`menu.qsf`), `menu.rbf` MD5 `0d3ebda12d775ccce2dca625969f9de7`;
+against the ABI 1.6 build (section 15):
+
+| | Whole core | 1.6 | Compositor | layer 2's `mst_bg_layer` | its `mst_bg_fetch` | `blend_bg2` | `arb_bg` |
+|---|---|---|---|---|---|---|---|
+| ALMs | 17,103 / 41,910 (41 %) | 15,674 (37 %) | 9,671 | 589 | 560 | 57 | 71 |
+| M10K blocks | 331 / 553 (60 %) | 277 (50 %) | 273 | 57 | 0 | 0 | 1 |
+| DSP blocks | 110 / 112 (98 %) | 93 (83 %) | 77 | 12 | 1 | 4 | 0 |
+| Registers | 31,443 | 28,295 | | | | | |
+
+Timing, slow 1100 mV 100 C model, **all clocks met** with seed 3:
+
+| Clock | 1.7, seed 3 | 1.6 |
+|---|---|---|
+| HDMI, 148.5 MHz | +0.239 ns (the compositor's paths +0.417 ns) | +0.225 ns (+0.227 ns) |
+| `clk_mem`, 133.33 MHz | +0.047 ns | +0.435 ns |
+| the other clocks (worst) | +0.968 ns | +0.056 ns |
+| worst hold | +0.236 ns | +0.256 ns |
+| HDMI at 185.203 / 209.318 MHz (Main's modes 12, 13; not met in 1.6 either) | -1.094 / -1.716 ns | -1.108 / -1.730 ns |
+
+Seeds 1 and 2 of the same sources missed `clk_mem` by 0.402 and
+0.325 ns (seed 1 also the HDMI clock by 0.115 ns, in `ascal`): the
+paths from the HPS port's `cmd_ready` (the core's own port, whose
+acceptance reaches the main fetcher's per-slot burst counters and its
+state register in the same clock), placed 3.3 ns of routing away from
+the compositor now that the DSP blocks are nearly all used. Layer 2's
+own logic is not on them. `clk_mem` keeps 47 ps with seed 3: the next
+change of the core should register the burst counters' increment (a
+clock later is safe: a burst's data comes back tens of clocks after it
+is accepted) before it adds logic. `tools/build.sh`'s `quartus_sta`
+pass crashed at its exit twice (17.0.2's known crash); its analysis was
+run again alone. `tools/check-kept.sh` passes.
+
+## What MiSTerStation's side must do
+
+* Read the core's version (status `0x104`) and use layer 2 only from
+  `0x00010007`: set flag bit 2 and write the 64 bytes at `0x200` under
+  the sequence lock, as the table. Before 1.7 write neither.
+* The pictures in the cores' DDR3 once the clear is done (state bit
+  11), as the camera pages and the sprites.
+* Keep a pair within the second port: two 1280x720 XRGB8888 pictures
+  stretched to 1080p fit (6.8 KB a line), two 1080p ones do not.
+* Its port of the model (the ABI fixture): layer 2's packing and frames.
+
+## To test on the board
+
+With the new `menu.rbf` loaded (`load_core`), MiSTerStation as found
+(it writes 1.6 tables when it is older: nothing it shows may change),
+then the layer 2 build of MiSTerStation: the status block's version
+`0x00010007`, 0 underruns, a theme cross-fading its systems' pictures
+(carbon-batocera's carousel) composed by the two layers (its debug log:
+"two pictures move to the FPGA's layers"), the audio unchanged.

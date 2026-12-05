@@ -1,5 +1,9 @@
 # Directory Update Log
 
+## 2026-12-05
+* **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.7: layer 2, the background's twin composed right over it, its descriptor at `0x200` behind the header's flag bit 2, state bit 15, the order of the layers.
+* **Update**: [Compositor menu core design](design.md): section 16, the second picture layer (ABI 1.7): the changes, the choices (the background's twin, a descriptor beside the table behind a flag, the second port behind the background), the bandwidth, the model's and the bench's checks, the build (fitter seed 3) and its timing.
+
 ## 2026-12-01
 * **Update**: [Compositor menu core design](design.md): stage C, the sprite layer (ABI 1.6, section 15): the choices (spans at scanout, the row cache as the non-blocking texture cache, the sampler shared with the background, burst merging in the fetcher, both ports' spare under one cap, 16-bit and palettized formats), the bandwidth, the bench's scenarios, the build against 1.5, what MiSTerStation must do, what stays for stage D, the board test; the new modules in section 4.
 * **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.6: the sprite block (`spr_list`, `spr_ctrl` at 0x018 and 0x01C), the sprite descriptor, ARGB4444 and palettized formats, the spans and walker rules, the order under the UI, state bits 13 and 14.
