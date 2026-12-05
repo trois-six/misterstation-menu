@@ -460,11 +460,11 @@ static void scene_batocera(struct builder *b, int level)
 	/* text-like quads: 2 lines of glyphs, nearest, tinted */
 	for (uint32_t i = 0; b->n < MST_R_QUADS_MAX && i < 100; i++) {
 		struct mst_rquad q;
-		uint32_t g = i % 32;
+		uint32_t g = i % 128;
 		memset(&q, 0, sizeof q);
 		q.op = MST_RQ_OP_QUAD; q.tex = 1; q.blend = MST_RB_OVER;
 		q.px0 = 20 + (i % 50) * 13; q.py0 = 60 + (i / 50) * 20; q.px1 = q.px0 + 12; q.py1 = q.py0 + 16;
-		q.base = atlas + (g / 4) * 16 * 384 * 4 + (g % 4) * 12 * 4;
+		q.base = atlas + (g / 32) * 16 * 384 * 4 + (g % 32) * 12 * 4;   /* 32 cells across, 4 down */
 		q.stride = 384 * 4; q.w = 12; q.h = 16;
 		q.du = 0x10000; q.dv = 0x10000; q.u0 = 0x8000; q.v0 = 0x8000;
 		q.color = i < 50 ? 0xFFFFFFFFu : 0xC0C0C0FFu;
@@ -581,11 +581,11 @@ void mst_rscene_build(int scene, uint32_t seed, mst_wr32 wr, void *ctx, struct m
 		uint32_t atlas = add_texture(&b, TX_ATLAS, 4, 384, 64, 384 * 4, 0);
 		for (uint32_t i = 0; i < MST_R_QUADS_MAX; i++) {
 			struct mst_rquad q;
-			uint32_t g = i % 32;
+			uint32_t g = i % 128;
 			memset(&q, 0, sizeof q);
 			q.op = MST_RQ_OP_QUAD; q.tex = 1; q.blend = MST_RB_OVER;
 			q.px0 = 10 + (i % 64) * 14; q.py0 = 100 + (i / 64) * 24; q.px1 = q.px0 + 12; q.py1 = q.py0 + 16;
-			q.base = atlas + (g / 4) * 16 * 384 * 4 + (g % 4) * 12 * 4;
+			q.base = atlas + (g / 32) * 16 * 384 * 4 + (g % 32) * 12 * 4;   /* 32 cells across, 4 down */
 			q.stride = 384 * 4; q.w = 12; q.h = 16;
 			q.du = 0x10000; q.dv = 0x10000; q.u0 = 0x8000; q.v0 = 0x8000;
 			q.color = 0xE0E0FFFFu;
