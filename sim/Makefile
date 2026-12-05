@@ -11,6 +11,11 @@
 #                        with holds), and the SDRAM's size probe and clear
 #                        on the official controller (rtl/sdram.sv) against
 #                        a model of the module
+#   make -C sim raster   the rasterizer (ABI 1.7-draft, P0) behind its port
+#                        arbiters, every pixel against the model
+#                        (tb_raster_top.sv, tb_raster.cpp; Verilator);
+#                        MST_FAST=1 for the throughput scenes on a DDR
+#                        without waits
 #   make -C sim ascal    DDR load of the Template's scaler in framebuffer
 #                        mode, 1920x1080 and 960x540 framebuffers at
 #                        1080p60 (GHDL, on a copy of sys/ascal.vhd with
@@ -42,7 +47,9 @@ VFLAGS := --cc --exe --build -O3 --x-assign fast --x-initial fast \
 # the memory clears' benches (Verilator --binary, timing)
 VBIN := $(VERILATOR) --binary --timing -O3 -Wno-fatal -Wno-lint -Wno-style
 
-.PHONY: run lint arb clear ascal clean check-tool
+RSRCS := $(RTL)/mst_raster.sv $(RTL)/mst_rast_pix.sv $(RTL)/mst_rast_fetch.sv $(RTL)/mst_rast_arb.sv $(RTL)/mst_ram.sv
+
+.PHONY: run lint arb clear ascal raster clean check-tool
 
 run: $(BUILD)/Vtb_top
 	$(BUILD)/Vtb_top
@@ -54,12 +61,25 @@ $(BUILD)/Vtb_top: $(TB_SRCS) tb_compositor.cpp $(MODEL)/mst_ref.c $(MODEL)/mst_r
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(VFLAGS) $(TB_SRCS) tb_compositor.cpp $(abspath $(MODEL))/mst_ref.c -o Vtb_top
 
+raster: $(BUILD)/raster/Vtb_raster_top
+	$(BUILD)/raster/Vtb_raster_top
+
+$(BUILD)/raster/Vtb_raster_top: tb_raster_top.sv $(RSRCS) tb_raster.cpp $(MODEL)/mst_raster.c $(MODEL)/mst_raster.h $(MODEL)/mst_abi.h | check-tool
+	@mkdir -p $(BUILD)/raster
+	$(VERILATOR) --cc --exe --build -O3 --x-assign fast --x-initial fast -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL \
+		-Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-PROCASSINIT --top-module tb_raster_top -Mdir $(BUILD)/raster \
+		-CFLAGS "-O2 -I$(abspath $(MODEL))" tb_raster_top.sv $(RSRCS) tb_raster.cpp $(abspath $(MODEL))/mst_raster.c \
+		-o Vtb_raster_top
+
 # UNUSEDSIGNAL stays off: what it reports are unused bit slices (the low
 # bits of the 16.16 accumulators, sums wider than their result) and the
 # background layer's palette port (PAL = 0).
 lint: | check-tool
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL \
 		-Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-PROCASSINIT --top-module mst_compositor $(SRCS)
+	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL \
+		-Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-PROCASSINIT --top-module mst_raster $(RSRCS)
+	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_rast_arb $(RTL)/mst_rast_arb.sv
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_ddr_arb $(RTL)/mst_ddr_arb.sv
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_ram2_arb $(RTL)/mst_ram2_arb.sv
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_ddr_clear $(RTL)/mst_ddr_clear.sv
