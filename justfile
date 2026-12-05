@@ -18,7 +18,7 @@ docs:
     python3 scripts/check-docs.py
 
 [doc("Everything CI runs on a pull request that changes more than docs")]
-ci: docs model lint arb clear sim sim-stress tools
+ci: docs model lint arb clear sim sim-stress raster tools
 
 # With AddressSanitizer and UndefinedBehaviorSanitizer, warnings denied.
 [doc("C reference model checks")]
@@ -49,6 +49,14 @@ sim:
 [doc("Compositor testbench with the DDR under stress (latency, busy, gaps)")]
 sim-stress: sim
     MST_BUSY=40 MST_GAP=20 MST_LAT=200 make -C sim run
+
+[doc("Rasterizer testbench (ABI 1.7-draft, P0): the RTL against the C model, under port waits and primary masters (Verilator)")]
+raster:
+    make -C sim raster
+
+[doc("Rasterizer testbench: the throughput scenes on a DDR without waits")]
+raster-fast: raster
+    MST_FAST=1 build/sim/raster/Vtb_raster_top
 
 [doc("Board tools, cross-built for the DE10-Nano with zig (python-zig)")]
 tools:

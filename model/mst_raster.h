@@ -186,7 +186,7 @@ enum mst_rscene {
 const char *mst_rscene_name(int scene);
 
 /* where a scene puts things */
-#define MST_SC_LIST        MST_BUF0_ADDR          /* the command list */
+#define MST_SC_LIST        (MST_TEST_ADDR + 0x200000u)   /* the command list, after the page */
 #define MST_SC_PAGE        MST_TEST_ADDR          /* the 960x540 target page, stride 3840 */
 #define MST_SC_TEX         0x38000000u            /* textures, in the cores' DDR3 */
 #define MST_SC_TEX_SIZE    0x04000000u            /* at most 64 MiB */

@@ -1,0 +1,397 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * MiSTerStation menu core: board tool of the rasterizer's prototype (ABI
+ * 1.7-draft, P0; docs/rasterizer.md). Writes one of the model's synthetic
+ * scenes (textures, command list) through /dev/mem, has the core draw it
+ * into the 960x540 test page, times it, and checks the CRC the core
+ * computes against the model's (model/mst_raster.c, run on the ARM over a
+ * copy of the scene in RAM).
+ *
+ *   mstraster scenes                    the scenes' names
+ *   mstraster status                    the rasterizer's status block, the
+ *                                       compositor's underruns
+ *   mstraster show                      the compositor shows the test page
+ *                                       (the UI layer, scaled to the output)
+ *   mstraster hide                      the descriptor's ENABLE cleared
+ *   mstraster run SCENE [FRAMES [SEED]] draw the scene FRAMES times (1),
+ *                                       each frame's CRC against the model's,
+ *                                       the times
+ *   mstraster load SCENE SECONDS        memcpy on the ARM alone, then while
+ *                                       the core draws the scene frame after
+ *                                       frame: both rates, the underruns
+ *   mstraster memcpy SECONDS            the ARM's memcpy rate alone
+ *
+ * The page lies in the tools' region (MST_TEST_ADDR), the list at the
+ * start of BUF0, the textures in the cores' DDR3 (0x38000000): stop
+ * MiSTerStation first (misterstation.sh --stop), it writes the descriptor.
+ *
+ * Copyright (C) 2026 MiSTerStation contributors
+ */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+#include "mst_ref.h"
+#include "mst_raster.h"
+
+static int memfd = -1;
+
+static uint8_t *map(uint32_t addr, uint32_t size)
+{
+	void *p;
+	if (memfd < 0) {
+		memfd = open("/dev/mem", O_RDWR | O_SYNC);
+		if (memfd < 0) { perror("/dev/mem"); exit(1); }
+	}
+	p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, addr);
+	if (p == MAP_FAILED) { perror("mmap"); exit(1); }
+	return p;
+}
+
+static uint32_t rd32(const volatile uint8_t *p) { return *(const volatile uint32_t *)(const volatile void *)p; }
+static void wr32(volatile uint8_t *p, uint32_t v) { *(volatile uint32_t *)(volatile void *)p = v; }
+static void dmb(void) { __sync_synchronize(); }
+
+static double now(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static void nap_us(long us)
+{
+	struct timespec t = { 0, us * 1000 };
+	nanosleep(&t, NULL);
+}
+
+static volatile uint8_t *page4k;   /* the descriptor's page */
+
+static volatile uint8_t *dpage(void)
+{
+	if (!page4k) page4k = map(MST_DESC_ADDR, 4096);
+	return page4k;
+}
+
+/* ---- the scene's copy in RAM -------------------------------------------- */
+
+#define LIST_N   0x2000u
+#define PAGE_N   (960u * 540u * 4u)
+
+static uint8_t *m_list, *m_tex, *m_page, *m_exp;
+static uint32_t tex_used;
+
+static uint8_t *mirror(uint32_t a)
+{
+	if (a - MST_SC_LIST < LIST_N) return m_list + (a - MST_SC_LIST);
+	if (a - MST_SC_TEX < MST_SC_TEX_SIZE) return m_tex + (a - MST_SC_TEX);
+	if (a - MST_SC_PAGE < MST_TEST_SIZE) return m_page + (a - MST_SC_PAGE);
+	fprintf(stderr, "address %08x outside the scene's regions\n", a);
+	exit(1);
+}
+
+static uint32_t m_rd(void *ctx, uint32_t a) { uint32_t v; (void)ctx; memcpy(&v, mirror(a), 4); return v; }
+static void m_wr(void *ctx, uint32_t a, uint32_t v)
+{
+	(void)ctx;
+	memcpy(mirror(a), &v, 4);
+	if (a - MST_SC_TEX < MST_SC_TEX_SIZE && a - MST_SC_TEX + 4 > tex_used) tex_used = a - MST_SC_TEX + 4;
+}
+/* the model's page goes to m_exp */
+static void e_wr(void *ctx, uint32_t a, uint32_t v) { (void)ctx; memcpy(m_exp + (a - MST_SC_PAGE), &v, 4); }
+
+static int scene_of(const char *s)
+{
+	for (int i = 0; i < MST_SC_COUNT; i++)
+		if (!strcmp(s, mst_rscene_name(i))) return i;
+	fprintf(stderr, "no scene %s (mstraster scenes)\n", s);
+	exit(2);
+}
+
+/* builds the scene in RAM, the model's page, and copies the textures and
+ * the list to DDR */
+static void prepare(int scene, uint32_t seed, struct mst_rctl *c, struct mst_rstat *st)
+{
+	double t0, t1, t2;
+	m_list = calloc(1, LIST_N);
+	m_tex = calloc(1, MST_SC_TEX_SIZE);
+	m_page = calloc(1, MST_TEST_SIZE);
+	m_exp = calloc(1, MST_TEST_SIZE);
+	if (!m_list || !m_tex || !m_page || !m_exp) { fprintf(stderr, "out of memory\n"); exit(1); }
+	tex_used = 0;
+	t0 = now();
+	mst_rscene_build(scene, seed, m_wr, NULL, c);
+	t1 = now();
+	mst_raster_draw(c, m_rd, e_wr, NULL, st);
+	t2 = now();
+	printf("scene %s: %u quads, %u layer-pixels, textures %.1f MB; built in %.0f ms, the model drew it on the ARM in %.0f ms, crc %08x\n",
+	       mst_rscene_name(scene), st->quads, st->pixels, tex_used / 1e6, (t1 - t0) * 1e3, (t2 - t1) * 1e3, st->crc);
+	{
+		uint8_t *l = map(MST_SC_LIST, LIST_N);
+		uint8_t *t = map(MST_SC_TEX, (tex_used + 4095) & ~4095u);
+		double u0 = now();
+		memcpy(l, m_list, c->count * MST_RQ_SIZE);
+		memcpy(t, m_tex, tex_used);
+		dmb();
+		printf("uploaded %.1f MB in %.0f ms\n", (c->count * MST_RQ_SIZE + tex_used) / 1e6, (now() - u0) * 1e3);
+		munmap(l, LIST_N);
+		munmap(t, (tex_used + 4095) & ~4095u);
+	}
+}
+
+/* ---- the control block and the status ------------------------------------ */
+
+static uint32_t rs(uint32_t off) { return rd32(dpage() + 0x180 + off); }
+
+static void kick(struct mst_rctl *c)
+{
+	volatile uint8_t *p = dpage() + 0x400;
+	uint8_t raw[MST_RC_SIZE];
+	mst_rctl_pack(c, raw);
+	for (uint32_t i = 4; i < MST_RC_SIZE; i += 4)
+		wr32(p + i, raw[i] | raw[i + 1] << 8 | raw[i + 2] << 16 | (uint32_t)raw[i + 3] << 24);
+	dmb();
+	wr32(p + MST_RC_SEQ, c->seq);
+	dmb();
+}
+
+/* waits for the core to report seq; returns the wall time, or -1 */
+static double wait_seq(uint32_t seq, double t0)
+{
+	while (rs(MST_RS_SEQ) != seq) {
+		if (now() - t0 > 3.0) return -1;
+		nap_us(20);
+	}
+	return now() - t0;
+}
+
+static uint32_t underruns(void) { return rd32(dpage() + 0x100 + MST_S_UNDERRUNS); }
+
+static void status(void)
+{
+	printf("raster: magic %08x version %08x seq %u state %08x quads %u busy %u (%.2f ms) wait %u starve %u bandwait %u "
+	       "crc %08x pixels %u rd %u wr %u frames %u\n",
+	       rs(0), rs(MST_RS_VERSION), rs(MST_RS_SEQ), rs(MST_RS_STATE), rs(MST_RS_QUADS), rs(MST_RS_BUSY),
+	       rs(MST_RS_BUSY) / 133333.3, rs(MST_RS_WAIT), rs(MST_RS_STARVE), rs(MST_RS_BANDWAIT), rs(MST_RS_CRC),
+	       rs(MST_RS_PIXELS), rs(MST_RS_RD_BEATS), rs(MST_RS_WR_BEATS), rs(MST_RS_FRAMES));
+	printf("compositor: version %08x frame %u state %04x underruns %u out %ux%u\n", rd32(dpage() + 0x104),
+	       rd32(dpage() + 0x108), rd32(dpage() + 0x110), underruns(), rd32(dpage() + 0x118) & 0xFFFF,
+	       rd32(dpage() + 0x118) >> 16);
+}
+
+/* ---- the compositor shows the page ------------------------------------- */
+
+static void publish(struct mst_desc *d)
+{
+	volatile uint8_t *p = dpage();
+	uint8_t raw[MST_DESC_SIZE];
+	uint32_t seq = rd32(p + MST_OFF_SEQ);
+	seq = (seq | 1) + 1;
+	wr32(p + MST_OFF_SEQ, seq - 1);
+	dmb();
+	d->seq = seq - 1;
+	mst_desc_pack(d, raw);
+	for (int i = 0; i < (int)MST_DESC_SIZE / 4; i++)
+		if (4 * i != MST_OFF_SEQ)
+			wr32(p + 4 * i, raw[4 * i] | raw[4 * i + 1] << 8 | raw[4 * i + 2] << 16 | (uint32_t)raw[4 * i + 3] << 24);
+	dmb();
+	wr32(p + MST_OFF_SEQ, seq);
+	dmb();
+}
+
+static void show(int on)
+{
+	struct mst_desc d;
+	uint32_t ow = rd32(dpage() + 0x118) & 0xFFFF, oh = rd32(dpage() + 0x118) >> 16;
+	memset(&d, 0, sizeof d);
+	if (on) {
+		d.flags = MST_FLAG_ENABLE;
+		d.ui.enable = 1;
+		d.ui.fmt = MST_FMT_XRGB8888;
+		d.ui.opacity = 255;
+		d.ui.base = MST_SC_PAGE;
+		d.ui.stride = 960 * 4;
+		d.ui.src_w = 960; d.ui.src_h = 540;
+		d.ui.dst_w = ow; d.ui.dst_h = oh;
+		mst_scale_nearest(960, ow, &d.ui.step_x, &d.ui.offs_x);
+		mst_scale_nearest(540, oh, &d.ui.step_y, &d.ui.offs_y);
+	}
+	publish(&d);
+	printf("%s (output %ux%u)\n", on ? "the compositor shows the test page" : "descriptor disabled", ow, oh);
+}
+
+/* ---- memcpy on the ARM ---------------------------------------------------- */
+
+#define MC_N (8u << 20)
+static volatile int mc_stop;
+static double mc_bytes;
+
+static void *memcpy_thread(void *arg)
+{
+	uint8_t *a = malloc(MC_N), *b = malloc(MC_N);
+	(void)arg;
+	memset(a, 1, MC_N);
+	memset(b, 2, MC_N);
+	mc_bytes = 0;
+	while (!mc_stop) {
+		/* (the barriers keep the compiler from dropping copies nobody reads) */
+		memcpy(b, a, MC_N);
+		__asm__ volatile("" : : "r"(a), "r"(b) : "memory");
+		memcpy(a, b, MC_N);
+		__asm__ volatile("" : : "r"(a), "r"(b) : "memory");
+		mc_bytes += 2.0 * MC_N;
+	}
+	free(a);
+	free(b);
+	return NULL;
+}
+
+static double memcpy_for(double seconds)
+{
+	pthread_t t;
+	double t0;
+	mc_stop = 0;
+	pthread_create(&t, NULL, memcpy_thread, NULL);
+	t0 = now();
+	while (now() - t0 < seconds) nap_us(10000);
+	mc_stop = 1;
+	pthread_join(t, NULL);
+	return mc_bytes / (now() - t0) / 1e6;
+}
+
+/* ---- commands ----------------------------------------------------------- */
+
+static int check_page(void)
+{
+	uint8_t *p = map(MST_SC_PAGE, PAGE_N);
+	uint32_t bad = 0;
+	for (uint32_t i = 0; i < PAGE_N; i += 4) {
+		uint32_t g = rd32(p + i), w;
+		memcpy(&w, m_exp + i, 4);
+		if (g != w) {
+			if (bad < 5) printf("  pixel %u,%u: %08x, model %08x\n", (i / 4) % 960, i / 4 / 960, g, w);
+			bad++;
+		}
+	}
+	munmap(p, PAGE_N);
+	printf("  %u pixels differ from the model\n", bad);
+	return bad != 0;
+}
+
+static int cmp_d(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+	return x < y ? -1 : x > y;
+}
+
+static int run(int scene, unsigned frames, uint32_t seed)
+{
+	struct mst_rctl c;
+	struct mst_rstat st;
+	double *wall = calloc(frames, sizeof(double)), *busy = calloc(frames, sizeof(double));
+	uint32_t u0, bad = 0;
+	prepare(scene, seed, &c, &st);
+	u0 = underruns();
+	c.seq = rs(MST_RS_SEQ);
+	for (unsigned f = 0; f < frames; f++) {
+		double w;
+		c.seq++;
+		kick(&c);
+		w = wait_seq(c.seq, now());
+		if (w < 0) {
+			printf("frame %u: no status after 3 s (seq %u, status seq %u)\n", f, c.seq, rs(MST_RS_SEQ));
+			return 1;
+		}
+		wall[f] = w * 1e3;
+		busy[f] = rs(MST_RS_BUSY) / 133333.3;
+		if (rs(MST_RS_CRC) != st.crc || rs(MST_RS_STATE) != st.state || rs(MST_RS_PIXELS) != st.pixels) {
+			if (bad < 3) printf("frame %u: crc %08x state %08x pixels %u, model crc %08x state %08x pixels %u\n", f,
+			                    rs(MST_RS_CRC), rs(MST_RS_STATE), rs(MST_RS_PIXELS), st.crc, st.state, st.pixels);
+			bad++;
+		}
+	}
+	status();
+	qsort(wall, frames, sizeof(double), cmp_d);
+	qsort(busy, frames, sizeof(double), cmp_d);
+	printf("RESULT %s: %u frames, crc %s (%u bad), busy median %.3f ms (min %.3f max %.3f), %.1f Mpx/s, "
+	       "wall median %.3f ms, underruns %u\n",
+	       mst_rscene_name(scene), frames, bad ? "MISMATCH" : "MATCH", bad, busy[frames / 2], busy[0], busy[frames - 1],
+	       st.pixels / busy[frames / 2] / 1e3, wall[frames / 2], underruns() - u0);
+	if (bad) check_page();
+	return bad != 0;
+}
+
+static int load(int scene, double seconds)
+{
+	struct mst_rctl c;
+	struct mst_rstat st;
+	pthread_t t;
+	double alone, t0, sum_busy = 0;
+	unsigned frames = 0, bad = 0;
+	uint32_t u0;
+	prepare(scene, 0, &c, &st);
+	alone = memcpy_for(seconds);
+	printf("memcpy alone: %.0f MB/s\n", alone);
+	/* the core alone */
+	c.seq = rs(MST_RS_SEQ);
+	u0 = underruns();
+	t0 = now();
+	while (now() - t0 < seconds) {
+		c.seq++;
+		kick(&c);
+		if (wait_seq(c.seq, now()) < 0) { printf("no status\n"); return 1; }
+		frames++;
+		sum_busy += rs(MST_RS_BUSY);
+		if (rs(MST_RS_CRC) != st.crc) bad++;
+	}
+	printf("raster alone: %u frames in %.1f s (%.1f a second), busy %.3f ms a frame, %u bad crc, underruns %u\n",
+	       frames, now() - t0, frames / (now() - t0), sum_busy / frames / 133333.3, bad, underruns() - u0);
+	/* both */
+	frames = 0; bad = 0; sum_busy = 0;
+	mc_stop = 0;
+	u0 = underruns();
+	pthread_create(&t, NULL, memcpy_thread, NULL);
+	t0 = now();
+	while (now() - t0 < seconds) {
+		c.seq++;
+		kick(&c);
+		if (wait_seq(c.seq, now()) < 0) { printf("no status\n"); break; }
+		frames++;
+		sum_busy += rs(MST_RS_BUSY);
+		if (rs(MST_RS_CRC) != st.crc) bad++;
+	}
+	mc_stop = 1;
+	pthread_join(t, NULL);
+	{
+		double el = now() - t0, mb = mc_bytes / el / 1e6;
+		printf("RESULT load %s: memcpy %.0f MB/s alone, %.0f MB/s while the core draws (%.1f %%); raster %u frames "
+		       "(%.1f a second), busy %.3f ms a frame, %u bad crc, underruns %u\n",
+		       mst_rscene_name(scene), alone, mb, 100.0 * (mb - alone) / alone, frames, frames / el,
+		       sum_busy / frames / 133333.3, bad, underruns() - u0);
+	}
+	return bad != 0;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc < 2) { fprintf(stderr, "usage: see the source\n"); return 2; }
+	if (!strcmp(argv[1], "scenes")) {
+		for (int i = 0; i < MST_SC_COUNT; i++) printf("%s\n", mst_rscene_name(i));
+		return 0;
+	}
+	if (!strcmp(argv[1], "status")) { status(); return 0; }
+	if (!strcmp(argv[1], "show")) { show(1); return 0; }
+	if (!strcmp(argv[1], "hide")) { show(0); return 0; }
+	if (!strcmp(argv[1], "memcpy") && argc > 2) { printf("memcpy: %.0f MB/s\n", memcpy_for(atof(argv[2]))); return 0; }
+	if (!strcmp(argv[1], "run") && argc > 2)
+		return run(scene_of(argv[2]), argc > 3 ? (unsigned)atoi(argv[3]) : 1, argc > 4 ? (uint32_t)atoi(argv[4]) : 0);
+	if (!strcmp(argv[1], "load") && argc > 3) return load(scene_of(argv[2]), atof(argv[3]));
+	fprintf(stderr, "usage: see the source\n");
+	return 2;
+}
