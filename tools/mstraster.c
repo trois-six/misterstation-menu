@@ -338,8 +338,9 @@ static int load(int scene, double seconds)
 	unsigned frames = 0, bad = 0;
 	uint32_t u0;
 	prepare(scene, 0, &c, &st);
+	u0 = underruns();
 	alone = memcpy_for(seconds);
-	printf("memcpy alone: %.0f MB/s\n", alone);
+	printf("memcpy alone: %.0f MB/s, underruns %u\n", alone, underruns() - u0);
 	/* the core alone */
 	c.seq = rs(MST_RS_SEQ);
 	u0 = underruns();
@@ -422,7 +423,12 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "hide")) { show(0); return 0; }
 	if (!strcmp(argv[1], "save") && argc > 2) return save_table(argv[2], 0);
 	if (!strcmp(argv[1], "restore") && argc > 2) return save_table(argv[2], 1);
-	if (!strcmp(argv[1], "memcpy") && argc > 2) { printf("memcpy: %.0f MB/s\n", memcpy_for(atof(argv[2]))); return 0; }
+	if (!strcmp(argv[1], "memcpy") && argc > 2) {
+		uint32_t u0 = underruns();
+		double mb = memcpy_for(atof(argv[2]));
+		printf("memcpy: %.0f MB/s, underruns %u\n", mb, underruns() - u0);
+		return 0;
+	}
 	if (!strcmp(argv[1], "run") && argc > 2)
 		return run(scene_of(argv[2]), argc > 3 ? (unsigned)atoi(argv[3]) : 1, argc > 4 ? (uint32_t)atoi(argv[4]) : 0);
 	if (!strcmp(argv[1], "load") && argc > 3) return load(scene_of(argv[2]), atof(argv[3]));
