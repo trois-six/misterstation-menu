@@ -103,7 +103,7 @@ end
 
 ////////////////////////////  declarations  ////////////////////////////
 
-localparam [3:0] C_WAIT = 0, C_ARM = 1, C_IDLE = 3, C_POLL = 4, C_CHECK = 5, C_CHECK2 = 6,
+localparam [3:0] C_WAIT = 0, C_ARM = 1, C_CHECK3 = 2, C_IDLE = 3, C_POLL = 4, C_CHECK = 5, C_CHECK2 = 6,
                  C_LOAD = 7, C_VALID = 8, C_FILL = 9, C_DRAW = 10, C_STAT = 11, C_STATW = 12;
 reg  [3:0] cs = C_WAIT;
 wire       draw = (cs == C_DRAW);
@@ -157,7 +157,10 @@ reg [127:0] qv = 0;
 reg  [7:0] vq = 0;
 reg  [2:0] vk = 0;
 reg [63:0] vb0 = 0, vb1 = 0, vb2 = 0;
-reg        vmul = 0;
+reg        vmul = 0, vck = 0, v_ok1 = 0, v_ok2 = 0, v_ok3 = 0;
+reg [32:0] v_endr = 0;
+reg        ck_ok = 0;
+reg [32:0] ck_end = 0;
 
 // the area's first row
 reg [31:0] row0 = 0;
@@ -260,16 +263,22 @@ always @(posedge clk) begin
 			cs <= C_CHECK2;
 		end
 	end
+	// (the bounds registered, then compared: two stages)
 	C_CHECK2: if(!mul_busy) begin
 		last_seq <= rc_seq;
-		if(!rc_ok || t_end > REG_END) begin
+		ck_ok    <= rc_ok;
+		ck_end   <= t_end;
+		cs       <= C_CHECK3;
+	end
+	C_CHECK3: begin
+		if(!ck_ok || ck_end > REG_END) begin
 			s_refuse <= 1;
 			cs <= C_STAT;
 		end
 		else begin
 			c_issued <= 0;
 			c_landed <= 0;
-			vq <= 0; vk <= 0; vmul <= 0;
+			vq <= 0; vk <= 0; vmul <= 0; vck <= 0;
 			cs <= (nq == 8'd0) ? C_VALID : C_LOAD;
 		end
 	end
@@ -316,9 +325,18 @@ always @(posedge clk) begin
 				vmul     <= 1;
 			end
 		end
-		else if(!mul_busy) begin
-			if(v_isq) begin
-				if(v_geo && (!v_tex || (v_tgeo && v_end <= REG_END))) begin
+		else if(!mul_busy && !vck) begin
+			// (the checks registered, then decided)
+			vck    <= 1;
+			v_ok1  <= v_isq;
+			v_ok2  <= v_geo && (!v_tex || v_tgeo);
+			v_ok3  <= !v_tex;
+			v_endr <= v_end;
+		end
+		else if(vck) begin
+			vck <= 0;
+			if(v_ok1) begin
+				if(v_ok2 && (v_ok3 || v_endr <= REG_END)) begin
 					qv[vq[6:0]] <= 1;
 					s_quads     <= s_quads + 1'd1;
 				end

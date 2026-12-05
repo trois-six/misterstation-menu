@@ -13,6 +13,8 @@
  *   mstraster show                      the compositor shows the test page
  *                                       (the UI layer, scaled to the output)
  *   mstraster hide                      the descriptor's ENABLE cleared
+ *   mstraster save FILE, restore FILE   the descriptor table to a file and
+ *                                       back (a later sequence)
  *   mstraster run SCENE [FRAMES [SEED]] draw the scene FRAMES times (1),
  *                                       each frame's CRC against the model's,
  *                                       the times
@@ -378,6 +380,36 @@ static int load(int scene, double seconds)
 	return bad != 0;
 }
 
+/* the descriptor table (256 bytes) to a file and back: a test that shows
+ * the page while MiSTerStation is paused puts its table back after */
+static int save_table(const char *path, int restore)
+{
+	volatile uint8_t *p = dpage();
+	uint32_t w[MST_DESC_SIZE / 4];
+	FILE *f = fopen(path, restore ? "rb" : "wb");
+	if (!f) { perror(path); return 1; }
+	if (!restore) {
+		for (unsigned i = 0; i < MST_DESC_SIZE / 4; i++) w[i] = rd32(p + 4 * i);
+		fwrite(w, 4, MST_DESC_SIZE / 4, f);
+	}
+	else {
+		uint32_t seq = rd32(p + MST_OFF_SEQ);
+		if (fread(w, 4, MST_DESC_SIZE / 4, f) != MST_DESC_SIZE / 4) { fclose(f); return 1; }
+		/* a later even sequence than the one in DDR, under the lock */
+		seq = (seq | 1) + 1;
+		if ((int32_t)(w[MST_OFF_SEQ / 4] - seq) > 0) seq = w[MST_OFF_SEQ / 4];
+		wr32(p + MST_OFF_SEQ, seq - 1);
+		dmb();
+		for (unsigned i = 0; i < MST_DESC_SIZE / 4; i++)
+			if (4 * i != MST_OFF_SEQ) wr32(p + 4 * i, w[i]);
+		dmb();
+		wr32(p + MST_OFF_SEQ, seq);
+		dmb();
+	}
+	fclose(f);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) { fprintf(stderr, "usage: see the source\n"); return 2; }
@@ -388,6 +420,8 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "status")) { status(); return 0; }
 	if (!strcmp(argv[1], "show")) { show(1); return 0; }
 	if (!strcmp(argv[1], "hide")) { show(0); return 0; }
+	if (!strcmp(argv[1], "save") && argc > 2) return save_table(argv[2], 0);
+	if (!strcmp(argv[1], "restore") && argc > 2) return save_table(argv[2], 1);
 	if (!strcmp(argv[1], "memcpy") && argc > 2) { printf("memcpy: %.0f MB/s\n", memcpy_for(atof(argv[2]))); return 0; }
 	if (!strcmp(argv[1], "run") && argc > 2)
 		return run(scene_of(argv[2]), argc > 3 ? (unsigned)atoi(argv[3]) : 1, argc > 4 ? (uint32_t)atoi(argv[4]) : 0);
