@@ -146,7 +146,11 @@ always @(*) begin
 	end
 end
 
-wire load = head && !h_eob && (!act || last_px) && h_ready && !haz && !copy_busy[dcopy] && !reset;
+// The head job's conditions, registered (a clock late: the hazard and
+// the slots' readiness only get better meanwhile; a head popped or not
+// there yet is not taken)
+reg  ok_r = 0;
+wire load = head && (!act || last_px) && ok_r && !reset;
 wire mark = head && h_eob && !pipe_busy && !copy_busy[dcopy] && !reset;
 
 assign st_issue = act;
@@ -167,6 +171,7 @@ always @(posedge clk) begin
 	end
 	q_n <= q_n + (j_push ? 3'd1 : 3'd0) - ((load || mark) ? 3'd1 : 3'd0);
 	if(load || mark) q_r <= q_r + 1'd1;
+	ok_r <= head && !h_eob && h_ready && !haz && !copy_busy[dcopy] && !(load || mark) && !reset;
 
 	if(act) begin
 		x <= x + 1'd1;
@@ -203,7 +208,7 @@ always @(posedge clk) begin
 	end
 
 	if(reset) begin
-		act <= 0; q_n <= 0; q_w <= 0; q_r <= 0; dcopy <= 0;
+		act <= 0; q_n <= 0; q_w <= 0; q_r <= 0; dcopy <= 0; ok_r <= 0;
 	end
 end
 
