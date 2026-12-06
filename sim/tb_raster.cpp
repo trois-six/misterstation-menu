@@ -199,11 +199,11 @@ static void step()
 		bool busy = k ? d->a2_busy : d->a1_busy;
 		bool dr = k ? d->a2_dout_ready : d->a1_dout_ready;
 		if (dr) {
-			Port &p = k ? p2 : p1;
+			uint64_t got = k ? d->a2_dout : d->a1_dout;
 			if (a.out.empty()) a.errors++;
 			else {
 				uint64_t want = mem.rd64((a.out.front().first + a.got) << 3);
-				if (p.dout != want) a.errors++;
+				if (got != want) a.errors++;
 				a.beats++;
 				if (++a.got == a.out.front().second) { a.out.pop_front(); a.got = 0; }
 			}

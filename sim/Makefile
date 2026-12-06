@@ -48,6 +48,7 @@ VFLAGS := --cc --exe --build -O3 --x-assign fast --x-initial fast \
 VBIN := $(VERILATOR) --binary --timing -O3 -Wno-fatal -Wno-lint -Wno-style
 
 RSRCS := $(RTL)/mst_raster.sv $(RTL)/mst_rast_pix.sv $(RTL)/mst_rast_fetch.sv $(RTL)/mst_rast_arb.sv $(RTL)/mst_ram.sv
+RTOP  := $(RSRCS) $(RTL)/mst_port_reg.sv
 
 .PHONY: run lint arb clear ascal raster clean check-tool
 
@@ -64,11 +65,11 @@ $(BUILD)/Vtb_top: $(TB_SRCS) tb_compositor.cpp $(MODEL)/mst_ref.c $(MODEL)/mst_r
 raster: $(BUILD)/raster/Vtb_raster_top
 	$(BUILD)/raster/Vtb_raster_top
 
-$(BUILD)/raster/Vtb_raster_top: tb_raster_top.sv $(RSRCS) tb_raster.cpp $(MODEL)/mst_raster.c $(MODEL)/mst_raster.h $(MODEL)/mst_abi.h | check-tool
+$(BUILD)/raster/Vtb_raster_top: tb_raster_top.sv $(RTOP) tb_raster.cpp $(MODEL)/mst_raster.c $(MODEL)/mst_raster.h $(MODEL)/mst_abi.h | check-tool
 	@mkdir -p $(BUILD)/raster
 	$(VERILATOR) --cc --exe --build -O3 --x-assign fast --x-initial fast -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL \
 		-Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-PROCASSINIT --top-module tb_raster_top -Mdir $(BUILD)/raster \
-		-CFLAGS "-O2 -I$(abspath $(MODEL))" tb_raster_top.sv $(RSRCS) tb_raster.cpp $(abspath $(MODEL))/mst_raster.c \
+		-CFLAGS "-O2 -I$(abspath $(MODEL))" tb_raster_top.sv $(RTOP) tb_raster.cpp $(abspath $(MODEL))/mst_raster.c \
 		-o Vtb_raster_top
 
 # UNUSEDSIGNAL stays off: what it reports are unused bit slices (the low
@@ -80,6 +81,7 @@ lint: | check-tool
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL \
 		-Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-PROCASSINIT --top-module mst_raster $(RSRCS)
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_rast_arb $(RTL)/mst_rast_arb.sv
+	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_port_reg $(RTL)/mst_port_reg.sv
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_ddr_arb $(RTL)/mst_ddr_arb.sv
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_ram2_arb $(RTL)/mst_ram2_arb.sv
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-PROCASSINIT --top-module mst_ddr_clear $(RTL)/mst_ddr_clear.sv
