@@ -89,8 +89,13 @@ wire racc  = ddr_rd & ~ddr_busy;
 
 reg  [7:0] b_wbeats = 0;                         // B's write burst length, for the pacer
 
-wire head_b = (of_n != 5'd0) && of_own[of_r];
+// the head burst's owner, registered (the read data's routing is not on
+// the masters' paths from the FIFO's state)
+reg  head_b = 0;
 wire head_last = (of_cnt + 1'd1 == of_beats[of_r]);
+wire pop = ddr_dout_ready && of_n != 5'd0 && head_last;
+wire [4:0] of_n_next = of_n + (racc ? 5'd1 : 5'd0) - (pop ? 5'd1 : 5'd0);
+wire [3:0] of_r_next = of_r + (pop ? 4'd1 : 4'd0);
 
 assign ddr_addr  = sel_b ? b_addr  : a_addr;
 assign ddr_burst = sel_b ? b_burst : a_burst;
@@ -131,7 +136,8 @@ always @(posedge clk) begin
 		end
 		else of_cnt <= of_cnt + 1'd1;
 	end
-	of_n <= of_n + (racc ? 5'd1 : 5'd0) - ((ddr_dout_ready && of_n != 5'd0 && head_last) ? 5'd1 : 5'd0);
+	of_n <= of_n_next;
+	head_b <= (of_n_next != 5'd0) && ((racc && of_r_next == of_w) ? sel_b : of_own[of_r_next]);
 end
 
 endmodule

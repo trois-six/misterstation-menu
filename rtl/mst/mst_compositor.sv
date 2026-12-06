@@ -1492,6 +1492,13 @@ always @(posedge clk) begin : ctl
 					m_addr  <= j_addr;
 					m_burst <= (j_left > BURST) ? BURST[7:0] : j_left[7:0];
 					m_rd    <= 1;
+					// the slot's count of bursts in flight from the request
+					// on (a request is never withdrawn): its line is not
+					// ready before the burst lands, and the counters do not
+					// wait for the port's acceptance, a long path
+					push_line = 1;
+					push_grp  = j_grp;
+					push_slot = j_slot;
 					// the next burst no earlier than 1.25 clocks per beat
 					// from now: whatever a table asks, the compositor
 					// leaves a fifth of its port's peak to the controller
@@ -1508,9 +1515,6 @@ always @(posedge clk) begin : ctl
 				ff_beats[ff_w] <= m_burst[6:0];
 				ff_w <= ff_w + 1'd1;
 				push      = 1;
-				push_line = 1;
-				push_grp  = j_grp;
-				push_slot = j_slot;
 				j_addr <= j_addr + m_burst;
 				j_word <= j_word + m_burst;
 				j_left <= j_left - m_burst;

@@ -679,6 +679,7 @@ reg   [1:0] copy_busy = 0;
 // the write-out's read of a copy, its clear behind
 reg         o_act = 0;
 reg         o_copy = 0;
+reg   [1:0] o_own = 0;              // the copy the write-out owns, registered (the RAMs' address muxes)
 reg   [3:0] o_r = 0;
 reg   [8:0] o_k = 0;
 wire [12:0] o_raddr = {o_r, o_k};
@@ -689,7 +690,7 @@ wire [31:0] be_q[0:1], bo_q[0:1];
 genvar g;
 generate
 	for(g = 0; g < 2; g = g + 1) begin : band
-		wire own_o = o_act && o_copy == g;
+		wire own_o = o_own[g];
 		wire [12:0] ra = own_o ? o_raddr : p_raddr;
 		wire        we_e = filling | (own_o ? o_we : (dcopy == g) && p_we_e);
 		wire        we_o = filling | (own_o ? o_we : (dcopy == g) && p_we_o);
@@ -763,7 +764,7 @@ assign wo_idle = !o_act && !o_pend;
 
 wire w_we = (w_left != 8'd0) && (o_n != 4'd0);
 assign o_beat = draw && g_wo && w_we && !m1_busy;
-wire o_can_read = o_act && !o_rdone && ({1'b0, o_n} + {4'd0, o_rv} + {4'd0, o_rv2} < 5'd7);
+wire o_can_read = o_act && o_own[o_copy] && !o_rdone && ({1'b0, o_n} + {4'd0, o_rv} + {4'd0, o_rv2} < 5'd7);
 wire [9:0] o_nb = (o_words - o_wk > 10'd64) ? 10'd64 : (o_words - o_wk);
 
 function automatic [31:0] crc64(input [31:0] c, input [63:0] d);
@@ -781,6 +782,7 @@ always @(posedge clk) begin
 	o_we    <= 0;
 	o_rv    <= 0;
 	o_rv2   <= o_rv;
+	o_own   <= {o_act && o_copy, o_act && !o_copy};
 	o_crc_v <= 0;
 
 	// a band drawn (dcopy has already moved to the next copy): its copy
