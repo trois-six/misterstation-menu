@@ -113,7 +113,7 @@ assign active = (cs == C_LOAD) || (cs == C_VALID) || (cs == C_FILL) || draw;
 reg [31:0] rc_seq = 0, rc_list = 0, rc_count = 0, rc_target = 0, rc_clear = 0, rc_magic = 0;
 reg [15:0] rc_stride = 0;
 reg [15:0] ax = 0, ay = 0, aw = 0, ah = 0;
-reg  [7:0] nq = 0;                 // quads taken (0 - 128)
+reg  [8:0] nq = 0;                 // quads taken (0 - 256)
 reg [31:0] last_seq = 0;
 wire [11:0] a_end = ay[11:0] + ah[11:0];   // past the area's last row
 
@@ -128,7 +128,7 @@ reg  [7:0] c_burst = 0;
 reg        c_rd = 0, c_we = 0;
 reg [63:0] c_din = 0;
 reg  [3:0] c_beat = 0;
-reg [10:0] c_issued = 0, c_landed = 0;   // the list's words
+reg [11:0] c_issued = 0, c_landed = 0;   // the list's words
 
 reg [POLL_W-1:0] poll = 0;
 reg  [1:0] clr_r = 0;
@@ -137,24 +137,24 @@ reg  [1:0] clr_r = 0;
 reg [13:0] fill_a = 0;
 wire       filling = (cs == C_FILL) && !fill_a[13];
 
-// list RAM: 128 quads x 8 words (two clocks from an address register to
+// list RAM: 256 quads x 8 words (two clocks from an address register to
 // its word)
 reg         l_we = 0;
-reg   [9:0] l_waddr = 0;
+reg  [10:0] l_waddr = 0;
 reg  [63:0] l_wdata = 0;
-reg   [9:0] l_raddr_c = 0, l_raddr_s = 0;
+reg  [10:0] l_raddr_c = 0, l_raddr_s = 0;
 wire [63:0] l_q;
-mst_ram #(.AW(10), .DW(64)) list_ram
+mst_ram #(.AW(11), .DW(64)) list_ram
 (
 	.wclk(clk), .we(l_we), .waddr(l_waddr), .wdata(l_wdata),
 	.rclk(clk), .raddr(draw ? l_raddr_s : l_raddr_c), .q(l_q)
 );
 
 // the quads drawn
-reg [127:0] qv = 0;
+reg [255:0] qv = 0;
 
 // validation
-reg  [7:0] vq = 0;
+reg  [8:0] vq = 0;
 reg  [2:0] vk = 0;
 reg [63:0] vb0 = 0, vb1 = 0, vb2 = 0;
 reg        vmul = 0, vck = 0, v_ok1 = 0, v_ok2 = 0, v_ok3 = 0;
@@ -185,7 +185,7 @@ wire        rc_ok = (aw >= 16'd2) && (aw <= 16'd1024) && !aw[0] && !ax[0] && (ah
                     && ({1'b0, ax} + {1'b0, aw} <= 17'd4096) && ({1'b0, ay} + {1'b0, ah} <= 17'd4096)
                     && (rc_target[2:0] == 3'd0) && (rc_stride[2:0] == 3'd0) && (rc_list[2:0] == 3'd0)
                     && ({1'b0, rc_target} >= REG_MIN) && ({1'b0, rc_list} >= REG_MIN)
-                    && ({1'b0, rc_list} + {19'd0, nq, 6'd0} <= REG_END);
+                    && ({1'b0, rc_list} + {18'd0, nq, 6'd0} <= REG_END);
 
 // the quad checks (beats 0 - 2)
 wire [15:0] v_px0 = vb0[47:32], v_py0 = vb0[63:48], v_px1 = vb1[15:0], v_py1 = vb1[31:16];
@@ -252,7 +252,7 @@ always @(posedge clk) begin
 
 	// a new frame? its bounds: (ay + ah - 1) * stride
 	C_CHECK: begin
-		nq <= (rc_count > 32'd128) ? 8'd128 : rc_count[7:0];
+		nq <= (rc_count > 32'd256) ? 9'd256 : rc_count[8:0];
 		if(rc_magic != RC_MAGIC || rc_seq == last_seq) cs <= C_IDLE;
 		else begin
 			c_mul_a  <= a_end - 12'd1;
@@ -279,22 +279,22 @@ always @(posedge clk) begin
 			c_issued <= 0;
 			c_landed <= 0;
 			vq <= 0; vk <= 0; vmul <= 0; vck <= 0;
-			cs <= (nq == 8'd0) ? C_VALID : C_LOAD;
+			cs <= (nq == 9'd0) ? C_VALID : C_LOAD;
 		end
 	end
 
 	// the list into the list RAM: bursts of 64 words, at most 256 in flight
 	C_LOAD: begin
 		if(c_rd && !m1_busy) c_rd <= 0;
-		else if(!c_rd && c_issued != {nq, 3'd0} && c_issued - c_landed <= 11'd192) begin
-			c_addr   <= rc_list[31:3] + {18'd0, c_issued};
-			c_burst  <= ({nq, 3'd0} - c_issued > 11'd64) ? 8'd64 : ({nq, 3'd0} - c_issued);
+		else if(!c_rd && c_issued != {nq, 3'd0} && c_issued - c_landed <= 12'd192) begin
+			c_addr   <= rc_list[31:3] + {17'd0, c_issued};
+			c_burst  <= ({nq, 3'd0} - c_issued > 12'd64) ? 8'd64 : ({nq, 3'd0} - c_issued);
 			c_rd     <= 1;
-			c_issued <= c_issued + (({nq, 3'd0} - c_issued > 11'd64) ? 11'd64 : ({nq, 3'd0} - c_issued));
+			c_issued <= c_issued + (({nq, 3'd0} - c_issued > 12'd64) ? 12'd64 : ({nq, 3'd0} - c_issued));
 		end
 		if(m1_dout_ready) begin
 			l_we     <= 1;
-			l_waddr  <= c_landed[9:0];
+			l_waddr  <= c_landed[10:0];
 			l_wdata  <= m1_dout;
 			c_landed <= c_landed + 1'd1;
 			s_rd     <= s_rd + 1'd1;
@@ -314,7 +314,7 @@ always @(posedge clk) begin
 		end
 		else if(!vmul) begin
 			vk <= vk + 1'd1;
-			l_raddr_c <= {vq[6:0], vk};
+			l_raddr_c <= {vq[7:0], vk};
 			if(vk == 3'd2) vb0 <= l_q;
 			if(vk == 3'd3) vb1 <= l_q;
 			if(vk == 3'd4) begin
@@ -337,15 +337,15 @@ always @(posedge clk) begin
 			vck <= 0;
 			if(v_ok1) begin
 				if(v_ok2 && (v_ok3 || v_endr <= REG_END)) begin
-					qv[vq[6:0]] <= 1;
+					qv[vq[7:0]] <= 1;
 					s_quads     <= s_quads + 1'd1;
 				end
 				else begin
-					qv[vq[6:0]] <= 0;
+					qv[vq[7:0]] <= 0;
 					s_refused   <= s_refused + 1'd1;
 				end
 			end
-			else qv[vq[6:0]] <= 0;
+			else qv[vq[7:0]] <= 0;
 			vq   <= vq + 1'd1;
 			vk   <= 0;
 			vmul <= 0;
@@ -423,7 +423,7 @@ end
 ////////////////////////////  the sequencer  ////////////////////////////
 
 reg [11:0] by = 0, bend = 0;       // the band's rows [by, bend)
-reg  [7:0] q = 0;
+reg  [8:0] q = 0;
 reg  [2:0] qk = 0;
 // the quad's fields
 reg [31:0] f_op = 0, f_base = 0, f_u0 = 0, f_du = 0, f_v0 = 0, f_dv = 0, f_col = 0;
@@ -441,7 +441,7 @@ reg  [1:0] st = 0, sb = 0;
 reg        bot = 0;                // looking up the bottom row
 
 // the row cache's slots
-reg  [6:0] tag_q[0:3];
+reg  [7:0] tag_q[0:3];
 reg [11:0] tag_r[0:3];
 reg  [3:0] tag_v = 0;
 reg  [2:0] cnt[0:3];
@@ -484,7 +484,7 @@ integer i;
 always @(*) begin
 	hit = 0; hit_s = 0;
 	for(i = 0; i < 4; i = i + 1)
-		if(tag_v[i] && tag_q[i] == q[6:0] && tag_r[i] == look_r) begin
+		if(tag_v[i] && tag_q[i] == q[7:0] && tag_r[i] == look_r) begin
 			hit = 1; hit_s = i[1:0];
 		end
 	free = 0; free_s = 0;
@@ -516,13 +516,13 @@ always @(posedge clk) begin
 		bend <= (a_end - by > 12'd16) ? by + 12'd16 : a_end;
 		q    <= 0;
 		qk   <= 0;
-		ss   <= (nq == 8'd0) ? S_EOB : S_QRD;
+		ss   <= (nq == 9'd0) ? S_EOB : S_QRD;
 	end
 
 	// the quad's beats 0 - 5
 	S_QRD: begin
 		qk <= qk + 1'd1;
-		l_raddr_s <= {q[6:0], qk};
+		l_raddr_s <= {q[7:0], qk};
 		case(qk)
 		3'd2: begin f_op <= l_q[31:0]; f_px0 <= l_q[43:32]; f_py0 <= l_q[59:48]; end
 		3'd3: begin f_px1 <= l_q[11:0]; f_py1 <= l_q[27:16]; f_base <= l_q[63:32]; end
@@ -535,7 +535,7 @@ always @(posedge clk) begin
 	end
 
 	S_QTEST: begin
-		if(!qv[q[6:0]] || f_py0 >= bend || f_py1 <= by) ss <= S_NEXTQ;
+		if(!qv[q[7:0]] || f_py0 >= bend || f_py1 <= by) ss <= S_NEXTQ;
 		else begin
 			y  <= (f_py0 > by) ? f_py0 : by;
 			yl <= (f_py1 < bend) ? f_py1 : bend;
@@ -570,7 +570,7 @@ always @(posedge clk) begin
 		end
 		else if(free) begin
 			inc[free_s]   <= 1;
-			tag_q[free_s] <= q[6:0];
+			tag_q[free_s] <= q[7:0];
 			tag_r[free_s] <= look_r;
 			tag_v[free_s] <= 1;
 			rdy[free_s]   <= 0;

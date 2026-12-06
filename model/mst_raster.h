@@ -106,7 +106,7 @@ enum mst_rblend {
 
 /* ---- limits ------------------------------------------------------------ */
 
-#define MST_R_QUADS_MAX    128u
+#define MST_R_QUADS_MAX    256u
 #define MST_R_AREA_W_MAX   1024u   /* the band buffer's width */
 #define MST_R_BAND_H       16u     /* rows of a band */
 #define MST_R_TEX_W_MAX    2047u   /* texels of a row (the row cache's 2,048, with its first word's offset) */

@@ -83,7 +83,7 @@ static volatile uint8_t *dpage(void)
 
 /* ---- the scene's copy in RAM -------------------------------------------- */
 
-#define LIST_N   0x2000u
+#define LIST_N   0x4000u
 #define PAGE_N   (960u * 540u * 4u)
 
 static uint8_t *m_list, *m_tex, *m_page, *m_exp;
