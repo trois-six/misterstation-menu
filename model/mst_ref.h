@@ -159,6 +159,11 @@ struct mst_config {
  * configuration of the previous frame (kept on a torn read), or NULL. */
 void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, struct mst_config *cfg);
 
+/* The core modelled: with the sprite layer (1.6 - 1.7, the default), or
+ * without it (on = 0: the 2.0 core, which ignores the table's sprite
+ * block: no sprite drawn, state bits 13 and 14 never set). */
+void mst_ref_set_sprites(int on);
+
 /* Draw the frame: rgb gets out_w * out_h * 3 bytes. */
 void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, uint8_t *rgb);
 

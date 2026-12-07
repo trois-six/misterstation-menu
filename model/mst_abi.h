@@ -44,7 +44,8 @@
 
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
-#define MST_VERSION        0x00010007u   /* major 1, minor 7 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3, 1.5: bilinear background, read through a second port, 1.6: sprite layer, 1.7: layer 2) */
+#define MST_VERSION        0x00010007u   /* the table's: major 1, minor 7 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3, 1.5: bilinear background, read through a second port, 1.6: sprite layer, 1.7: layer 2); a core takes any 1.x table */
+#define MST_CORE_VERSION   0x00020000u   /* the core's (status words 0x104 and the rasterizer's): 2.0, 1.8's features without 1.6's sprite layer (the table's sprite words ignored) */
 
 /* header */
 #define MST_OFF_MAGIC      0x000
@@ -53,7 +54,7 @@
 #define MST_OFF_FLAGS      0x00C
 #define MST_OFF_BG_COLOR   0x010   /* 0x00RRGGBB */
 #define MST_OFF_LFB_GUARD  0x014   /* 0, or LFB width | height << 16 */
-#define MST_OFF_SPR_LIST   0x018   /* 1.6: physical address of the sprite block (8-byte aligned), or 0 */
+#define MST_OFF_SPR_LIST   0x018   /* 1.6 - 1.7: physical address of the sprite block (8-byte aligned), or 0; ignored by 2.0 */
 #define MST_OFF_SPR_CTRL   0x01C   /* 1.6: sprites [6:0] (0 - 64), palettes [10:8] (0 - 4) */
 
 #define MST_FLAG_ENABLE         (1u << 0)

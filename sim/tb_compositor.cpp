@@ -17,9 +17,10 @@
 // with a ready pulse back); every word must be the memory's, and come back
 // within 10 us.
 //
-// The sprite layer (ABI 1.6) reads through both ports: the bench counts the
-// read bursts that fall in the sprites' sources, per port, and those that
-// cross from one of their rows into the next (the fetcher's merged bursts).
+// The core is 2.0: no sprite layer (1.6 - 1.7's). The tables of the sprite
+// scenarios still point to sprite blocks, which it must ignore: the model
+// draws them without sprites (mst_ref_set_sprites(0)), and the bench counts
+// the read bursts that fall in the sprites' sources, per port: none.
 //
 // The DDR3 clear is held (the core's reset) until the 1080p scenario with
 // a 1:1 ARGB UI and a 720p video, the heaviest, then runs under it and the
@@ -541,7 +542,7 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		printf("[%s] FAIL status checksum 00000000\n", name);
 		bad++;
 	}
-	if (mem.rd32(st + MST_S_MAGIC) != MST_STAT_MAGIC || mem.rd32(st + MST_S_VERSION) != MST_VERSION) {
+	if (mem.rd32(st + MST_S_MAGIC) != MST_STAT_MAGIC || mem.rd32(st + MST_S_VERSION) != MST_CORE_VERSION) {
 		printf("[%s] FAIL status magic/version\n", name);
 		bad++;
 	}
@@ -564,11 +565,12 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		bad++;
 	}
 	g_u0 = -1;
-	if (!b.spr_src.empty())
-		printf("[%s] sprites read %.0f MB/s through port 1, %.0f MB/s through port 2 at 60 Hz; %llu + %llu bursts so far, "
-		       "%llu across two rows (merged)\n", name, b.frame_spr[0] * 8 * 60 / 1e6, b.frame_spr[1] * 8 * 60 / 1e6,
-		       (unsigned long long)b.spr_bursts[0], (unsigned long long)b.spr_bursts[1],
-		       (unsigned long long)b.spr_cross);
+	// (2.0: a table's sprite block is ignored, its sources never read)
+	if (b.spr_bursts[0] || b.spr_bursts[1]) {
+		printf("[%s] FAIL the sprites' sources read: %llu + %llu bursts\n", name,
+		       (unsigned long long)b.spr_bursts[0], (unsigned long long)b.spr_bursts[1]);
+		bad++;
+	}
 	printf("[%s] %s: %ux%u, %d mismatches, checksum %08x, frame %u, underruns %u, state %02x, DDR reads %.0f + %.0f MB/s at 60 Hz\n",
 	       name, bad ? "FAIL" : "ok", f.out_w, f.out_h, bad, mem.rd32(st + MST_S_CHECKSUM), mem.rd32(st + MST_S_FRAME),
 	       mem.rd32(st + MST_S_UNDERRUNS), mem.rd32(st + MST_S_STATE) & 0xFF, b.frame_beats * 8 * 60 / 1e6,
@@ -629,6 +631,8 @@ int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
 	setvbuf(stdout, nullptr, _IOLBF, 0);
+	// the 2.0 core: no sprite layer, the tables' sprite blocks ignored
+	mst_ref_set_sprites(0);
 	Bench b;
 
 	const uint32_t LFB = 0x22001000u;
@@ -964,8 +968,10 @@ int main(int argc, char **argv)
 				write_desc(d);
 			}
 
-			// 8f - 8l (1.6). The sprite layer, under the DDR3 clear, with the
-			//     page on port 2 and the UI on port 1 as above
+			// 8f - 8l (1.6). The sprite layer's tables, under the DDR3 clear,
+			//     with the page on port 2 and the UI on port 1 as above: the
+			//     2.0 core ignores their sprite blocks (no sprite drawn, no
+			//     source read, state bits 13 and 14 clear)
 			{
 				const uint32_t blk = HI_BASE + 0x800000u;     // the sprite block
 				const uint32_t src = HI_BASE + 0x810000u;     // sources
@@ -1019,8 +1025,8 @@ int main(int argc, char **argv)
 				write_desc(d);
 				run_frames(b, 2);
 				prev = check(b, "carousel: page + 720p video + ui + 5 sprites", lfb, 1, hw, hh, &prev);
-				if (!b.spr_cross) {
-					printf("[carousel] FAIL no merged burst\n");
+				if (b.spr_bursts[0] || b.spr_bursts[1]) {
+					printf("[carousel] FAIL the 2.0 core read the sprites' sources\n");
 					total_fail++;
 				}
 

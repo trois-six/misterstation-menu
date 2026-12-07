@@ -339,6 +339,14 @@ static int layer_bounded(uint32_t base, uint32_t w, uint32_t h, uint32_t stride,
 	return w && h && base >= MST_LAYER_MIN && end <= MST_LAYER_END;
 }
 
+/* the core modelled has the sprite layer (1.6 - 1.7), or not (2.0) */
+static int model_sprites = 1;
+
+void mst_ref_set_sprites(int on)
+{
+	model_sprites = on;
+}
+
 void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, struct mst_config *cfg)
 {
 	uint8_t raw[MST_DESC_SIZE];
@@ -448,10 +456,11 @@ void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, st
 		}
 	}
 
-	/* 1.6: the sprite block, read in the same vertical blank */
+	/* 1.6: the sprite block, read in the same vertical blank (2.0: no
+	 * sprite layer, the block ignored) */
 	cfg->spr_n = 0;
 	cfg->spr_npal = 0;
-	if (d.spr_count) {
+	if (d.spr_count && model_sprites) {
 		uint32_t n = d.spr_count > MST_SPR_MAX ? MST_SPR_MAX : d.spr_count;
 		uint32_t npal = d.spr_npal > MST_SPR_PAL_MAX ? MST_SPR_PAL_MAX : d.spr_npal;
 		uint32_t list = d.spr_list & ~7u;

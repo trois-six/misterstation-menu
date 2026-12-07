@@ -68,7 +68,7 @@ localparam [31:0] RC_ADDR   = DESC_ADDR + 32'h400;
 localparam [31:0] RS_ADDR   = DESC_ADDR + 32'h180;
 localparam [31:0] RC_MAGIC  = 32'h5254534D;   // "MSTR"
 localparam [31:0] RS_MAGIC  = 32'h5352534D;   // "MSRS"
-localparam [31:0] VERSION   = 32'h00010008;   // 1.8-draft (1.7 is layer 2)
+localparam [31:0] VERSION   = 32'h00020000;   // the core's, 2.0 (1.8-draft before the sprite layer went)
 localparam [32:0] REG_MIN   = 33'h021801000;
 localparam [32:0] REG_END   = 33'h040000000;
 

@@ -81,6 +81,17 @@ static void dmb(void) { __sync_synchronize(); }
 
 static volatile uint8_t *desc_page(void) { return map(MST_DESC_ADDR, 4096); }
 
+
+/* whether a core of status version ver has the feature of ABI 1.minor:
+ * from that minor in major 1, always in the 2.0 core (MST_CORE_VERSION,
+ * which only lost 1.6's sprite layer) */
+static int core_has(uint32_t ver, uint32_t minor)
+{
+	if (ver >> 16 == 1)
+		return (ver & 0xFFFF) >= minor;
+	return ver >> 16 == MST_CORE_VERSION >> 16 && minor != 6;
+}
+
 static void status(void)
 {
 	volatile uint8_t *d = desc_page();
@@ -90,14 +101,15 @@ static void status(void)
 	       rd32(s + MST_S_STATE), rd32(s + MST_S_UNDERRUNS), rd32(s + MST_S_OUT_SIZE) & 0xFFFF,
 	       rd32(s + MST_S_OUT_SIZE) >> 16, rd32(s + MST_S_LFB_SIZE) & 0xFFFF, rd32(s + MST_S_LFB_SIZE) >> 16,
 	       rd32(s + MST_S_CHECKSUM));
-	/* 1.3: the memory clears (an older core leaves the bits and the word 0) */
-	if (rd32(s + MST_S_VERSION) >> 16 == MST_VERSION >> 16 && (rd32(s + MST_S_VERSION) & 0xFFFF) >= 3) {
+	/* 1.3: the memory clears (an older core leaves the bits and the word 0);
+	 * the 2.0 core has them */
+	if (core_has(rd32(s + MST_S_VERSION), 3)) {
 		uint32_t state = rd32(s + MST_S_STATE), cyc = rd32(s + MST_S_CLEAR_CYCLES);
 		printf("clear: ddr3 %s, %u clocks (%.3f s), sdram %s\n", state & MST_ST_DDR_CLEARED ? "done" : "running",
 		       cyc, (double)cyc / MST_CLEAR_HZ, state & MST_ST_SDR_CLEARED ? "done" : "running");
 	}
-	/* 1.6: the sprites */
-	if (rd32(s + MST_S_VERSION) >> 16 == MST_VERSION >> 16 && (rd32(s + MST_S_VERSION) & 0xFFFF) >= 6) {
+	/* 1.6 - 1.7: the sprites (not in 2.0) */
+	if (rd32(s + MST_S_VERSION) >> 16 == 1 && (rd32(s + MST_S_VERSION) & 0xFFFF) >= 6) {
 		uint32_t state = rd32(s + MST_S_STATE);
 		printf("sprites: block %s, %s\n", state & MST_ST_REJ_SPRLIST ? "outside the regions" : "ok",
 		       state & MST_ST_REJ_SPRITE ? "some left out" : "none left out");
@@ -515,7 +527,7 @@ static int verify(void)
 	uint8_t *ref;
 	uint32_t want, got[3];
 
-	if (ver >> 16 != MST_VERSION >> 16 || (ver & 0xFFFF) < 1) {
+	if (!core_has(ver, 1)) {
 		/* 1.0 cores computed another checksum (rotate-xor) */
 		printf("verify: the core reports ABI version %08x, this tool %08x: checksums not comparable\n",
 		       ver, MST_VERSION);

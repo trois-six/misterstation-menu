@@ -14,17 +14,16 @@
 //              descriptor at DESC_ADDR + 0x200), read through the second
 //              port behind the background
 //   video      planar YUV 4:2:0, bilinear scaling, RGB matrix
-//   sprites    (ABI 1.6) up to 64 sprites a frame, 8 a line, each scaled
-//              (nearest or bilinear) with its opacity, from a row cache
-//              (mst_spr_fetch, mst_spr_layer), right under the UI
+//   (sprites   ABI 1.6 - 1.7's sprite layer, removed in 2.0: the
+//              rasterizer draws what it showed; the table's sprite words
+//              are ignored)
 //   UI         RGB layer, nearest-neighbour scaling (layer 0), by default
 //              Main's Linux framebuffer, per-pixel alpha
 //
 // (video and UI swap places with the VIDEO_ABOVE_UI flag: background,
-// layer 2, sprites, UI, video), each with an opacity, in HDMI pixels. The layers
+// layer 2, UI, video), each with an opacity, in HDMI pixels. The layers
 // are described by a 256-byte descriptor table in DDR at DESC_ADDR, read
-// once per frame after the vertical sync (sequence lock), with the sprite
-// block it points to; the core writes a 40-byte status block at
+// once per frame after the vertical sync (sequence lock); the core writes a 40-byte status block at
 // DESC_ADDR + 0x100. See docs/compositor-abi.md.
 //
 // Without a valid, enabled descriptor (or while Main does not show the
@@ -35,8 +34,8 @@
 // Two clocks: clk (memory side: descriptor, status, line fetching, a
 // 64-bit Avalon master on the core's port for the table, the status, the
 // UI and the video, a read master on the second port for the background,
-// mst_bg_fetch, and the sprite fetcher on both, mst_spr_fetch, each port's
-// masters behind mst_spr_arb) and clk_px (HDMI pixel side: layers and
+// mst_bg_fetch, each port's masters behind mst_spr_arb, whose second
+// master, 1.6's sprite fetcher, is idle in 2.0) and clk_px (HDMI pixel side: layers and
 // blending). Line slots are dual-clock RAMs; the pixel side reports the
 // end of each line and the vertical sync with toggles, the memory side
 // sends each line's state (slots, offsets, fractions, readiness) as a
@@ -111,7 +110,7 @@ module mst_compositor #(
 localparam [31:0] MAGIC      = 32'h4354534D; // "MSTC"
 localparam [31:0] ST_MAGIC   = 32'h5354534D; // "MSTS"
 localparam [15:0] VER_MAJOR  = 16'd1;
-localparam [31:0] VERSION    = 32'h00010007;   // 1.2: layers outside the regions rejected; 1.3: clear status; 1.4: the cores' DDR3 for layers; 1.5: bilinear background on a second port; 1.6: sprite layer; 1.7: layer 2
+localparam [31:0] VERSION    = 32'h00020000;   // 1.2: layers outside the regions rejected; 1.3: clear status; 1.4: the cores' DDR3 for layers; 1.5: bilinear background on a second port; 1.6: sprite layer; 1.7: layer 2; 2.0: the sprite layer removed (the rasterizer draws what it showed; the table's sprite words are ignored)
 localparam [32:0] LAYER_MIN  = 33'h021801000;  // layers lie in 0x21801000 - 0x3FFFFFFF (1.4; 0x23FFFFFF before)
 localparam [32:0] LAYER_END  = 33'h040000000;
 localparam [28:0] DESC_W     = DESC_ADDR[31:3];
@@ -254,11 +253,6 @@ reg [15:0] cl_stride[0:2];
 reg [11:0] cl_sw[0:2], cl_sh[0:2], cl_dx[0:2], cl_dy[0:2], cl_dw[0:2], cl_dh[0:2];
 reg [31:0] cl_sx[0:2], cl_sy[0:2], cl_ox[0:2], cl_oy[0:2];
 
-// sprites (1.6): the block's word address, the sprites and palettes
-reg [28:0] cs_list = 0;
-reg  [6:0] cs_cnt = 0;
-reg  [2:0] cs_npal = 0;
-
 // video layer
 reg        cv_en = 0;
 reg  [7:0] cv_op;
@@ -368,7 +362,7 @@ mst_div #(.NW(28), .DW(12)) div
 
 ////////////////////////////  fetcher / control  ////////////////////////////
 
-localparam K_LINE = 3'd0, K_DESC = 3'd1, K_SEQ = 3'd2, K_PAL = 3'd3, K_SLIST = 3'd4, K_SPAL = 3'd5;
+localparam K_LINE = 3'd0, K_DESC = 3'd1, K_SEQ = 3'd2, K_PAL = 3'd3;
 
 // read FIFO: one entry per burst in flight
 reg  [2:0] ff_kind[0:7];
@@ -471,13 +465,8 @@ wire [1:0] bg2_st, bg2_sb;
 wire [2:0] bg2_pt, bg2_pb;
 wire [7:0] bg2_fy;
 
-// the sprites': mst_spr_fetch
-wire       rdy_spr, spr_lok;
-wire [3:0] spr_n;
-wire [7:0] spr_mask;
-
 reg       v_need = 0, rdy_ui = 0, rdy_v = 0;
-wire      line_rdy = rdy_ui && rdy_bg && rdy_bg2 && rdy_v && rdy_spr;
+wire      line_rdy = rdy_ui && rdy_bg && rdy_bg2 && rdy_v;
 wire [1:0] d_su = f_u[1:0], d_ya = f_ya[1:0], d_yb = f_yb[1:0], d_ca = f_ca[1:0], d_cb = f_cb[1:0];
 always @(posedge clk) begin
 	v_need <= cv_en && dr_v;
@@ -492,12 +481,6 @@ reg        pal_we = 0;
 reg  [6:0] pal_wa;
 reg [47:0] pal_wd;
 reg        pal_i;
-
-// sprite list and palette writes (1.6), with their own copy of the read
-// data (the line memories' wr_data has enough loads)
-reg        sl_we = 0, sp_we = 0;
-reg  [8:0] sl_wa = 0;
-(* preserve *) reg [63:0] sl_wd = 0;
 
 // line memory writes
 reg        wr_en = 0;
@@ -528,13 +511,10 @@ reg  [1:0] b_su = 0, b_sbt = 0, b_sbb = 0, b_yst = 0, b_ysb = 0, b_cst = 0, b_cs
 reg  [2:0] b_pui = 0, b_pbt = 0, b_pbb = 0;
 reg [17:0] b_pv = 0;
 reg  [7:0] b_fy = 0, b_cfy = 0, b_bfy = 0;
-reg        b_sok = 0;
 reg        b_ok_bg2 = 0, b_bg2 = 0;     // 1.7: layer 2
 reg  [1:0] b_sbt2 = 0, b_sbb2 = 0;
 reg  [2:0] b_pbt2 = 0, b_pbb2 = 0;
 reg  [7:0] b_bfy2 = 0;
-reg  [3:0] b_sn = 0;
-reg  [7:0] b_sm = 0;
 
 // state machine
 localparam S_WAITVBL = 5'd0,
@@ -559,11 +539,6 @@ localparam S_WAITVBL = 5'd0,
            S_DEFAULT = 5'd19,
            S_FADDR2  = 5'd20,
            S_PAL     = 5'd21,
-           S_SCHK    = 5'd22,
-           S_SCHK2   = 5'd23,
-           S_SLIST   = 5'd24,
-           S_SWAIT   = 5'd25,
-           S_SPARSE  = 5'd26,
            S_DESC0B  = 5'd27;
 
 reg  [4:0] st = S_WAITVBL;
@@ -586,16 +561,6 @@ reg [15:0] ck_stride;
 reg [13:0] ck_bytes;
 reg [27:0] ck_prod;
 reg [32:0] ck_sum, ck_end;
-
-// the sprite block's read (S_SCHK - S_SPARSE): its end, the beats left,
-// the next word, palettes or descriptors
-reg [29:0] sk_end;
-reg  [9:0] sk_left;
-reg  [8:0] sk_word;
-reg [28:0] sk_addr;
-reg        sk_pal;
-reg  [1:0] sk_wait;
-reg        spr_parse = 0;
 
 // the frame's checksum has arrived since the vertical sync (S_STAT)
 reg        ck_new = 0;
@@ -818,9 +783,6 @@ always @(posedge clk) begin : ctl
 	desc_we   <= 0;
 	wr_en     <= 0;
 	pal_we    <= 0;
-	sl_we     <= 0;
-	sp_we     <= 0;
-	spr_parse <= 0;
 	div_start <= 0;
 
 	//////// data path: read data into line slots / descriptor
@@ -828,7 +790,6 @@ always @(posedge clk) begin : ctl
 	wr_data <= ddr_dout;
 	desc_wd <= ddr_dout;
 	pal_wd  <= {ddr_dout[55:32], ddr_dout[23:0]};   // two 0x00RRGGBB palette entries
-	sl_wd   <= ddr_dout;
 	seq_we  <= 0;
 	if(seq_we) seq2 <= desc_wd[31:0];
 	if(m_dout_ready) begin
@@ -844,17 +805,9 @@ always @(posedge clk) begin : ctl
 				desc_wa <= ff_word[ff_r][5:0];
 			end
 			K_SEQ: seq_we <= 1;
-			K_PAL: begin
+			default: begin
 				pal_we <= 1;
 				pal_wa <= ff_word[ff_r][6:0];
-			end
-			K_SLIST: begin
-				sl_we <= 1;
-				sl_wa <= ff_word[ff_r][8:0];
-			end
-			default: begin
-				sp_we <= 1;
-				sl_wa <= ff_word[ff_r][8:0];
 			end
 		endcase
 		ff_word[ff_r]  <= ff_word[ff_r] + 1'd1;
@@ -887,7 +840,7 @@ always @(posedge clk) begin : ctl
 	//////// state machine
 	case(st)
 		S_WAITVBL:
-			if(fr_pend && !m_rd && !m_we && bg_idle && bg2_idle && spr_idle) begin
+			if(fr_pend && !m_rd && !m_we && bg_idle && bg2_idle) begin
 				fr_pend <= 0;
 				st      <= S_DESC0;
 			end
@@ -999,10 +952,8 @@ always @(posedge clk) begin : ctl
 						st_bits[0]  <= 1;
 						desc_mode   <= 1;
 						applied_seq <= w1[31:0];
-						// 1.6: the sprite block (word 3: 0x018, 0x01C)
-						cs_list     <= lo[31:3];
-						cs_cnt      <= (hi[6:0] > 7'd64) ? 7'd64 : hi[6:0];
-						cs_npal     <= (hi[10:8] > 3'd4) ? 3'd4 : hi[10:8];
+						// (2.0: the sprite block's words 0x018 and 0x01C,
+						// 1.6's sprite layer, are ignored)
 						cf_vabove   <= w1[33];
 						cf_l2       <= w1[34];
 						cf_bg       <= hd_bg;
@@ -1197,82 +1148,14 @@ always @(posedge clk) begin : ctl
 					end
 					ck_ph <= 0;
 					ck_i  <= ck_i + 1'd1;
-					if(ck_i == 3'd5) st <= S_SCHK;
+					if(ck_i == 3'd5) st <= S_DIV0;
 				end
 			endcase
 		end
 
-		// 1.6: the sprite block lies in the regions (4 KiB of descriptors,
-		// then the palettes), or there are no sprites
-		S_SCHK: begin
-			sk_end <= {1'b0, cs_list} + 30'd512 + {20'd0, cs_npal, 7'd0};
-			st     <= S_SCHK2;
-		end
-
-		S_SCHK2:
-			if(cs_cnt == 7'd0) st <= S_DIV0;
-			else if({cs_list, 3'd0} < LAYER_MIN[31:0] || {sk_end, 3'd0} > LAYER_END) begin
-				cs_cnt      <= 0;
-				st_bits[13] <= 1;
-				st          <= S_DIV0;
-			end
-			else begin
-				sk_addr <= cs_list;
-				sk_left <= {cs_cnt, 3'd0};
-				sk_word <= 0;
-				sk_pal  <= 0;
-				st      <= S_SLIST;
-			end
-
-		// the descriptors (8 words each) into the sprite fetcher, then the
-		// palettes (128 words each) into the sampler, in bursts of 64
-		S_SLIST:
-			if(!m_rd) begin
-				if(sk_left == 10'd0) begin
-					if(!sk_pal && cs_npal != 3'd0) begin
-						sk_pal  <= 1;
-						sk_addr <= cs_list + 29'd512;
-						sk_left <= {cs_npal, 7'd0};
-						sk_word <= 0;
-					end
-					else st <= S_SWAIT;
-				end
-				else if(ff_n < INFLIGHT[3:0]) begin
-					m_addr  <= sk_addr;
-					m_burst <= (sk_left > 10'd64) ? 8'd64 : sk_left[7:0];
-					m_rd    <= 1;
-				end
-			end
-			else if(!m_busy) begin
-				m_rd <= 0;
-				ff_kind[ff_w] <= sk_pal ? K_SPAL : K_SLIST; ff_dest[ff_w] <= 0; ff_grp[ff_w] <= 0; ff_slot[ff_w] <= 0;
-				ff_word[ff_w] <= {1'b0, sk_word}; ff_beats[ff_w] <= m_burst[6:0];
-				ff_w <= ff_w + 1'd1;
-				push = 1;
-				sk_addr <= sk_addr + m_burst;
-				sk_word <= sk_word + m_burst;
-				sk_left <= sk_left - m_burst;
-			end
-
-		// landed: the fetcher checks the sprites
-		S_SWAIT:
-			if(!ff_n && !sl_we && !sp_we) begin
-				spr_parse <= 1;
-				sk_wait   <= 2'd3;
-				st        <= S_SPARSE;
-			end
-
-		S_SPARSE:
-			if(sk_wait) sk_wait <= sk_wait - 1'd1;
-			else if(!spr_pbusy) begin
-				st_bits[14] <= spr_rej;
-				st          <= S_DIV0;
-			end
-
 		// default: the official menu's behaviour
 		S_DEFAULT: begin
 			desc_mode    <= 0;
-			cs_cnt       <= 0;
 			cf_noise     <= ~s_en;
 			cf_bg        <= 0;
 			cf_vabove    <= 0;
@@ -1397,7 +1280,7 @@ always @(posedge clk) begin : ctl
 		// the f_* flags are registered from P: a clock after P changed
 		S_FWAIT:
 			if(fr_pend) begin
-				if(!ff_n && bg_idle && bg2_idle && spr_idle) begin
+				if(!ff_n && bg_idle && bg2_idle) begin
 					fr_pend <= 0;
 					st      <= S_DESC0;
 				end
@@ -1576,9 +1459,6 @@ always @(posedge clk) begin : ctl
 		b_pv     <= {m_v[d_cb], m_v[d_ca], m_u[d_cb], m_u[d_ca], m_y[d_yb], m_y[d_ya]};
 		b_fy     <= da_vy[15:8];
 		b_cfy    <= da_vc[15:8];
-		b_sok    <= spr_lok && spr_n != 4'd0;
-		b_sn     <= spr_n;
-		b_sm     <= spr_mask;
 	end
 
 	//////// FIFO and slot counters
@@ -1597,8 +1477,6 @@ reg  [1:0] p_su = 0, p_sbt = 0, p_sbb = 0, p_yst = 0, p_ysb = 0, p_cst = 0, p_cs
 reg  [2:0] p_pui = 0, p_pbt = 0, p_pbb = 0;
 reg [17:0] p_pv = 0;
 reg  [7:0] p_fy = 0, p_cfy = 0, p_bfy = 0;
-reg        p_sok = 0;
-reg        ld_go = 0;
 reg        p_ok_bg2 = 0, p_bg2 = 0;
 reg  [1:0] p_sbt2 = 0, p_sbb2 = 0;
 reg  [2:0] p_pbt2 = 0, p_pbb2 = 0;
@@ -1618,9 +1496,7 @@ reg  [7:0] ln_fy = 0, ln_cfy = 0, ln_bfy = 0;
 always @(posedge clk_px) begin : lnstate
 	// the bundle is stable when its toggle arrives
 	pub_s <= {pub_s[1:0], pub_t};
-	ld_go <= pub_s[2] ^ pub_s[1];
 	if(pub_s[2] ^ pub_s[1]) begin
-		p_sok <= b_sok;
 		p_line <= b_line;
 		{p_ok_ui, p_ok_bg, p_ok_v, p_ui, p_bg, p_v} <= {b_ok_ui, b_ok_bg, b_ok_v, b_ui, b_bg, b_v};
 		{p_su, p_sbt, p_sbb, p_yst, p_ysb, p_cst, p_csb} <= {b_su, b_sbt, b_sbb, b_yst, b_ysb, b_cst, b_csb};
@@ -1687,40 +1563,30 @@ mst_rgb_layer #(.PAL(1)) layer_ui
 	.o_r(ui_r), .o_g(ui_g), .o_b(ui_b), .o_a(ui_a)
 );
 
-// the ports: each one's primary master first, the sprite fetcher with
-// what it leaves (1.6)
-wire [28:0] s1_addr, s2_addr, b2_addr;
-wire  [7:0] s1_burst, s2_burst, b2_burst;
-wire        s1_rd, s2_rd, s1_busy, s2_busy, s1_free, s2_free, s1_gnt, s2_gnt, s1_dr, s2_dr;
-wire        b2_rd, b2_busy, b2_dr, b2_pace_ok;
+// the ports: each one's primary master alone (2.0: 1.6's sprite fetcher,
+// which took what they left through mst_spr_arb, is gone)
+wire [28:0] b2_addr;
+wire  [7:0] b2_burst;
+wire        b2_rd, b2_busy, b2_dr;
 
-mst_spr_arb arb1
-(
-	.clk(clk),
-	.a_addr(m_addr), .a_burst(m_burst), .a_rd(m_rd), .a_we(m_we), .a_din(m_din), .a_be(8'hFF),
-	.a_busy(m_busy), .a_dout_ready(m_dout_ready), .a_pace_ok(m_pace_ok), .pace_in(1'b1),
-	.b_addr(s1_addr), .b_burst(s1_burst), .b_rd(s1_rd), .b_busy(s1_busy), .b_dout_ready(s1_dr), .b_free(s1_free), .b_gnt(s1_gnt),
-	.ddr_addr(ddr_addr), .ddr_burst(ddr_burst), .ddr_rd(ddr_rd), .ddr_we(ddr_we), .ddr_din(ddr_din), .ddr_be(ddr_be),
-	.ddr_busy(ddr_busy), .ddr_dout_ready(ddr_dout_ready)
-);
+assign ddr_addr     = m_addr;
+assign ddr_burst    = m_burst;
+assign ddr_rd       = m_rd;
+assign ddr_we       = m_we;
+assign ddr_din      = m_din;
+assign ddr_be       = 8'hFF;
+assign m_busy       = ddr_busy;
+assign m_dout_ready = ddr_dout_ready;
+assign m_pace_ok    = 1'b1;
 
-wire        a2_we_unused;
-wire [63:0] a2_din_unused;
-wire  [7:0] a2_be_unused;
-
-mst_spr_arb arb2
-(
-	.clk(clk),
-	.a_addr(b2_addr), .a_burst(b2_burst), .a_rd(b2_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),
-	.a_busy(b2_busy), .a_dout_ready(b2_dr), .a_pace_ok(b2_pace_ok), .pace_in(1'b1),
-	.b_addr(s2_addr), .b_burst(s2_burst), .b_rd(s2_rd), .b_busy(s2_busy), .b_dout_ready(s2_dr), .b_free(s2_free), .b_gnt(s2_gnt),
-	.ddr_addr(ddr2_addr), .ddr_burst(ddr2_burst), .ddr_rd(ddr2_rd), .ddr_we(a2_we_unused), .ddr_din(a2_din_unused),
-	.ddr_be(a2_be_unused), .ddr_busy(ddr2_busy), .ddr_dout_ready(ddr2_dout_ready)
-);
+assign ddr2_addr    = b2_addr;
+assign ddr2_burst   = b2_burst;
+assign ddr2_rd      = b2_rd;
+assign b2_busy      = ddr2_busy;
+assign b2_dr        = ddr2_dout_ready;
 
 // 1.7: the background's fetcher first and layer 2's with what it leaves,
-// one pace for both, together the primary master of the second port's
-// arbiter (arb2: the sprites after both)
+// one pace for both, together the second port's master
 wire [28:0] f1_addr, f2_addr;
 wire  [7:0] f1_burst, f2_burst;
 wire        f1_rd, f2_rd, f1_busy, f2_busy, f1_dr, f2_dr, f1_pace_ok;
@@ -1732,7 +1598,7 @@ mst_spr_arb arb_bg
 (
 	.clk(clk),
 	.a_addr(f1_addr), .a_burst(f1_burst), .a_rd(f1_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),
-	.a_busy(f1_busy), .a_dout_ready(f1_dr), .a_pace_ok(f1_pace_ok), .pace_in(b2_pace_ok),
+	.a_busy(f1_busy), .a_dout_ready(f1_dr), .a_pace_ok(f1_pace_ok), .pace_in(1'b1),
 	.b_addr(f2_addr), .b_burst(f2_burst), .b_rd(f2_rd), .b_busy(f2_busy), .b_dout_ready(f2_dr),
 	.b_free(f2_free_unused), .b_gnt(f2_gnt_unused),
 	.ddr_addr(b2_addr), .ddr_burst(b2_burst), .ddr_rd(b2_rd), .ddr_we(ab_we_unused), .ddr_din(ab_din_unused),
@@ -1785,44 +1651,10 @@ mst_bg_fetch #(.INFLIGHT(INFLIGHT)) bg2_fetch
 	.wr_en(bg2_we), .wr_slot(bg2_wslot), .wr_word(bg2_wword), .wr_data(bg2_wdata)
 );
 
-// the sprites (1.6): their fetcher on both ports, their pixel path
-wire         spr_idle, spr_pbusy, spr_rej;
-wire         spr_swe, spr_we;
-wire   [4:0] spr_swa;
-wire [139:0] spr_swd;
-wire  [11:0] spr_wa;
-wire  [63:0] spr_wd;
-
-mst_spr_fetch #(.INFLIGHT(INFLIGHT)) spr_fetch
-(
-	.clk(clk),
-	.lw_en(sl_we), .lw_addr(sl_wa), .lw_data(sl_wd),
-	.count(cs_cnt), .npal(cs_npal), .H(H_cfg),
-	.parse(spr_parse), .parse_busy(spr_pbusy), .rej(spr_rej),
-	.start(st == S_APPLY), .abort(fr_pend), .idle(spr_idle),
-	.Ld(Ld), .line_adv(line_done && ld_lt_h),
-	.rdy(rdy_spr), .lok(spr_lok), .n(spr_n), .mask(spr_mask),
-	.sw_en(spr_swe), .sw_addr(spr_swa), .sw_data(spr_swd),
-	.wr_en(spr_we), .wr_addr(spr_wa), .wr_data(spr_wd),
-	.p1_addr(s1_addr), .p1_burst(s1_burst), .p1_rd(s1_rd), .p1_busy(s1_busy), .p1_free(s1_free), .p1_gnt(s1_gnt),
-	.p1_dout_ready(s1_dr), .p1_dout(ddr_dout),
-	.p2_addr(s2_addr), .p2_burst(s2_burst), .p2_rd(s2_rd), .p2_busy(s2_busy), .p2_free(s2_free), .p2_gnt(s2_gnt),
-	.p2_dout_ready(s2_dr), .p2_dout(ddr2_dout)
-);
-
-wire [7:0] sp_r, sp_g, sp_b, sp_a, sp_op;
-wire       sp_pm;
-
-mst_spr_layer layer_spr
-(
-	.clk(clk_px), .wclk(clk),
-	.we(spr_we), .waddr(spr_wa), .wdata(spr_wd),
-	.swe(spr_swe), .swaddr(spr_swa), .swdata(spr_swd),
-	.pwe(sp_we), .pwaddr(sl_wa), .pwdata(sl_wd),
-	.ld_go(ld_go), .ld_slot(p_line[1:0]), .ld_n(b_sn), .ld_mask(b_sm),
-	.lstart(i_de && !de0), .line_en(p_line == yl && p_sok), .act(de0), .hc_n(hc_n),
-	.o_r(sp_r), .o_g(sp_g), .o_b(sp_b), .o_a(sp_a), .o_op(sp_op), .o_pm(sp_pm)
-);
+// 2.0: no sprite layer (1.6 - 1.7's mst_spr_fetch and mst_spr_layer): the
+// sprites' blend sees no pixel
+wire [7:0] sp_r = 8'd0, sp_g = 8'd0, sp_b = 8'd0, sp_a = 8'd0, sp_op = 8'd0;
+wire       sp_pm = 1'b0;
 
 mst_bg_layer layer_bg
 (

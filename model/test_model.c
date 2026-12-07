@@ -773,7 +773,7 @@ static void test_clear(void)
 	CHECK(!((MST_ST_REJ_SPRLIST | MST_ST_REJ_SPRITE) & (MST_ST_SDR_CLEARED * 2 - 1)) &&
 	      MST_ST_REJ_SPRLIST != MST_ST_REJ_SPRITE, "1.6: sprite bits above the clear bits");
 	CHECK(MST_ST_REJ_LAYER2 == (MST_ST_REJ_SPRITE << 1), "1.7: the layer 2 bit after the sprite bits");
-	CHECK(MST_VERSION == 0x00010007u, "version 1.7");
+	CHECK(MST_VERSION == 0x00010007u && MST_CORE_VERSION == 0x00020000u, "table 1.7, core 2.0");
 	CHECK(MST_L2_ADDR >= MST_STAT_ADDR + MST_STAT_SIZE && MST_L2_ADDR + MST_L2_SIZE <= MST_BUF0_ADDR, "1.7: layer 2 in the table's page, after the status");
 }
 
