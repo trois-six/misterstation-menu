@@ -86,7 +86,7 @@ module mst_rast_aff
 ////////////////////////////  the quad  ////////////////////////////
 
 reg  [7:0] id = 0;
-reg [11:0] px0 = 0, px1 = 0, ax = 0, w = 0, h = 0;
+reg [11:0] px0 = 0, px1 = 0, ax = 0, w = 0, h = 0, wm1 = 0, hm1 = 0;
 reg [63:0] su = 0, sv = 0;
 reg [31:0] base = 0;
 reg [15:0] stride = 0;
@@ -154,7 +154,8 @@ mst_ram #(.AW(6), .DW(64)) table_ram
 ////////////////////////////  control  ////////////////////////////
 
 localparam [3:0] A_IDLE = 0, A_TAB = 1, A_TWAIT = 2, A_ROW = 3, A_RD0 = 4, A_RD1 = 5, A_RD2 = 6, A_RD3 = 7,
-                 A_HAZ = 8, A_RUN = 9, A_DRAIN = 10, A_FMUL = 11, A_FILL = 12, A_FWAIT = 13, A_NEXT = 14;
+                 A_HAZ = 8, A_RUN = 9, A_DRAIN = 10, A_FMUL = 11, A_FILL = 12, A_FWAIT = 13, A_NEXT = 14,
+                 A_CHK = 15;
 reg  [3:0] as = A_IDLE;
 
 reg  [4:0] r = 0;                    // the row
@@ -162,6 +163,15 @@ reg [11:0] x = 0, xe = 0;            // the row's next pixel and its end (page)
 reg [63:0] u = 0, v = 0;
 reg        run = 0;                  // pixels issued into the cache's stages
 reg  [6:0] t_left = 0;               // table beats still to land
+reg        r_bad = 0;                // the row's span is empty or outside the box (registered)
+reg  [3:0] r_band = 0;               // its row in the band (registered)
+reg [31:0] f_base2 = 0;              // the tile's column in its first row: base + tx * 32
+// the landing beat, registered: its words, its row in the tile and the
+// column of its first texel
+reg        ld_v = 0;
+reg [63:0] ld_d = 0;
+reg  [2:0] ld_k = 0;
+reg  [3:0] ld_c0 = 0;
 
 // the miss being filled
 reg  [8:0] f_tx = 0, f_ty = 0;       // the tile
@@ -186,8 +196,9 @@ reg [63:0] rp_u = 0, rp_v = 0;
 
 assign st_wait = (as == A_TWAIT) || (as == A_FILL) || (as == A_FWAIT) || (as == A_FMUL);
 
-// the cache's stages: 1 coordinates -> 2 taps -> 3 tag read -> 4 tags ->
-// 5 compare, bank read -> 6 banks -> 7 texels out
+// the cache's stages: 1 coordinates -> 2 taps -> 3 tag read -> 4 tags,
+// bank addresses -> 5 compared (registered), bank read -> 6 banks -> 7
+// texels out
 reg        s1_v = 0, s2_v = 0, s3_v = 0, s4_v = 0, s5_v = 0, s6_v = 0;
 reg [11:0] s1_x, s2_x, s3_x, s4_x, s5_x, s6_x;
 reg [63:0] s1_u, s1_v_, s2_u, s2_v_, s3_u, s3_v_, s4_u, s4_v_;
@@ -200,33 +211,40 @@ reg  [7:0] s3_sl[0:3], s4_sl[0:3];
 reg [17:0] s3_tg[0:3], s4_tg[0:3];
 reg  [8:0] s3_tx[0:3], s3_ty[0:3], s4_tx[0:3], s4_ty[0:3];
 reg        s5_a0, s5_b0, s5_r00, s5_r10, s6_a0, s6_b0, s6_r00, s6_r10;
+// stage 5 keeps what a miss needs: the pixel's coordinates, its tiles
+reg [63:0] s5_u, s5_v_;
+reg  [7:0] s5_sl[0:3];
+reg  [8:0] s5_tx[0:3], s5_ty[0:3];
+reg  [3:0] hit5 = 0;             // the tags compared, registered
+reg [11:0] n_left = 0;           // the row's pixels still to issue
 
-wire flush;      // a miss at stage 5: stages 1 - 4 dropped
+wire flush;      // a miss at stage 5: stages 1 - 5 dropped
 wire [3:0] miss_k;
 
-// the taps of a 24.8 coordinate along an axis of n texels, clamped
-function automatic [31:0] taps(input [31:0] t, input [11:0] n);
+// the taps of a 24.8 coordinate along an axis of m + 1 texels, clamped
+function automatic [31:0] taps(input [31:0] t, input [11:0] m);
 	reg signed [23:0] i;
 	reg [11:0] a, b;
 	begin
 		i = t[31:8];
 		if(i < 0) a = 12'd0;
-		else if(i > $signed({12'd0, n}) - 24'sd1) a = n - 12'd1;
+		else if(i > $signed({12'd0, m})) a = m;
 		else a = i[11:0];
-		if(i + 24'sd1 < 0) b = 12'd0;
-		else if(i + 24'sd1 > $signed({12'd0, n}) - 24'sd1) b = n - 12'd1;
+		if(i < -24'sd1) b = 12'd0;
+		else if(i >= $signed({12'd0, m})) b = m;
 		else b = i[11:0] + 12'd1;
 		taps = {a, b, t[7:0]};
 	end
 endfunction
 
-// the nearest texel of a 32-bit integer coordinate, clamped
-function automatic [11:0] near(input [31:0] t, input [11:0] n);
+// the nearest texel of a 32-bit integer coordinate along m + 1 texels,
+// clamped
+function automatic [11:0] near(input [31:0] t, input [11:0] m);
 	reg signed [31:0] i;
 	begin
 		i = t;
 		if(i < 0) near = 12'd0;
-		else if(i > $signed({20'd0, n}) - 32'sd1) near = n - 12'd1;
+		else if(i > $signed({20'd0, m})) near = m;
 		else near = i[11:0];
 	end
 endfunction
@@ -239,12 +257,13 @@ always @(*) begin
 	for(k = 0; k < 4; k = k + 1)
 		hit[k] = tg_q[k][18] && tg_q[k][17:0] == s4_tg[k];
 end
-assign flush  = s4_v && (hit != 4'hF);
-assign miss_k = hit;
+assign flush  = s5_v && (hit5 != 4'hF);
+assign miss_k = hit5;
 
 always @(posedge clk) begin
 	te_we <= 0;
 	tg_we <= 0;
+	ld_v  <= 0;
 	for(k = 0; k < 4; k = k + 1) bk_we[k] <= 0;
 	o_v <= 0;
 
@@ -260,12 +279,12 @@ always @(posedge clk) begin
 	s2_v <= s1_v && !flush;
 	s2_x <= s1_x; s2_u <= s1_u; s2_v_ <= s1_v_; s2_ry <= s1_ry;
 	if(lin) begin
-		{s2_a, s2_b, s2_wx} <= taps(s1_iu, w);
-		{s2_r0, s2_r1, s2_wy} <= taps(s1_iv, h);
+		{s2_a, s2_b, s2_wx} <= taps(s1_iu, wm1);
+		{s2_r0, s2_r1, s2_wy} <= taps(s1_iv, hm1);
 	end
 	else begin
-		s2_a <= near(s1_iu, w); s2_b <= near(s1_iu, w); s2_wx <= 0;
-		s2_r0 <= near(s1_iv, h); s2_r1 <= near(s1_iv, h); s2_wy <= 0;
+		s2_a <= near(s1_iu, wm1); s2_b <= near(s1_iu, wm1); s2_wx <= 0;
+		s2_r0 <= near(s1_iv, hm1); s2_r1 <= near(s1_iv, hm1); s2_wy <= 0;
 	end
 
 	// 2 -> 3: the tiles of (a, r0), (b, r0), (a, r1), (b, r1), their slots
@@ -297,6 +316,10 @@ always @(posedge clk) begin
 	// pixel's (the same texel twice where a tap is clamped)
 	s5_v <= s4_v && !flush;
 	s5_x <= s4_x; s5_ry <= s4_ry; s5_wx <= s4_wx; s5_wy <= s4_wy;
+	s5_u <= s4_u; s5_v_ <= s4_v_; hit5 <= hit;
+	for(k = 0; k < 4; k = k + 1) begin
+		s5_sl[k] <= s4_sl[k]; s5_tx[k] <= s4_tx[k]; s5_ty[k] <= s4_ty[k];
+	end
 	s5_a0 <= s4_a[0]; s5_b0 <= s4_b[0]; s5_r00 <= s4_r0[0]; s5_r10 <= s4_r1[0];
 	for(k = 0; k < 4; k = k + 1) begin : ba
 		reg cb, rb;
@@ -311,8 +334,8 @@ always @(posedge clk) begin
 		bk_ra[k] <= {sl, rr[2:1], c[2:1]};
 	end
 
-	// 5 -> 6: the banks' words
-	s6_v <= s5_v;
+	// 5 -> 6: the banks' words (a pixel that missed dropped)
+	s6_v <= s5_v && !flush;
 	s6_x <= s5_x; s6_ry <= s5_ry; s6_wx <= s5_wx; s6_wy <= s5_wy;
 	s6_a0 <= s5_a0; s6_b0 <= s5_b0; s6_r00 <= s5_r00; s6_r10 <= s5_r10;
 
@@ -339,12 +362,14 @@ always @(posedge clk) begin
 		x <= x + 1'd1;
 		u <= u + su;
 		v <= v + sv;
-		if(x + 1'd1 == xe) run <= 0;
+		n_left <= n_left - 1'd1;
+		if(n_left == 12'd1) run <= 0;
 	end
 
 	case(as)
 	A_IDLE: if(go) begin
 		id <= q_id; px0 <= q_px0; px1 <= q_px1; ax <= q_ax; w <= q_w; h <= q_h;
+		wm1 <= q_w - 12'd1; hm1 <= q_h - 12'd1;
 		su <= q_su; sv <= q_sv; base <= q_base; stride <= q_stride; lin <= q_lin; xrgb <= q_xrgb;
 		rows <= q_rows; ry0 <= q_ry0;
 		busy <= 1;
@@ -382,34 +407,39 @@ always @(posedge clk) begin
 	end
 	A_RD2: begin u <= te_q; as <= A_RD3; end
 	A_RD3: begin
-		v <= te_q;
-		// a span outside the box, or empty: the next row
-		if(x >= xe || x < px0 || xe > px1) begin
-			r  <= r + 1'd1;
-			as <= A_ROW;
-		end
-		else as <= A_HAZ;
+		v      <= te_q;
+		r_bad  <= x >= xe || x < px0 || xe > px1;
+		r_band <= ry0 + r[3:0];
+		as     <= A_CHK;
 	end
-	A_HAZ: if(!row_busy[ry0 + r[3:0]] && !front_busy && !band_busy) begin
-		run <= 1;
-		as  <= A_RUN;
+	// a span outside the box, or empty: the next row
+	A_CHK: if(r_bad) begin
+		r  <= r + 1'd1;
+		as <= A_ROW;
+	end
+	else as <= A_HAZ;
+	A_HAZ: if(!row_busy[r_band] && !front_busy && !band_busy) begin
+		run    <= 1;
+		n_left <= xe - x;
+		as     <= A_RUN;
 	end
 
 	// the pixels; a miss at stage 5 stops them, the pixel goes again
 	A_RUN: begin
 		if(flush) begin
-			run  <= 0;
-			x    <= s4_x;
-			u    <= s4_u;
-			v    <= s4_v_;
+			run    <= 0;
+			x      <= s5_x;
+			u      <= s5_u;
+			v      <= s5_v_;
+			n_left <= xe - s5_x;
 			// the first tile missing
-			if(!miss_k[0]) begin f_tx <= s4_tx[0]; f_ty <= s4_ty[0]; f_slot <= s4_sl[0]; end
-			else if(!miss_k[1]) begin f_tx <= s4_tx[1]; f_ty <= s4_ty[1]; f_slot <= s4_sl[1]; end
-			else if(!miss_k[2]) begin f_tx <= s4_tx[2]; f_ty <= s4_ty[2]; f_slot <= s4_sl[2]; end
-			else begin f_tx <= s4_tx[3]; f_ty <= s4_ty[3]; f_slot <= s4_sl[3]; end
+			if(!miss_k[0]) begin f_tx <= s5_tx[0]; f_ty <= s5_ty[0]; f_slot <= s5_sl[0]; end
+			else if(!miss_k[1]) begin f_tx <= s5_tx[1]; f_ty <= s5_ty[1]; f_slot <= s5_sl[1]; end
+			else if(!miss_k[2]) begin f_tx <= s5_tx[2]; f_ty <= s5_ty[2]; f_slot <= s5_sl[2]; end
+			else begin f_tx <= s5_tx[3]; f_ty <= s5_ty[3]; f_slot <= s5_sl[3]; end
 			as <= A_DRAIN;
 		end
-		else if(!run && !s1_v && !s2_v && !s3_v && !s4_v) begin
+		else if(!run && !s1_v && !s2_v && !s3_v && !s4_v && !s5_v) begin
 			// the row's last pixel past the compare
 			r  <= r + 1'd1;
 			as <= A_ROW;
@@ -418,8 +448,9 @@ always @(posedge clk) begin
 
 	// the earlier pixels' bank reads done; then the tile's first row's
 	// address, (ty * 8) * stride by shift and add
-	A_DRAIN: if(!s5_v && !s6_v) begin
-		f_mp <= 0;
+	A_DRAIN: if(!s6_v) begin
+		f_mp    <= 0;
+		f_base2 <= base + {18'd0, f_tx, 5'd0};
 		f_mr <= {f_ty, 3'd0};
 		f_ms <= {16'd0, stride};
 		f_mn <= 4'd12;
@@ -435,7 +466,7 @@ always @(posedge clk) begin
 		reg [11:0] hr, wr;
 		hr = h - {f_ty, 3'd0};
 		wr = w - {f_tx, 3'd0};
-		f_row  <= base + f_mp + {18'd0, f_tx, 5'd0};
+		f_row  <= f_base2 + f_mp;
 		// rows and columns inside the texture
 		f_rows <= (hr >= 12'd8) ? 4'd8 : hr[3:0];
 		f_cols <= (wr >= 12'd8) ? 4'd8 : wr[3:0];
@@ -489,20 +520,12 @@ always @(posedge clk) begin
 			t_left <= t_left - 1'd1;
 		end
 		else begin : land
-			// the beat's texels: columns 2 j - off and 2 j - off + 1 of row f_land
-			reg [3:0] c0;
-			reg       off;
-			off = fo_off[f_land[2:0]];
-			c0  = {fl_beat, 1'b0} - {3'd0, off};
-			for(k = 0; k < 2; k = k + 1) begin : tx
-				reg [3:0] c;
-				c = c0 + k[3:0];
-				if(!c[3] && c < f_cols) begin
-					bk_we[{f_land[0], c[0]}] <= 1;
-					bk_wa[{f_land[0], c[0]}] <= {f_slot, f_land[2:1], c[2:1]};
-					bk_wd[{f_land[0], c[0]}] <= k ? m_dout[63:32] : m_dout[31:0];
-				end
-			end
+			// the beat's texels: columns 2 j - off and 2 j - off + 1 of row
+			// f_land (written a clock later)
+			ld_v  <= 1;
+			ld_d  <= m_dout;
+			ld_k  <= f_land[2:0];
+			ld_c0 <= {fl_beat, 1'b0} - {3'd0, fo_off[f_land[2:0]]};
 			if(fl_beat + 1'd1 == fo_beats[f_land[2:0]]) begin
 				fl_beat <= 0;
 				f_land  <= f_land + 1'd1;
@@ -511,8 +534,21 @@ always @(posedge clk) begin
 		end
 	end
 
+	// a landed beat's texels into the banks
+	if(ld_v) begin
+		for(k = 0; k < 2; k = k + 1) begin : wtx
+			reg [3:0] c;
+			c = ld_c0 + k[3:0];
+			if(!c[3] && c < f_cols) begin
+				bk_we[{ld_k[0], c[0]}] <= 1;
+				bk_wa[{ld_k[0], c[0]}] <= {f_slot, ld_k[2:1], c[2:1]};
+				bk_wd[{ld_k[0], c[0]}] <= k ? ld_d[63:32] : ld_d[31:0];
+			end
+		end
+	end
+
 	if(reset) begin
-		as <= A_IDLE; busy <= 0; run <= 0; m_rd <= 0;
+		as <= A_IDLE; busy <= 0; run <= 0; m_rd <= 0; ld_v <= 0;
 		s1_v <= 0; s2_v <= 0; s3_v <= 0; s4_v <= 0; s5_v <= 0; s6_v <= 0; o_v <= 0;
 	end
 end

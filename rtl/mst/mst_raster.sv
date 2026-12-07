@@ -448,6 +448,7 @@ reg  [2:0] qk = 0;
 // the quad's fields
 reg [31:0] f_op = 0, f_base = 0, f_u0 = 0, f_du = 0, f_v0 = 0, f_dv = 0, f_col = 0, f_tab = 0;
 reg [11:0] f_px0 = 0, f_py0 = 0, f_px1 = 0, f_py1 = 0;
+reg        f_qv = 0;               // the quad is drawn (qv[q], registered while it is read)
 reg [15:0] f_stride = 0;
 reg [11:0] f_w = 0, f_h = 0;
 wire       f_tex = f_op[4], f_lin = f_op[5];
@@ -558,13 +559,13 @@ always @(posedge clk) begin
 		3'd4: begin f_stride <= l_q[15:0]; f_w <= l_q[43:32]; f_h <= l_q[59:48]; end
 		3'd5: begin f_tab <= l_q[31:0]; f_u0 <= l_q[63:32]; end
 		3'd6: begin f_du <= l_q[31:0]; f_v0 <= l_q[63:32]; end
-		3'd7: begin f_dv <= l_q[31:0]; f_col <= l_q[63:32]; ss <= S_QTEST; end
+		3'd7: begin f_dv <= l_q[31:0]; f_col <= l_q[63:32]; f_qv <= qv[q[7:0]]; ss <= S_QTEST; end
 		default: ;
 		endcase
 	end
 
 	S_QTEST: begin
-		if(!qv[q[7:0]] || f_py0 >= bend || f_py1 <= by) ss <= S_NEXTQ;
+		if(!f_qv || f_py0 >= bend || f_py1 <= by) ss <= S_NEXTQ;
 		else if(f_op[3:0] == 4'd2) begin
 			// P3: an AFFINE quad's rows of the band, to mst_rast_aff
 			y  <= (f_py0 > by) ? f_py0 : by;
