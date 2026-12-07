@@ -60,7 +60,8 @@ module mst_raster #(
 	input      [63:0] m2_dout,
 	input             m2_dout_ready,
 
-	output            active      // a frame is being drawn
+	output            active,     // a frame is being drawn
+	output reg  [7:0] pace = 0    // the frame's rate cap (flags[15:8]) for both port arbiters
 );
 
 localparam [31:0] RC_ADDR   = DESC_ADDR + 32'h400;
@@ -118,6 +119,7 @@ assign active = (cs == C_LOAD) || (cs == C_VALID) || (cs == C_FILL) || draw;
 // the control block
 reg [31:0] rc_seq = 0, rc_list = 0, rc_count = 0, rc_target = 0, rc_clear = 0, rc_magic = 0;
 reg [15:0] rc_stride = 0;
+reg  [7:0] rc_pace = 0;            // flags[15:8]
 reg [15:0] ax = 0, ay = 0, aw = 0, ah = 0;
 reg  [8:0] nq = 0;                 // quads taken (0 - 256)
 reg [31:0] last_seq = 0;
@@ -229,7 +231,7 @@ always @(posedge clk) begin
 			4'd0: begin rc_seq <= cw0; rc_list <= cw1; end
 			4'd1: begin rc_count <= cw0; rc_target <= cw1; end
 			4'd2: begin rc_stride <= cw0[15:0]; ax <= cw1[15:0]; ay <= cw1[31:16]; end
-			4'd3: begin aw <= cw0[15:0]; ah <= cw0[31:16]; end
+			4'd3: begin aw <= cw0[15:0]; ah <= cw0[31:16]; rc_pace <= cw1[15:8]; end
 			4'd4: rc_clear <= cw0;
 			4'd7: rc_magic <= cw1;
 			default: ;
@@ -277,6 +279,7 @@ always @(posedge clk) begin
 		cs       <= C_CHECK3;
 	end
 	C_CHECK3: begin
+		pace <= rc_pace;
 		if(!ck_ok || ck_end > REG_END) begin
 			s_refuse <= 1;
 			cs <= C_STAT;

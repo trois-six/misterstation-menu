@@ -51,7 +51,7 @@ extern "C" {
 #define MST_RC_STRIDE      0x10   /* the page's row stride in bytes, [15:0], a multiple of 8 */
 #define MST_RC_AREA        0x14   /* the repainted rectangle: x | y << 16 (x even) */
 #define MST_RC_AREA_SIZE   0x18   /* w | h << 16 (w even, 2 - MST_R_AREA_W_MAX; h >= 1) */
-#define MST_RC_FLAGS       0x1C   /* reserved (0) */
+#define MST_RC_FLAGS       0x1C   /* bits 15:8 the rate cap (MST_RC_PACE); the others reserved (0) */
 #define MST_RC_CLEAR       0x20   /* 0xAARRGGBB: every pixel of the area before the first quad */
 #define MST_RC_MAGIC_OFF   0x3C
 
@@ -72,6 +72,16 @@ extern "C" {
 #define MST_RS_FRAMES      0x34   /* frames drawn since the core's load */
 
 #define MST_RS_ST_REFUSED  (1u << 0)
+
+/* The rate cap (flags bits 15:8, n): 0 none (the core's 853 MB/s pacing a
+ * port); n >= 1: on each port the rasterizer moves at most 4 / n beats a
+ * clock on average, 4,267 / n MB/s at 133.33 MHz (n <= 5 adds nothing to
+ * the core's own pacing). Each of its bursts adds its beats to a debt
+ * paid back 4 / n a clock; it asks for the port again once the debt is
+ * paid. It changes no pixel. MiSTerStation sets it while the compositor
+ * scans a full-size page out (P2): a 1080p page reads 498 MB/s on ram1. */
+#define MST_RC_PACE(n)     (((uint32_t)(n) & 0xFFu) << 8)
+#define MST_RC_PACE_OF(f)  (((f) >> 8) & 0xFFu)
 
 /* ---- the quad descriptor (64 bytes) ------------------------------------ */
 
@@ -135,6 +145,12 @@ void mst_rctl_pack(const struct mst_rctl *c, uint8_t out[MST_RC_SIZE]);
 int mst_rctl_unpack(const uint8_t in[MST_RC_SIZE], struct mst_rctl *c);
 void mst_rquad_pack(const struct mst_rquad *q, uint8_t out[MST_RQ_SIZE]);
 void mst_rquad_unpack(const uint8_t in[MST_RQ_SIZE], struct mst_rquad *q);
+
+/* The most beats the rasterizer can move on one port in `clocks` clocks
+ * under the rate cap `pace` (MST_RC_PACE_OF): clocks * 4 / pace, plus the
+ * burst that may start at the window's end (64 beats); `clocks` without a
+ * cap or with pace <= 4. */
+uint64_t mst_raster_pace_max_beats(uint64_t clocks, uint32_t pace);
 
 /* the count the core takes */
 uint32_t mst_raster_count(const struct mst_rctl *c);

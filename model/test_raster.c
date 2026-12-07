@@ -152,6 +152,15 @@ static void test_pack(void)
 	}
 }
 
+static void test_pace(void)
+{
+	CHECK(MST_RC_PACE_OF(MST_RC_PACE(16)) == 16 && MST_RC_PACE(16) == 0x1000u, "pace field");
+	CHECK(MST_RC_PACE_OF(0xFFFF00FFu) == 0, "pace field alone");
+	CHECK(mst_raster_pace_max_beats(1000, 0) == 1000 && mst_raster_pace_max_beats(1000, 4) == 1000, "no cap");
+	CHECK(mst_raster_pace_max_beats(1600, 16) == 400 + 64, "pace 16: a beat every 4 clocks");
+	CHECK(mst_raster_pace_max_beats(1000, 5) == 800 + 64, "pace 5: the core's 853 MB/s");
+}
+
 static struct mst_rctl good_ctl(void)
 {
 	struct mst_rctl c;
@@ -259,6 +268,12 @@ static void test_frames(void)
 		CHECK(st.quads > 0, "scene %s draws", mst_rscene_name(sc));
 		mst_raster_draw(&c, rd, wr, NULL, &st);
 		CHECK(st.crc == crc1, "scene %s again", mst_rscene_name(sc));
+		/* the rate cap changes no pixel */
+		c.flags = MST_RC_PACE(1 + rnd() % 255);
+		CHECK(mst_raster_ctl_ok(&c), "scene %s with a rate cap", mst_rscene_name(sc));
+		mst_raster_draw(&c, rd, wr, NULL, &st);
+		CHECK(st.crc == crc1 && st.state == st.refused << 16, "scene %s with a rate cap", mst_rscene_name(sc));
+		c.flags = 0;
 		/* the CRC is that of the page's area */
 		{
 			uint32_t crc = 0;
@@ -293,6 +308,7 @@ int main(void)
 {
 	test_arith();
 	test_pack();
+	test_pace();
 	test_rules();
 	test_frames();
 	if (failures) {

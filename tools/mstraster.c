@@ -23,6 +23,9 @@
  *                                       frame: both rates, the underruns
  *   mstraster memcpy SECONDS            the ARM's memcpy rate alone
  *
+ * MST_PACE=n (environment) sets the frames' rate cap (the control block's
+ * flags[15:8], MST_RC_PACE: 4,267 / n MB/s a port).
+ *
  * The page lies in the tools' region (MST_TEST_ADDR), the list at the
  * start of BUF0, the textures in the cores' DDR3 (0x38000000): stop
  * MiSTerStation first (misterstation.sh --stop), it writes the descriptor.
@@ -129,11 +132,13 @@ static void prepare(int scene, uint32_t seed, struct mst_rctl *c, struct mst_rst
 	tex_used = 0;
 	t0 = now();
 	mst_rscene_build(scene, seed, m_wr, NULL, c);
+	if (getenv("MST_PACE"))
+		c->flags = MST_RC_PACE(atoi(getenv("MST_PACE")));
 	t1 = now();
 	mst_raster_draw(c, m_rd, e_wr, NULL, st);
 	t2 = now();
-	printf("scene %s: %u quads, %u layer-pixels, textures %.1f MB; built in %.0f ms, the model drew it on the ARM in %.0f ms, crc %08x\n",
-	       mst_rscene_name(scene), st->quads, st->pixels, tex_used / 1e6, (t1 - t0) * 1e3, (t2 - t1) * 1e3, st->crc);
+	printf("scene %s (pace %u): %u quads, %u layer-pixels, textures %.1f MB; built in %.0f ms, the model drew it on the ARM in %.0f ms, crc %08x\n",
+	       mst_rscene_name(scene), MST_RC_PACE_OF(c->flags), st->quads, st->pixels, tex_used / 1e6, (t1 - t0) * 1e3, (t2 - t1) * 1e3, st->crc);
 	{
 		uint8_t *l = map(MST_SC_LIST, LIST_N);
 		uint8_t *t = map(MST_SC_TEX, (tex_used + 4095) & ~4095u);

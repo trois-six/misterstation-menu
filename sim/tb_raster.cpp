@@ -16,6 +16,10 @@
 // layer-pixels) with the model's, and checks that the rasterizer wrote
 // nothing but the area's rows and its status block.
 //
+// Paced frames (the control block's rate cap, MST_RC_PACE) must draw the
+// same pixels and keep the rasterizer's beats on each port (the port's
+// beats less the primary master's) within mst_raster_pace_max_beats.
+//
 // Environment: MST_BUSY, MST_GAP (percent), MST_LAT (max latency in
 // clocks) change the DDR model; MST_FAST=1 runs the throughput scenes with
 // a DDR without waits (20 clocks of latency) and prints their rates.
@@ -102,6 +106,7 @@ static std::unique_ptr<Vtb_raster_top> dut;
 static Port p1, p2;
 static Prim a1, a2;
 static uint64_t cyc = 0;
+static uint64_t port_beats[2], prim_beats[2];   // accepted at the port (reads' bursts, write beats); the primary master's
 static uint64_t bad_writes = 0;
 static uint32_t area_lo = 0, area_hi = 0, area_stride = 0, area_x0 = 0, area_x1 = 0;   // the allowed write ranges
 
@@ -169,6 +174,8 @@ static void step()
 			if (--r.beats == 0) p.q.pop_front();
 		}
 		if (p.busy) continue;
+		if (rd) port_beats[k] += burst ? burst : 256;
+		if (we) port_beats[k]++;
 		if (rd) {
 			uint64_t lat = p.lat_min + rnd() % (p.lat_max - p.lat_min + 1);
 			p.q.push_back({ addr << 3, burst ? burst : 256, cyc + lat });
@@ -208,8 +215,9 @@ static void step()
 				if (++a.got == a.out.front().second) { a.out.pop_front(); a.got = 0; }
 			}
 		}
-		if (a.rd && !busy) { a.out.push_back({ a.addr, a.burst }); a.rd = false; }
+		if (a.rd && !busy) { a.out.push_back({ a.addr, a.burst }); a.rd = false; prim_beats[k] += a.burst; }
 		if (a.we && !busy) {
+			prim_beats[k]++;
 			if (++a.wbeat == a.burst) a.we = false;
 			a.din = rnd();
 		}
@@ -263,6 +271,7 @@ static Result run_frame(const char *label, mst_rctl c, bool expect_refused = fal
 	if (!expect_refused)
 		for (auto &e : expect_px) mem.wr32(e.first, rnd());
 	uint64_t t0 = cyc, bw0 = bad_writes;
+	uint64_t rb0[2] = { port_beats[0] - prim_beats[0], port_beats[1] - prim_beats[1] };
 	write_ctl(c);
 	if (!wait_status(c.seq, 60000000)) {
 		printf("FAILED %s: no status for seq %u\n", label, c.seq);
@@ -288,6 +297,21 @@ static Result run_frame(const char *label, mst_rctl c, bool expect_refused = fal
 		}
 	}
 	bool ok = bad == 0 && state == st.state && bad_writes == bw0;
+	// the rate cap: the rasterizer's beats on each port (two bursts of
+	// slack: the port stages' FIFO, the window's ends)
+	uint32_t pace = MST_RC_PACE_OF(c.flags);
+	uint64_t rb[2];
+	for (int k = 0; k < 2; k++) rb[k] = port_beats[k] - prim_beats[k] - rb0[k];
+	if (pace) {
+		for (int k = 0; k < 2; k++)
+			if (rb[k] > mst_raster_pace_max_beats(r.clocks, pace) + 128) {
+				printf("  port %d: %lu beats of the rasterizer in %lu clocks, over the cap %u\n", k + 1,
+					(unsigned long)rb[k], (unsigned long)r.clocks, pace);
+				ok = false;
+			}
+		printf("  pace %3u: the rasterizer %6.1f + %6.1f MB/s (cap %6.1f a port)\n", pace,
+			rb[0] * 8 * 133.333 / r.clocks, rb[1] * 8 * 133.333 / r.clocks, 4 * 8 * 133.333 / pace);
+	}
 	if (!expect_refused) ok = ok && quads == st.quads && crc == st.crc && r.pixels == st.pixels
 		&& r.wr == c.area_w * c.area_h / 2;
 	else ok = ok && (state & MST_RS_ST_REFUSED);
@@ -342,6 +366,13 @@ int main(int argc, char **argv)
 		for (int sc : { MST_SC_BATOCERA, MST_SC_BATOCERA_LV, MST_SC_BILIN_1X, MST_SC_BILIN_DOWN, MST_SC_BILIN_UP,
 			MST_SC_NEAREST_1X, MST_SC_SOLID, MST_SC_GLYPHS })
 			run_frame(mst_rscene_name(sc), build(sc, 0));
+		for (uint32_t pace : { 8u, 12u, 16u }) {
+			char l[64];
+			mst_rctl c = build(MST_SC_BATOCERA, 0);
+			c.flags = MST_RC_PACE(pace);
+			snprintf(l, sizeof l, "batocera, pace %u", pace);
+			run_frame(l, c);
+		}
 	}
 	else {
 		for (int sc = 0; sc < MST_SC_COUNT; sc++) {
@@ -379,6 +410,20 @@ int main(int argc, char **argv)
 			c.area_x = 0; c.area_y = 0; c.area_w = 1024; c.area_h = 37;
 			c.stride = 4096; c.target = MST_SC_PAGE;
 			run_frame("1024-wide area", c);
+		}
+		// the rate cap: the same pixels, the rasterizer's rate within it
+		for (uint32_t pace : { 6u, 16u, 40u }) {
+			char l[64];
+			for (int sc : { MST_SC_BATOCERA, MST_SC_BILIN_DOWN }) {
+				mst_rctl c = build(sc, 0);
+				c.flags = MST_RC_PACE(pace);
+				snprintf(l, sizeof l, "%s, pace %u", mst_rscene_name(sc), pace);
+				run_frame(l, c);
+			}
+			mst_rctl c = build(MST_SC_RANDOM, 50 + pace);
+			c.flags = MST_RC_PACE(pace);
+			snprintf(l, sizeof l, "random %u, pace %u", 50 + pace, pace);
+			run_frame(l, c);
 		}
 	}
 	printf("primary masters: %lu + %lu beats checked, %lu + %lu errors\n", (unsigned long)a1.beats, (unsigned long)a2.beats,

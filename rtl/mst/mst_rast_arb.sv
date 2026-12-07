@@ -13,6 +13,13 @@
 //     the last beat of B's write burst with 0.25 clocks a beat: B never
 //     follows a burst sooner than the 853 MB/s cap of the core's fetchers
 //     allows (PACE = 0 removes it, for measurements);
+//   * B's own rate cap (b_pace, the control block's flags[15:8], ABI
+//     1.8-draft): with b_pace = n != 0, each of B's bursts (a read's
+//     command, a write's first beat) adds its beats to a debt paid back
+//     4 / n a clock; B is granted only once it is paid: on this port B
+//     moves at most 4 / n beats a clock on average (4,267 / n MB/s; n <= 5
+//     adds nothing to the pacer's cap), A unchanged. MiSTerStation sets it
+//     while a full-size page is scanned out;
 //   * A is never paced by B and keeps the port whenever it presents a
 //     command: it waits for one of B's commands at most (a read burst's
 //     command, or a write burst of up to 64 beats);
@@ -56,6 +63,7 @@ module mst_rast_arb #(
 	output            b_busy,
 	output reg        b_dout_ready = 0,
 	output reg [63:0] dout = 0,     // the read data, for both, a clock after the port's
+	input       [7:0] b_pace,       // B's rate cap: 0 none, n: 4 / n beats a clock (static over a frame)
 
 	// the port
 	output     [28:0] ddr_addr,
@@ -93,6 +101,18 @@ wire racc  = ddr_rd & ~ddr_busy;
 
 reg  [7:0] b_wbeats = 0;                         // B's write burst length, for the pacer
 
+// B's rate cap: the beats B owes (loaded a clock after its burst, B held
+// meanwhile), paid back one each time the accumulator passes b_pace in
+// steps of 4; B granted only from a registered "paid"
+reg        dl_v = 0;
+reg  [7:0] dl_b = 0;
+reg  [8:0] debt = 0;
+reg  [7:0] dacc = 0;
+reg        b_hold = 0;
+wire [8:0] dsum   = {1'b0, dacc} + 9'd4;
+wire       tick   = (debt != 9'd0) && (dsum >= {1'b0, b_pace});
+wire [8:0] debt_n = debt + (dl_v ? {1'b0, dl_b} : 9'd0) - (tick ? 9'd1 : 9'd0);
+
 // the head burst's owner and length, registered, and the read data and
 // its routing registered too: the masters see the port's data a clock
 // later, off the FIFO's paths
@@ -117,7 +137,7 @@ always @(posedge clk) begin
 	if(wacc && wnone && sel_b) b_wbeats <= ddr_burst;
 
 	if(!sel_b) begin
-		if(!a_req && wnone && b_req && ((pacer == 8'd0 && !pv_r) || !PACE)) sel_b <= 1;
+		if(!a_req && wnone && b_req && ((pacer == 8'd0 && !pv_r) || !PACE) && !b_hold && !dl_v) sel_b <= 1;
 	end
 	else begin
 		if(done || (!b_req && wnone)) sel_b <= 0;
@@ -130,6 +150,13 @@ always @(posedge clk) begin
 	else if(sel_b && done && ddr_we) begin pv_r <= 1; pl_r <= (wnone ? ddr_burst : b_wbeats) >> 2; end
 	if(pv_r) pacer <= (pl_r == 8'd0) ? 8'd0 : pl_r - 1'd1;
 	else if(pacer != 8'd0) pacer <= pacer - 1'd1;
+
+	// B's rate cap
+	dl_v <= 0;
+	if(b_pace != 8'd0 && sel_b && (racc || (wacc && wnone))) begin dl_v <= 1; dl_b <= ddr_burst; end
+	debt   <= debt_n;
+	dacc   <= (debt == 9'd0) ? 8'd0 : tick ? dsum[7:0] - b_pace : dsum[7:0];
+	b_hold <= (debt_n != 9'd0);
 
 	if(racc) begin
 		of_own[of_w]   <= sel_b;

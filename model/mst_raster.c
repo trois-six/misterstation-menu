@@ -93,6 +93,13 @@ void mst_rquad_unpack(const uint8_t in[MST_RQ_SIZE], struct mst_rquad *q)
 
 /* ---- rules ------------------------------------------------------------------ */
 
+uint64_t mst_raster_pace_max_beats(uint64_t clocks, uint32_t pace)
+{
+	if (pace <= 4)
+		return clocks;
+	return clocks * 4 / pace + 64;
+}
+
 uint32_t mst_raster_count(const struct mst_rctl *c)
 {
 	return c->count > MST_R_QUADS_MAX ? MST_R_QUADS_MAX : c->count;
