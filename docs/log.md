@@ -1,5 +1,9 @@
 # Directory Update Log
 
+## 2026-12-07
+* **Update**: [The rasterizer prototype (P0)](rasterizer.md): up to 256 quads a frame; section 6, the build with layer 2 (resources, the seeds' timing, what was registered on the ports, in the arbiters and in three of layer 2's files); section 7, the board's re-run on the merged core (every frame bit-exact, the same times); section 8, the files the rasterizer changes.
+* **Update**: [Compositor menu core design](design.md): a slot's line counter counts a burst from its request, the ports' register stages (`mst_port_reg`).
+
 ## 2026-12-05
 * **Creation**: [The rasterizer prototype (P0)](rasterizer.md): the textured-quad rasterizer's prototype (ABI 1.8-draft): what it draws, the control block, descriptor and status, the modules and the ports beside the compositor, the arithmetic without DSP blocks, the model's exactness against MiSTerStation's software renderer, the bench, the build, the board's measurements (132 Mpx/s on blended bilinear quads, carbon-batocera's half-size frame in 17 ms, no underrun with a half-size page, bit-exact), and how it sits beside layer 2.
 * **Update**: [Compositor descriptor ABI](compositor-abi.md) version 1.7: layer 2, the background's twin composed right over it, its descriptor at `0x200` behind the header's flag bit 2, state bit 15, the order of the layers.

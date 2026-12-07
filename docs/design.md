@@ -4,7 +4,7 @@ title: Compositor menu core design
 description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, the memory clears at the core's load, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review and the fast clear still to test on the board, stage B's second port and bilinear background (ABI 1.5), stage C's sprite layer (ABI 1.6), the second picture layer (ABI 1.7), and the answers to the FPGA study's open questions."
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano, sprites]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-05T19:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-07T11:00:00Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }

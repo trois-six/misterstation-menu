@@ -4,7 +4,7 @@ title: The rasterizer prototype (P0)
 description: "Phase P0 of the textured-quad rasterizer in the menu core: what it draws (axis-aligned quads, solid or textured, nearest or bilinear, tinted, blended source-over or copied) into a 960x540 page from a command list in DDR, band by band on chip, its control block, command descriptor and status (ABI 1.8-draft), its modules, ports and arbitration beside the compositor, the DSP-free arithmetic, the reference model and its exactness against MiSTerStation's software renderer, the bench, the build's resources and timing, the board measurements, and how it sits beside layer 2."
 tags: [architecture, rasterizer, gpu, compositor, mister, fpga, abi, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-05T23:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-07T11:00:00Z }
 sources:
   - { id: study, resource: "https://github.com/trois-six/misterstation/blob/raster-study/docs/research/mister-fpga-rasterizer.md", title: "MiSTerStation: a textured-quad rasterizer in the MiSTer's FPGA (the feasibility study, phase P0)" }
   - { id: sw, resource: "https://github.com/trois-six/misterstation/blob/main/src/core/renderer/software.rs", title: "MiSTerStation's software renderer (mul255, lerp_texel, bilinear, blend_k, Sampler::taps)" }
@@ -28,7 +28,7 @@ built.
 
 # 1. What it draws
 
-* Up to 128 **axis-aligned quads** a frame, in list order, into a
+* Up to 256 **axis-aligned quads** a frame, in list order, into a
   rectangle (the "area") of a page: up to 1,024 pixels wide, any height,
   page rows of any 8-byte multiple stride.
 * Each quad: a solid colour, or a texture (ARGB8888 with straight alpha,
@@ -68,7 +68,7 @@ The regions are the compositor's: `0x21801000` - `0x3FFFFFFF`[^abi].
 |---|---|---|
 | +0x00 | `seq` | a value other than the status's `seq` starts a frame |
 | +0x04 | `list` | the first descriptor |
-| +0x08 | `count` | descriptors (more than 128 taken as 128) |
+| +0x08 | `count` | descriptors (more than 256 taken as 256) |
 | +0x0C | `target` | the page's base |
 | +0x10 | `stride` | bytes, bits 15:0 |
 | +0x14 | `area` | `x \| y << 16` (x even) |
@@ -134,7 +134,7 @@ range, or texels past the regions' end.
 
 | Module | Role |
 |---|---|
-| `mst_raster` | control (polling, the control block, the list into a 128 x 8-word list RAM, the quads' checks, the status), the sequencer (bands of 16 rows; per band, the quads that touch it; per quad, the first row's `v` by a 12-clock multiplier, then each pixel row's texel rows, their slots in the row cache and their fetches; a job per pixel row), the band buffer (two copies of 1,024 x 16 pixels, even and odd pixels in separate RAMs), the write-out (a band's copy read a word a clock into bursts of up to 64 beats on `ram1`, the clear colour written behind, the CRC-32 of its words) |
+| `mst_raster` | control (polling, the control block, the list into a 256 x 8-word list RAM, the quads' checks, the status), the sequencer (bands of 16 rows; per band, the quads that touch it; per quad, the first row's `v` by a 12-clock multiplier, then each pixel row's texel rows, their slots in the row cache and their fetches; a job per pixel row), the band buffer (two copies of 1,024 x 16 pixels, even and odd pixels in separate RAMs), the write-out (a band's copy read a word a clock into bursts of up to 64 beats on `ram1`, the clear colour written behind, the CRC-32 of its words) |
 | `mst_rast_pix` | the pixel pipeline, a pixel a clock, 14 stages: the column stepped, the taps clamped, the row cache's four slots (each even and odd banks of 1,024 x 32 bits, so the four texels of a bilinear pixel come in one clock), the lerps, the tint, the blend, the band's read-modify-write |
 | `mst_rast_fetch` | a texture row fetcher: a row into its slot in bursts of up to 64 beats, at most 4 bursts in flight; one on each port, `ram2` first |
 | `mst_rast_arb` | a port shared by its existing masters (A) and the rasterizer (B): B only when A presents nothing, outside A's write bursts, paced to the core's 853 MB/s cap; read data routed in order |
@@ -217,7 +217,47 @@ exact[^study].
 
 # 6. Build
 
-(section 7)
+DE10-Nano, Quartus 17.0.2 Lite, 4 processors, the core with layer 2
+(`main` at `2e582c5`, ABI 1.7) and the rasterizer (`4f07381`), fitter
+seed 3, **timing met**:
+
+| | Whole core | Rasterizer | its pixel pipeline | the two arbiters | the two port stages |
+|---|---|---|---|---|---|
+| ALMs | 21,882 (52 %) | 4,292 | 1,821 | 376 | 134 |
+| RAM blocks (M10K) | 510 (92 %) | 182 | 39 | 0 | 0 |
+| DSP blocks | 110 (98 %) | **0** | 0 | 0 | 0 |
+
+Of the rasterizer's 182 blocks, the two band copies take 128 and the
+row cache 32; the list RAM (256 descriptors) and the FIFOs the rest.
+
+Timing (`clk_mem`, 133.33 MHz, setup; `CLK_VIDEO` and the others meet
+with margin in every build), worst slack and total negative slack:
+
+| Build | Seed 3 | Seed 1 | Seed 2 | Failing paths |
+|---|---|---|---|---|
+| P0 before layer 2 (`raster-v2`, measured on 2026-12-05) | | -0.088 / -0.363 | | the control's checks (fixed since) |
+| merged, first (`a0b6537`) | -0.206 / -1.911 | -0.227 / -3.624 | -0.619 / -3.338 | the arbiters' FIFOs of bursts (MLABs) into the compositor's counters; the rasterizer's state into the port mux |
+| read routing registered (`40a614a`) | -0.604 / -22.6 | | | the sprite arbiter's FIFO into the compositor's slot counters |
+| sprite arbiter's head registered (`b1062f5`) | -0.363 / -2.402 | | | inside the sprite fetcher (its FIFO's multiplexers into its pointer) |
+| acceptance off the heads and pacer (`f89ac9c`) | **-0.129 / -0.249** | | | the second background fetcher's burst into port 2's stage (2 paths) |
+| port stages enabled by a register (`2162210`) | -0.199 / -1.294 | | | the sprite fetcher's head records, through the pop's pointer |
+| the pop selects the next head (`4f07381`) | **+0.041 / 0: met** | | | none (every clock met: setup, hold, recovery, removal, pulse widths) |
+
+What changed beside the rasterizer to get there (each change keeps the
+bench's clocks or adds a clock of latency on a path that has slack in
+its protocol; every bench passes, every board scene matches):
+
+* `mst_port_reg` on each f2sdram port (`menu.sv`): the port's busy and
+  read data reach the masters through registers, the commands through a
+  FIFO of two;
+* `mst_rast_arb`: its FIFO of bursts in logic, the head's owner and
+  length registered, the read data and its ready a clock later, the
+  pacer loaded a clock after the burst; `mst_raster` selects `ram1`'s
+  master from a register;
+* layer 2's files: `mst_compositor` counts a line burst from its request
+  (`sl_cnt`), `mst_spr_arb` registers its head burst as `mst_rast_arb`
+  does, `mst_spr_fetch` keeps each FIFO's head record and burst total in
+  registers (no clock added).
 
 # 7. Board results (2026-12-05)
 
@@ -274,27 +314,54 @@ Three conditions:
 * **The C model on the ARM** draws the same frames in 0.9 to 1.3 s (the
   model is per pixel and unoptimized: not the software renderer).
 
+## Again on the merged core (2026-12-07)
+
+The core with layer 2 and the rasterizer, `b1062f5` (seed 3: -0.363 ns
+on `clk_mem`) then the timing-clean `4f07381` (section 6), the same
+`rtest.sh` (no TV on the HDMI output, `video_mode=8` forced: the same
+1920x1080 timing), the same results on both:
+
+* every frame of every scene and of the 8 random lists matches the
+  model's CRC (bare, half page, 1080p page);
+* the same times to 0.1 %: `bilin-1x` 15.68 ms bare, 15.69 ms (132.2
+  Mpx/s) with the half page, 15.78 ms under the 1080p page; `batocera`
+  16.02, 17.04 and 22.83 ms; `batocera-lv` 15.12 ms; `bilin-down` 26.10
+  ms;
+* underruns: 0 bare and with the half page (frames back to back, with
+  the ARM's `memcpy`); under the 1080p page 0 to 10 lines for the
+  rasterizer alone, 1,310 and 1,640 lines with `memcpy` on top (as
+  before: the DDR3 saturated);
+* the ARM's `memcpy` with the half page: 228 and 235 MB/s alone, 136
+  and 115 MB/s while `batocera` is drawn back to back (-41 % and -51 %,
+  against -23 % on 2026-12-05: the port stages let the rasterizer keep
+  more requests queued, a likely cause, not measured apart), 192 and 202
+  MB/s with `bilin-1x` (-18 % and -22 %).
+
+MiSTerStation's motion frames on this core (P1): the study's section 8
+in MiSTerStation's repository.
+
 # 8. Beside layer 2
 
 The branch was rebased on `main` after layer 2 was merged (`2e582c5`):
 
-* the rasterizer touches none of layer 2's files: its RTL, model, bench
-  and tool are new files; `menu.sv` gains the two arbiters and the
-  instance (layer 2 does not change `menu.sv`); `files.qip`,
-  `sim/Makefile`, `model/Makefile`, `tools/Makefile` and the justfile
-  gain lines;
+* the rasterizer's RTL, model, bench and tool are new files; `menu.sv`
+  gains the two arbiters, the two port stages and the instance;
+  `files.qip`, `sim/Makefile`, `model/Makefile`, `tools/Makefile` and
+  the justfile gain lines; three of layer 2's files change for timing
+  only (section 6): `mst_compositor.sv`, `mst_spr_arb.sv`,
+  `mst_spr_fetch.sv`;
 * the addresses avoid layer 2's descriptor (`0x21800200`): the control
   block is at `0x400`, the status at `0x180`; the board tool's textures
   (`0x38000000`) and MiSTerStation's (from `0x36000000`) avoid the
   picture layers' 24 slots of 8 MiB from `0x2A000000`;
 * the version: 1.8-draft;
-* DSP blocks: none used (layer 2 leaves 2 of 112); M10K: layer 2's 331
-  and the rasterizer's 178 (section 6);
+* DSP blocks: none used (layer 2 leaves 2 of 112); M10K: 510 of 553 in
+  all, the rasterizer's 182 (section 6);
 * timing: layer 2 met timing at fitter seed 3 only (`clk_mem` +0.047
   ns), its failing seeds on paths from port 1's acceptance into the main
   fetcher's burst counters; `mst_rast_arb` sits on that acceptance
   (`a_busy` = the port's busy or the rasterizer's grant): section 6 has
-  the merged build's seeds.
+  the merged builds' seeds and what was registered.
 
 [^study]: MiSTerStation: a textured-quad rasterizer in the MiSTer's FPGA
 [^sw]: MiSTerStation's software renderer
