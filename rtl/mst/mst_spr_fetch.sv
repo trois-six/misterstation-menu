@@ -360,9 +360,15 @@ reg  [7:0] nbl = 0;
 (* ramstyle = "logic" *) reg [6:0] f2_wa[0:7];
 (* ramstyle = "logic" *) reg [7:0] f1_na[0:7];
 (* ramstyle = "logic" *) reg [7:0] f2_na[0:7];
-(* ramstyle = "logic" *) reg [7:0] f1_nb[0:7];
-(* ramstyle = "logic" *) reg [7:0] f2_nb[0:7];
+(* ramstyle = "logic" *) reg [7:0] f1_nt[0:7];   // the burst's beats (na + nb)
+(* ramstyle = "logic" *) reg [7:0] f2_nt[0:7];
 reg  [2:0] f1_w = 0, f1_r = 0, f2_w = 0, f2_r = 0;
+// each FIFO's head record, registered (the landing reads it, not the
+// FIFO's 8:1 multiplexers: those paths failed clk_mem beside the
+// rasterizer)
+reg  [4:0] h1_ea = 0, h2_ea = 0, h1_eb = 0, h2_eb = 0;
+reg  [6:0] h1_wa = 0, h2_wa = 0;
+reg  [7:0] h1_na = 0, h2_na = 0, h1_nt = 0, h2_nt = 0;
 reg  [3:0] f1_n = 0, f2_n = 0;
 reg  [7:0] c1 = 0, c2 = 0;         // beats of the head burst already landed
 reg  [8:0] cred1 = 0, cred2 = 0;   // beats accepted, not yet drained
@@ -403,20 +409,20 @@ function [DW-1:0] land;
 	input  [6:0] wa;
 	input  [7:0] na;
 	input  [4:0] eb;
-	input  [7:0] nb_;
+	input  [7:0] nt;
 	input  [7:0] c;
 	reg          ina;
 	begin
 		ina  = c < na;
 		land = {d,
 		        ina ? {ea, wa + c[6:0]} : {eb, c[6:0] - na[6:0]},
-		        ina ? (c + 1'd1 == na) : (c + 1'd1 == na + nb_),
+		        ina ? (c + 1'd1 == na) : (c + 1'd1 == nt),
 		        ina ? ea : eb};
 	end
 endfunction
 
-wire last1 = (c1 + 1'd1 == f1_na[f1_r] + f1_nb[f1_r]);
-wire last2 = (c2 + 1'd1 == f2_na[f2_r] + f2_nb[f2_r]);
+wire last1 = (c1 + 1'd1 == h1_nt);
+wire last2 = (c2 + 1'd1 == h2_nt);
 
 assign idle = (sc == SC_STOP) && !rd1_r && !rd2_r && is != IS_UPD && !f1_n && !f2_n && !r1v && !r2v &&
               !dn1 && !dn2 && !dv1 && !dv2 && !dw1 && !dw2;
@@ -434,7 +440,12 @@ always @(posedge clk) begin : ctl
 	reg [28:0] jq_pa;
 	reg  [7:0] jq_pl;
 	reg        jq_pop;
+	// a FIFO record written this clock, and the read pointers after it
+	reg        fw1, fw2;
+	reg  [2:0] f1_rn, f2_rn;
 
+	fw1    = 0;
+	fw2    = 0;
 	acc1   = rd1_r && !p1_busy;
 	acc2   = rd2_r && !p2_busy;
 	inc_av = 0; inc_bv = 0; dec_v = 0;
@@ -711,13 +722,15 @@ always @(posedge clk) begin : ctl
 				inc_a  = ce;
 				if(pport) begin
 					f2_ea[f2_w] <= ce; f2_wa[f2_w] <= cw; f2_na[f2_w] <= mgl ? cl : nbu;
-					f2_eb[f2_w] <= jq_e[jq_r]; f2_nb[f2_w] <= mgl ? nbl : 8'd0;
+					f2_eb[f2_w] <= jq_e[jq_r]; f2_nt[f2_w] <= nbu;
 					f2_w <= f2_w + 1'd1;
+					fw2 = 1;
 				end
 				else begin
 					f1_ea[f1_w] <= ce; f1_wa[f1_w] <= cw; f1_na[f1_w] <= mgl ? cl : nbu;
-					f1_eb[f1_w] <= jq_e[jq_r]; f1_nb[f1_w] <= mgl ? nbl : 8'd0;
+					f1_eb[f1_w] <= jq_e[jq_r]; f1_nt[f1_w] <= nbu;
 					f1_w <= f1_w + 1'd1;
+					fw1 = 1;
 				end
 				if(mgl) begin
 					// the current row is wholly issued; the next one goes on
@@ -755,13 +768,13 @@ always @(posedge clk) begin : ctl
 	dw2 <= 0;
 	if(r1v) begin
 		dw1 <= 1;
-		dd1 <= land(r1d, f1_ea[f1_r], f1_wa[f1_r], f1_na[f1_r], f1_eb[f1_r], f1_nb[f1_r], c1);
+		dd1 <= land(r1d, h1_ea, h1_wa, h1_na, h1_eb, h1_nt, c1);
 		if(last1) begin c1 <= 0; f1_r <= f1_r + 1'd1; end
 		else c1 <= c1 + 1'd1;
 	end
 	if(r2v) begin
 		dw2 <= 1;
-		dd2 <= land(r2d, f2_ea[f2_r], f2_wa[f2_r], f2_na[f2_r], f2_eb[f2_r], f2_nb[f2_r], c2);
+		dd2 <= land(r2d, h2_ea, h2_wa, h2_na, h2_eb, h2_nt, c2);
 		if(last2) begin c2 <= 0; f2_r <= f2_r + 1'd1; end
 		else c2 <= c2 + 1'd1;
 	end
@@ -796,6 +809,23 @@ always @(posedge clk) begin : ctl
 	dn2 <= dn2 + (dw2 ? 9'd1 : 9'd0) - ((!(dn1 != 9'd0 && (dn2 == 9'd0 || rr)) && dn2 != 9'd0) ? 9'd1 : 9'd0);
 	cred1 <= cred1 + ((is == IS_UPD && !pport) ? {1'b0, b1_r} : 9'd0) - ((dn1 != 9'd0 && (dn2 == 9'd0 || rr)) ? 9'd1 : 9'd0);
 	cred2 <= cred2 + ((is == IS_UPD && pport) ? {1'b0, b2_r} : 9'd0) - ((!(dn1 != 9'd0 && (dn2 == 9'd0 || rr)) && dn2 != 9'd0) ? 9'd1 : 9'd0);
+	// the heads after this clock's pops and writes (the record at the read
+	// pointer; a record written there this clock is taken as written)
+	f1_rn = f1_r + ((r1v && last1) ? 3'd1 : 3'd0);
+	f2_rn = f2_r + ((r2v && last2) ? 3'd1 : 3'd0);
+	if(fw1 && f1_rn == f1_w) begin
+		h1_ea <= ce; h1_wa <= cw; h1_na <= mgl ? cl : nbu; h1_eb <= jq_e[jq_r]; h1_nt <= nbu;
+	end
+	else begin
+		h1_ea <= f1_ea[f1_rn]; h1_wa <= f1_wa[f1_rn]; h1_na <= f1_na[f1_rn]; h1_eb <= f1_eb[f1_rn]; h1_nt <= f1_nt[f1_rn];
+	end
+	if(fw2 && f2_rn == f2_w) begin
+		h2_ea <= ce; h2_wa <= cw; h2_na <= mgl ? cl : nbu; h2_eb <= jq_e[jq_r]; h2_nt <= nbu;
+	end
+	else begin
+		h2_ea <= f2_ea[f2_rn]; h2_wa <= f2_wa[f2_rn]; h2_na <= f2_na[f2_rn]; h2_eb <= f2_eb[f2_rn]; h2_nt <= f2_nt[f2_rn];
+	end
+
 	f1_n  <= f1_n + ((is == IS_ACC && acc1) ? 4'd1 : 4'd0) - ((r1v && last1) ? 4'd1 : 4'd0);
 	f2_n  <= f2_n + ((is == IS_ACC && acc2) ? 4'd1 : 4'd0) - ((r2v && last2) ? 4'd1 : 4'd0);
 
