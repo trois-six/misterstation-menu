@@ -72,6 +72,8 @@ module mst_rast_arb #(
 reg       sel_b = 0;
 reg [7:0] wleft = 0;     // beats still to come in the owner's write burst
 reg [7:0] pacer = 0;
+reg       pv_r = 0;      // a pacer load pending: its value
+reg [7:0] pl_r = 0;
 
 // the accepted read bursts, oldest first: owner (1 = B) and beats
 (* ramstyle = "logic" *) reg       of_own[0:15];
@@ -116,14 +118,18 @@ always @(posedge clk) begin
 	if(wacc && wnone && sel_b) b_wbeats <= ddr_burst;
 
 	if(!sel_b) begin
-		if(!a_req && wnone && b_req && (pacer == 8'd0 || !PACE)) sel_b <= 1;
+		if(!a_req && wnone && b_req && ((pacer == 8'd0 && !pv_r) || !PACE)) sel_b <= 1;
 	end
 	else begin
 		if(done || (!b_req && wnone)) sel_b <= 0;
 	end
 
-	if(racc) pacer <= ddr_burst + {2'b00, ddr_burst[7:2]};
-	else if(sel_b && done && ddr_we) pacer <= (wnone ? ddr_burst : b_wbeats) >> 2;
+	// the pacer loaded a clock after the burst (off the port's acceptance
+	// path), one less, B held meanwhile: the same spacing
+	pv_r <= 0;
+	if(racc) begin pv_r <= 1; pl_r <= ddr_burst + {2'b00, ddr_burst[7:2]}; end
+	else if(sel_b && done && ddr_we) begin pv_r <= 1; pl_r <= (wnone ? ddr_burst : b_wbeats) >> 2; end
+	if(pv_r) pacer <= (pl_r == 8'd0) ? 8'd0 : pl_r - 1'd1;
 	else if(pacer != 8'd0) pacer <= pacer - 1'd1;
 
 	if(racc) begin
@@ -139,8 +145,10 @@ always @(posedge clk) begin
 		else of_cnt <= of_cnt + 1'd1;
 	end
 	of_n <= of_n_next;
-	head_b <= (of_n_next != 5'd0) && ((racc && of_r_next == of_w) ? sel_b : of_own[of_r_next]);
-	head_beats <= (racc && of_r_next == of_w) ? ddr_burst : of_beats[of_r_next];
+	// (a burst accepted into an empty FIFO is its head a clock later: its
+	// data comes back clocks after that)
+	head_b     <= of_own[of_r_next];
+	head_beats <= of_beats[of_r_next];
 	a_dout_ready <= ddr_dout_ready && !head_b;
 	b_dout_ready <= ddr_dout_ready && head_b;
 	dout <= ddr_dout;

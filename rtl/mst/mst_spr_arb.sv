@@ -146,8 +146,10 @@ always @(posedge clk) begin
 		else of_cnt <= of_cnt + 1'd1;
 	end
 	of_n <= of_n_next;
-	head_b     <= (of_n_next != 5'd0) && ((racc && of_r_next == of_w) ? sel_b : of_own[of_r_next]);
-	head_beats <= (racc && of_r_next == of_w) ? ddr_burst : of_beats[of_r_next];
+	// (a burst accepted into an empty FIFO is its head a clock later: its
+	// data comes back clocks after that)
+	head_b     <= of_own[of_r_next];
+	head_beats <= of_beats[of_r_next];
 end
 
 endmodule
