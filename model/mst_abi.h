@@ -45,7 +45,7 @@
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
 #define MST_VERSION        0x00010007u   /* the table's: major 1, minor 7 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3, 1.5: bilinear background, read through a second port, 1.6: sprite layer, 1.7: layer 2); a core takes any 1.x table */
-#define MST_CORE_VERSION   0x00020000u   /* the core's (status words 0x104 and the rasterizer's): 2.0, 1.8's features without 1.6's sprite layer (the table's sprite words ignored) */
+#define MST_CORE_VERSION   0x00020001u   /* the core's (status words 0x104 and the rasterizer's): 2.0, 1.8's features without 1.6's sprite layer (the table's sprite words ignored); 2.1, the rasterizer's turned triangles (AFFINE) */
 
 /* header */
 #define MST_OFF_MAGIC      0x000

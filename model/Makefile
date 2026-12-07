@@ -15,7 +15,7 @@ $(BUILD)/test_model: test_model.c mst_ref.c mst_ref.h mst_abi.h
 
 $(BUILD)/test_raster: test_raster.c mst_raster.c mst_raster.h mst_abi.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_raster.c mst_raster.c
+	$(CC) $(CFLAGS) -o $@ test_raster.c mst_raster.c -lm
 
 clean:
 	rm -rf $(BUILD)

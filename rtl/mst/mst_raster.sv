@@ -20,6 +20,12 @@
 //     clear colour behind itself (the copy is clean for its next band) and
 //     computes the CRC-32 of what it writes.
 //
+// P3: AFFINE quads (turned textured triangles: a row table of spans and
+// 32.32 starts, the steps su and sv) are drawn by mst_rast_aff, a band at
+// a time, once the pixel pipeline's queue is empty; it reads their tables
+// and its 2D texel cache's tiles on ram2, behind fetcher 2 (an
+// mst_rast_arb without pacing: the port's own arbiter paces both).
+//
 // Control: MiSTerStation writes the list, then the control block at
 // DESC_ADDR + 0x400 with a new seq. The core reads the control block every
 // 2^POLL_W clocks (123 us: 65 KB/s) while it is idle, and the status
@@ -68,7 +74,7 @@ localparam [31:0] RC_ADDR   = DESC_ADDR + 32'h400;
 localparam [31:0] RS_ADDR   = DESC_ADDR + 32'h180;
 localparam [31:0] RC_MAGIC  = 32'h5254534D;   // "MSTR"
 localparam [31:0] RS_MAGIC  = 32'h5352534D;   // "MSRS"
-localparam [31:0] VERSION   = 32'h00020000;   // the core's, 2.0 (1.8-draft before the sprite layer went)
+localparam [31:0] VERSION   = 32'h00020001;   // the core's, 2.1 (2.0: 1.8-draft without the sprite layer; 2.1: AFFINE)
 localparam [32:0] REG_MIN   = 33'h021801000;
 localparam [32:0] REG_END   = 33'h040000000;
 
@@ -164,7 +170,7 @@ reg [255:0] qv = 0;
 // validation
 reg  [8:0] vq = 0;
 reg  [2:0] vk = 0;
-reg [63:0] vb0 = 0, vb1 = 0, vb2 = 0;
+reg [63:0] vb0 = 0, vb1 = 0, vb2 = 0, vb3 = 0;
 reg        vmul = 0, vck = 0, v_ok1 = 0, v_ok2 = 0, v_ok3 = 0;
 reg [32:0] v_endr = 0;
 reg        ck_ok = 0;
@@ -199,11 +205,15 @@ wire        rc_ok = (aw >= 16'd2) && (aw <= 16'd1024) && !aw[0] && !ax[0] && (ah
 wire [15:0] v_px0 = vb0[47:32], v_py0 = vb0[63:48], v_px1 = vb1[15:0], v_py1 = vb1[31:16];
 wire [31:0] v_op = vb0[31:0], v_base = vb1[63:32];
 wire [15:0] v_w = vb2[47:32], v_h = vb2[63:48];
-wire        v_isq = (v_op[3:0] == 4'd1);
+wire        v_aff = (v_op[3:0] == 4'd2);   // P3: AFFINE
+wire        v_isq = (v_op[3:0] == 4'd1) || v_aff;
+wire [31:0] v_tab = vb3[31:0];
+wire [32:0] v_tend = {1'b0, v_tab} + {16'd0, v_py1 - v_py0, 5'd0};
+wire        v_aok = !v_aff || (v_tex && v_tab[2:0] == 3'd0 && {1'b0, v_tab} >= REG_MIN && v_tend <= REG_END);
 wire        v_geo = (v_op[7:6] <= 2'd1) && (v_px0 < v_px1) && (v_py0 < v_py1) && (v_px0 >= ax) && (v_py0 >= ay)
                     && ({1'b0, v_px1} <= {1'b0, ax} + {1'b0, aw}) && ({1'b0, v_py1} <= {1'b0, ay} + {1'b0, ah});
 wire        v_tex = v_op[4];
-wire        v_tgeo = (v_w != 16'd0) && (v_h != 16'd0) && (v_w <= 16'd2047) && (v_h <= 16'd4095)
+wire        v_tgeo = (v_w != 16'd0) && (v_h != 16'd0) && (v_w <= (v_aff ? 16'd4095 : 16'd2047)) && (v_h <= 16'd4095)
                      && (v_base[1:0] == 2'd0) && ({1'b0, v_base} >= REG_MIN);
 wire [32:0] v_end = {1'b0, v_base} + mul_p[32:0] + {15'd0, v_w, 2'b00};
 
@@ -326,10 +336,11 @@ always @(posedge clk) begin
 			l_raddr_c <= {vq[7:0], vk};
 			if(vk == 3'd2) vb0 <= l_q;
 			if(vk == 3'd3) vb1 <= l_q;
-			if(vk == 3'd4) begin
-				vb2      <= l_q;
-				c_mul_a  <= l_q[59:48] - 12'd1;   // h - 1 (h <= 4095)
-				c_mul_b  <= {16'd0, l_q[15:0]};
+			if(vk == 3'd4) vb2 <= l_q;
+			if(vk == 3'd5) begin
+				vb3      <= l_q;
+				c_mul_a  <= vb2[59:48] - 12'd1;   // h - 1 (h <= 4095)
+				c_mul_b  <= {16'd0, vb2[15:0]};
 				c_mul_go <= 1;
 				vmul     <= 1;
 			end
@@ -338,7 +349,7 @@ always @(posedge clk) begin
 			// (the checks registered, then decided)
 			vck    <= 1;
 			v_ok1  <= v_isq;
-			v_ok2  <= v_geo && (!v_tex || v_tgeo);
+			v_ok2  <= v_geo && (!v_tex || v_tgeo) && v_aok;
 			v_ok3  <= !v_tex;
 			v_endr <= v_end;
 		end
@@ -384,7 +395,7 @@ always @(posedge clk) begin
 			cs       <= C_STAT;
 		end
 		if(st_issue) s_pixels <= s_pixels + 1'd1;
-		if(st_wait)  s_wait   <= s_wait + 1'd1;
+		if(st_wait || aff_wait) s_wait <= s_wait + 1'd1;
 		if(st_band)  s_bandw  <= s_bandw + 1'd1;
 		if(st_empty && !frame_drawn) s_starve <= s_starve + 1'd1;
 		s_rd <= s_rd + {31'd0, f1_cw_we} + {31'd0, f2_cw_we};
@@ -435,7 +446,7 @@ reg [11:0] by = 0, bend = 0;       // the band's rows [by, bend)
 reg  [8:0] q = 0;
 reg  [2:0] qk = 0;
 // the quad's fields
-reg [31:0] f_op = 0, f_base = 0, f_u0 = 0, f_du = 0, f_v0 = 0, f_dv = 0, f_col = 0;
+reg [31:0] f_op = 0, f_base = 0, f_u0 = 0, f_du = 0, f_v0 = 0, f_dv = 0, f_col = 0, f_tab = 0;
 reg [11:0] f_px0 = 0, f_py0 = 0, f_px1 = 0, f_py1 = 0;
 reg [15:0] f_stride = 0;
 reg [11:0] f_w = 0, f_h = 0;
@@ -469,12 +480,20 @@ wire [1:0] f1_dslot, f2_dslot;
 
 // the pixel pipeline's queue
 wire       j_full;
+// P3: mst_rast_aff
+reg        aff_go = 0;
+wire       aff_busy, aff_clrb, aff_wait, pix_qidle;
 wire       rel, rel_two;
 wire [1:0] rel_t, rel_b;
 
-localparam [3:0] S_IDLE = 0, S_BAND = 1, S_QRD = 2, S_QTEST = 3, S_QMUL = 4, S_ROW = 5, S_LOOK = 6,
-                 S_AMUL = 7, S_FETCH = 8, S_PUSH = 9, S_NEXTQ = 10, S_EOB = 11, S_EOF = 12;
-reg  [3:0] ss = S_IDLE;
+localparam [4:0] S_IDLE = 0, S_BAND = 1, S_QRD = 2, S_QTEST = 3, S_QMUL = 4, S_ROW = 5, S_LOOK = 6,
+                 S_AMUL = 7, S_FETCH = 8, S_PUSH = 9, S_NEXTQ = 10, S_EOB = 11, S_EOF = 12,
+                 S_AWAIT = 13, S_AGO = 14, S_ADONE = 15, S_LOOK2 = 16;
+reg  [4:0] ss = S_IDLE;
+// the lookup's result, registered (S_LOOK computes, S_LOOK2 acts: the tag
+// compare and the free slot's search off the allocation's paths)
+reg        lk_hit = 0, lk_free = 0;
+reg  [1:0] lk_hs = 0, lk_fs = 0;
 
 wire j_push = !j_full && (ss == S_PUSH || ss == S_EOB || ss == S_EOF);
 wire j_eob  = (ss == S_EOB || ss == S_EOF);
@@ -511,6 +530,7 @@ wire [11:0] fq_w2 = {11'd0, fq_byte[2]} + {1'b0, f_w[10:0]} + 12'd1;
 always @(posedge clk) begin
 	s_mul_go <= 0;
 	inc      <= 0;
+	aff_go   <= 0;
 
 	case(ss)
 	S_IDLE: if(seq_go) begin
@@ -536,7 +556,7 @@ always @(posedge clk) begin
 		3'd2: begin f_op <= l_q[31:0]; f_px0 <= l_q[43:32]; f_py0 <= l_q[59:48]; end
 		3'd3: begin f_px1 <= l_q[11:0]; f_py1 <= l_q[27:16]; f_base <= l_q[63:32]; end
 		3'd4: begin f_stride <= l_q[15:0]; f_w <= l_q[43:32]; f_h <= l_q[59:48]; end
-		3'd5: f_u0 <= l_q[63:32];
+		3'd5: begin f_tab <= l_q[31:0]; f_u0 <= l_q[63:32]; end
 		3'd6: begin f_du <= l_q[31:0]; f_v0 <= l_q[63:32]; end
 		3'd7: begin f_dv <= l_q[31:0]; f_col <= l_q[63:32]; ss <= S_QTEST; end
 		default: ;
@@ -545,6 +565,12 @@ always @(posedge clk) begin
 
 	S_QTEST: begin
 		if(!qv[q[7:0]] || f_py0 >= bend || f_py1 <= by) ss <= S_NEXTQ;
+		else if(f_op[3:0] == 4'd2) begin
+			// P3: an AFFINE quad's rows of the band, to mst_rast_aff
+			y  <= (f_py0 > by) ? f_py0 : by;
+			yl <= (f_py1 < bend) ? f_py1 : bend;
+			ss <= S_AWAIT;
+		end
 		else begin
 			y  <= (f_py0 > by) ? f_py0 : by;
 			yl <= (f_py1 < bend) ? f_py1 : bend;
@@ -571,26 +597,36 @@ always @(posedge clk) begin
 
 	// a texel row: cached, or a free slot and its fetch
 	S_LOOK: begin
-		if(hit) begin
-			inc[hit_s] <= 1;
-			if(bot) sb <= hit_s; else begin st <= hit_s; sb <= hit_s; end
-			if(!bot && two) bot <= 1;
+		lk_hit  <= hit;
+		lk_hs   <= hit_s;
+		lk_free <= free;
+		lk_fs   <= free_s;
+		ss      <= S_LOOK2;
+	end
+	// (a slot found free stays free: only this state claims slots; one
+	// freed meanwhile waits for the next lookup)
+	S_LOOK2: begin
+		if(lk_hit) begin
+			inc[lk_hs] <= 1;
+			if(bot) sb <= lk_hs; else begin st <= lk_hs; sb <= lk_hs; end
+			if(!bot && two) begin bot <= 1; ss <= S_LOOK; end
 			else ss <= S_PUSH;
 		end
-		else if(free) begin
-			inc[free_s]   <= 1;
-			tag_q[free_s] <= q[7:0];
-			tag_r[free_s] <= look_r;
-			tag_v[free_s] <= 1;
-			rdy[free_s]   <= 0;
-			rr            <= free_s + 1'd1;
-			fq_slot       <= free_s;
-			if(bot) sb <= free_s; else begin st <= free_s; sb <= free_s; end
+		else if(lk_free) begin
+			inc[lk_fs]   <= 1;
+			tag_q[lk_fs] <= q[7:0];
+			tag_r[lk_fs] <= look_r;
+			tag_v[lk_fs] <= 1;
+			rdy[lk_fs]   <= 0;
+			rr           <= lk_fs + 1'd1;
+			fq_slot      <= lk_fs;
+			if(bot) sb <= lk_fs; else begin st <= lk_fs; sb <= lk_fs; end
 			s_mul_a  <= look_r;
 			s_mul_b  <= {16'd0, f_stride};
 			s_mul_go <= 1;
 			ss <= S_AMUL;
 		end
+		else ss <= S_LOOK;
 	end
 	S_AMUL: if(!mul_busy) begin
 		fq_addr  <= fq_byte[31:3];
@@ -613,6 +649,15 @@ always @(posedge clk) begin
 		v <= v + f_dv;
 		ss <= (y + 1'd1 == yl) ? S_NEXTQ : S_ROW;
 	end
+
+	// P3: the queue drained, then the affine quad's band handed over, then
+	// waited for
+	S_AWAIT: if(!j_full && pix_qidle && !aff_busy && !aff_clrb) begin
+		aff_go <= 1;
+		ss     <= S_AGO;
+	end
+	S_AGO: ss <= S_ADONE;   // (its busy rises a clock after go)
+	S_ADONE: if(!aff_busy) ss <= S_NEXTQ;
 
 	S_NEXTQ: begin
 		q  <= q + 1'd1;
@@ -667,15 +712,62 @@ mst_rast_fetch fetch1
 	.done(f1_done), .done_slot(f1_dslot), .idle(f1_idle)
 );
 
+// fetcher 2 and (P3) mst_rast_aff share ram2: fetcher 2 first (an
+// mst_rast_arb without pacing; the port's own arbiter paces both)
+wire [28:0] g2_addr, a2_addr;
+wire  [7:0] g2_burst, a2_burst;
+wire        g2_rd, g2_busy, g2_dr, a2_rd, a2_busy, a2_dr;
+wire [63:0] r2_dout;
+wire        r2_we_unused;
+wire [63:0] r2_din_unused;
+wire  [7:0] r2_be_unused;
+
 mst_rast_fetch fetch2
 (
 	.clk(clk), .reset(reset || !draw),
 	.req(fq_v), .req_slot(fq_slot), .req_addr(fq_addr), .req_words(fq_words),
 	.req_ack(f2_ack), .req_ready(f2_ready),
-	.ddr_addr(m2_addr), .ddr_burst(m2_burst), .ddr_rd(m2_rd), .ddr_busy(m2_busy),
-	.ddr_dout(m2_dout), .ddr_dout_ready(m2_dout_ready),
+	.ddr_addr(g2_addr), .ddr_burst(g2_burst), .ddr_rd(g2_rd), .ddr_busy(g2_busy),
+	.ddr_dout(r2_dout), .ddr_dout_ready(g2_dr),
 	.cw_we(f2_cw_we), .cw_slot(f2_cw_slot), .cw_addr(f2_cw_addr), .cw_data(f2_cw_data),
 	.done(f2_done), .done_slot(f2_dslot), .idle(f2_idle)
+);
+
+mst_rast_arb #(.PACE(0)) arb_aff
+(
+	.clk(clk),
+	.a_addr(g2_addr), .a_burst(g2_burst), .a_rd(g2_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),
+	.a_busy(g2_busy), .a_dout_ready(g2_dr),
+	.b_addr(a2_addr), .b_burst(a2_burst), .b_rd(a2_rd), .b_we(1'b0), .b_din(64'd0), .b_be(8'hFF),
+	.b_busy(a2_busy), .b_dout_ready(a2_dr), .dout(r2_dout), .b_pace(8'd0),
+	.ddr_addr(m2_addr), .ddr_burst(m2_burst), .ddr_rd(m2_rd), .ddr_we(r2_we_unused), .ddr_din(r2_din_unused),
+	.ddr_be(r2_be_unused), .ddr_busy(m2_busy), .ddr_dout(m2_dout), .ddr_dout_ready(m2_dout_ready)
+);
+
+// P3: the turned triangles
+wire        aw_v;
+wire  [3:0] aw_ry;
+wire [10:0] aw_x;
+wire [31:0] aw_t00, aw_t01, aw_t10, aw_t11;
+wire  [7:0] aw_wx, aw_wy;
+wire [15:0] p_rowbusy;
+wire        p_front, p_band;
+reg         aff_clr = 0;
+always @(posedge clk) aff_clr <= (cs == C_VALID) && (vq == nq);
+
+mst_rast_aff aff
+(
+	.clk(clk), .reset(reset || !draw), .clr(aff_clr), .clr_busy(aff_clrb),
+	.go(aff_go), .busy(aff_busy),
+	.q_id(q[7:0]), .q_tab(f_tab + {15'd0, y - f_py0, 5'd0}), .q_rows(yl[4:0] - y[4:0]),
+	.q_ry0(y[3:0] - by[3:0]),
+	.q_px0(f_px0), .q_px1(f_px1), .q_ax(ax[11:0]),
+	.q_su({f_du, f_u0}), .q_sv({f_dv, f_v0}),
+	.q_base(f_base), .q_stride(f_stride), .q_w(f_w), .q_h(f_h), .q_lin(f_lin), .q_xrgb(f_op[9]),
+	.row_busy(p_rowbusy), .front_busy(p_front), .band_busy(p_band),
+	.o_v(aw_v), .o_ry(aw_ry), .o_x(aw_x), .o_t00(aw_t00), .o_t01(aw_t01), .o_t10(aw_t10), .o_t11(aw_t11),
+	.o_wx(aw_wx), .o_wy(aw_wy), .st_wait(aff_wait),
+	.m_addr(a2_addr), .m_burst(a2_burst), .m_rd(a2_rd), .m_busy(a2_busy), .m_dout(r2_dout), .m_dout_ready(a2_dr)
 );
 
 ////////////////////////////  the pixel pipeline and the band buffer  ////////////////////////////
@@ -735,7 +827,10 @@ mst_rast_pix pix
 	.b_we_e(p_we_e), .b_we_o(p_we_o), .b_waddr(p_waddr), .b_wdata(p_wdata),
 	.dcopy(dcopy), .copy_busy(copy_busy),
 	.band_done(band_done), .frame_done(pix_frame_done),
-	.st_issue(st_issue), .st_wait(st_wait), .st_band(st_band), .st_empty(st_empty)
+	.st_issue(st_issue), .st_wait(st_wait), .st_band(st_band), .st_empty(st_empty),
+	.a_v(aw_v), .a_ry(aw_ry), .a_x(aw_x), .a_t00(aw_t00), .a_t01(aw_t01), .a_t10(aw_t10), .a_t11(aw_t11),
+	.a_wx(aw_wx), .a_wy(aw_wy), .a_col(f_col), .a_cpy(f_op[7:6] == 2'd1), .a_keep(f_op[8]),
+	.row_busy(p_rowbusy), .front_busy(p_front), .q_idle(pix_qidle), .band_busy(p_band)
 );
 
 ////////////////////////////  the write-out  ////////////////////////////

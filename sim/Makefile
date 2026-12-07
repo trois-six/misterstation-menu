@@ -47,7 +47,7 @@ VFLAGS := --cc --exe --build -O3 --x-assign fast --x-initial fast \
 # the memory clears' benches (Verilator --binary, timing)
 VBIN := $(VERILATOR) --binary --timing -O3 -Wno-fatal -Wno-lint -Wno-style
 
-RSRCS := $(RTL)/mst_raster.sv $(RTL)/mst_rast_pix.sv $(RTL)/mst_rast_fetch.sv $(RTL)/mst_rast_arb.sv $(RTL)/mst_ram.sv
+RSRCS := $(RTL)/mst_raster.sv $(RTL)/mst_rast_pix.sv $(RTL)/mst_rast_fetch.sv $(RTL)/mst_rast_arb.sv $(RTL)/mst_rast_aff.sv $(RTL)/mst_ram.sv
 RTOP  := $(RSRCS) $(RTL)/mst_port_reg.sv
 
 .PHONY: run lint arb clear ascal raster clean check-tool
@@ -69,7 +69,7 @@ $(BUILD)/raster/Vtb_raster_top: tb_raster_top.sv $(RTOP) tb_raster.cpp $(MODEL)/
 	@mkdir -p $(BUILD)/raster
 	$(VERILATOR) --cc --exe --build -O3 --x-assign fast --x-initial fast -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL \
 		-Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-PROCASSINIT --top-module tb_raster_top -Mdir $(BUILD)/raster \
-		-CFLAGS "-O2 -I$(abspath $(MODEL))" tb_raster_top.sv $(RTOP) tb_raster.cpp $(abspath $(MODEL))/mst_raster.c \
+		-CFLAGS "-O2 -I$(abspath $(MODEL))" -LDFLAGS -lm tb_raster_top.sv $(RTOP) tb_raster.cpp $(abspath $(MODEL))/mst_raster.c \
 		-o Vtb_raster_top
 
 # UNUSEDSIGNAL stays off: what it reports are unused bit slices (the low

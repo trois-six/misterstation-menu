@@ -41,7 +41,7 @@ extern "C" {
 
 #define MST_RC_MAGIC       0x5254534Du   /* "MSTR", at MST_RC_MAGIC_OFF */
 #define MST_RS_MAGIC       0x5352534Du   /* "MSRS" */
-#define MST_R_VERSION      0x00020000u   /* the core's, 2.0 (1.8-draft before the sprite layer went: the P0 - P2 prototype) */
+#define MST_R_VERSION      0x00020001u   /* the core's, 2.0 (1.8-draft before the sprite layer went: the P0 - P2 prototype) */
 
 /* control block */
 #define MST_RC_SEQ         0x00   /* a value other than the status's seq starts a frame */
@@ -92,7 +92,8 @@ extern "C" {
 #define MST_RQ_BASE        0x0C   /* texel (0, 0), 4-byte aligned */
 #define MST_RQ_STRIDE      0x10   /* bytes, [15:0] */
 #define MST_RQ_SIZE_WH     0x14   /* w | h << 16 (texels) */
-#define MST_RQ_WRAP        0x18   /* reserved (0): repeat is phase P2 */
+#define MST_RQ_WRAP        0x18   /* QUAD: reserved (0); AFFINE: the row table's address (8-byte aligned) */
+#define MST_RQ_TABLE       0x18
 #define MST_RQ_U0          0x1C   /* signed 16.16 texel column of pixel px0 (bilinear: half a texel taken off) */
 #define MST_RQ_DU          0x20   /* per pixel */
 #define MST_RQ_V0          0x24   /* row of pixel row py0 */
@@ -103,6 +104,7 @@ extern "C" {
 #define MST_RQ_OP_MASK     0xFu
 #define MST_RQ_OP_NOP      0u
 #define MST_RQ_OP_QUAD     1u
+#define MST_RQ_OP_AFFINE   2u   /* a turned textured triangle: spans and starts from a row table (P3) */
 #define MST_RQ_TEX         (1u << 4)   /* textured, else the colour alone */
 #define MST_RQ_LINEAR      (1u << 5)   /* GL_LINEAR, else nearest */
 #define MST_RQ_BLEND(b)    (((uint32_t)(b) & 3u) << 6)
@@ -130,13 +132,30 @@ struct mst_rctl {
 	uint32_t flags, clear;
 };
 
+/* AFFINE (P3): the triangle's box [px0, px1) x [py0, py1); its row table at
+ * MST_RQ_TABLE, one MST_RT_SIZE entry per row py0 .. py1 - 1:
+ *   +0  x0 | x1 << 16: the row's pixels [x0, x1) (page coordinates; a
+ *       row with x0 >= x1, or outside [px0, px1), draws nothing)
+ *   +8  u, +16 v: signed 32.32 texel coordinates at pixel x0 (the
+ *       software's Affine::start, half a texel not taken off)
+ * and the steps per pixel along a row, su and sv (signed 32.32), in the
+ * QUAD's u0 / du (su's low / high words) and v0 / dv (sv's). Pixel x of a
+ * row samples at (u + (x - x0) su, v + (x - x0) sv): GL_LINEAR at the 24.8
+ * coordinates (t >> 24) - 128 (Sampler::taps, clamped, the software's
+ * bilinear), or the texel (t >> 32) clamped; then the tint and the blend
+ * as a QUAD's. TEX is required. The software renderer's
+ * triangle::affine rows, given its spans (its inside tests) and starts. */
+#define MST_RT_SIZE        32u
+#define MST_R_AFF_H_MAX    4095u   /* texture rows (the tile cache's coordinates) */
+
 struct mst_rquad {
 	unsigned op;
 	int tex, linear, keep, xrgb;
 	unsigned blend;
 	uint32_t px0, py0, px1, py1;
 	uint32_t base, stride, w, h;
-	uint32_t u0, du, v0, dv;   /* signed 16.16, two's complement */
+	uint32_t u0, du, v0, dv;   /* signed 16.16, two's complement (AFFINE: su, sv's words) */
+	uint32_t table;            /* AFFINE: the row table */
 	uint32_t color;            /* 0xRRGGBBAA */
 };
 
@@ -159,6 +178,10 @@ int mst_raster_ctl_ok(const struct mst_rctl *c);
 /* 1 drawn, 0 skipped (NOP or another op), -1 refused */
 int mst_raster_quad_ok(const struct mst_rctl *c, const struct mst_rquad *q);
 
+/* AFFINE: the steps, from the quad's words */
+static inline int64_t mst_rquad_su(const struct mst_rquad *q) { return (int64_t)((uint64_t)q->du << 32 | q->u0); }
+static inline int64_t mst_rquad_sv(const struct mst_rquad *q) { return (int64_t)((uint64_t)q->dv << 32 | q->v0); }
+
 /* the software renderer's integer core */
 uint32_t mst_r_mul255(uint32_t a, uint32_t b);
 /* a + floor((b - a) * w / 256), per 8-bit value, w 0 - 255 */
@@ -168,6 +191,10 @@ void mst_r_blend(uint32_t *d, const uint32_t s[4], unsigned blend, int keep);
 
 typedef uint32_t (*mst_rd32)(void *ctx, uint32_t addr);
 typedef void (*mst_wr32)(void *ctx, uint32_t addr, uint32_t v);
+
+/* AFFINE: the colour before the blend of the pixel at 32.32 coordinates
+ * (u, v), [r, g, b, a] */
+void mst_raster_sample_affine(const struct mst_rquad *q, int64_t u, int64_t v, mst_rd32 rd, void *ctx, uint32_t s[4]);
 
 /* the quad's colour at a pixel before the blend, [r, g, b, a] */
 void mst_raster_sample(const struct mst_rquad *q, uint32_t x, uint32_t y, mst_rd32 rd, void *ctx, uint32_t s[4]);
@@ -196,6 +223,8 @@ enum mst_rscene {
 	MST_SC_SOLID,          /* eight blended solid full-area layers */
 	MST_SC_GLYPHS,         /* 1,500 small nearest quads (12x16) from an atlas */
 	MST_SC_RANDOM,         /* random quads of every kind (seeded) */
+	MST_SC_TURNED,         /* P3: a wheel of turned logos (AFFINE pairs) over a picture, Hypermax-like */
+	MST_SC_TURNED_RANDOM,  /* P3: random turned triangles of every kind (seeded), odd tables included */
 	MST_SC_COUNT
 };
 

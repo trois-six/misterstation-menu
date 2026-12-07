@@ -21,6 +21,10 @@
 //           kept alpha a + mul255(d_a, 255 - a), or the copy
 //   15      the band's write
 //
+// P3: the turned triangles' pixels (mst_rast_aff) come in at stage 6 with
+// their four texels and both weights, while no job of the queue is being
+// issued; the stages after are the same.
+//
 // The arithmetic is the software renderer's (the model's mst_r_lerp,
 // mst_r_mul255, mst_r_blend). The multipliers are 9 x 4 and 8 x 4 bit
 // partial products in logic (multstyle), no DSP block: the core keeps its
@@ -95,7 +99,25 @@ module mst_rast_pix
 	output            st_issue,     // a pixel issued this clock
 	output            st_wait,      // waiting for texture rows
 	output            st_band,      // waiting for the copy's write-out
-	output            st_empty      // no job
+	output            st_empty,     // no job
+
+	// P3: the turned triangles' pixels, into stage 6 (mst_rast_aff)
+	input             a_v,
+	input       [3:0] a_ry,
+	input      [10:0] a_x,
+	input      [31:0] a_t00,
+	input      [31:0] a_t01,
+	input      [31:0] a_t10,
+	input      [31:0] a_t11,
+	input       [7:0] a_wx,
+	input       [7:0] a_wy,
+	input      [31:0] a_col,        // the triangle's tint, blend (static while it is drawn)
+	input             a_cpy,
+	input             a_keep,
+	output reg [15:0] row_busy = 0, // the band rows with a pixel in flight (a clock late)
+	output            front_busy,   // a job being issued, or a pixel in stages 1 - 5
+	output            q_idle,       // no job queued or being issued
+	output            band_busy     // the copy being drawn is being written out
 );
 
 localparam NS = 15;
@@ -153,7 +175,16 @@ reg  ok_r = 0;
 wire load = head && (!act || last_px) && ok_r && !reset;
 wire mark = head && h_eob && !pipe_busy && !copy_busy[dcopy] && !reset;
 
-assign st_issue = act;
+assign st_issue = act || a_v;
+assign q_idle   = (q_n == 3'd0) && !act;
+assign band_busy = copy_busy[dcopy];
+reg    fb;
+integer kk;
+always @(*) begin
+	fb = act;
+	for(kk = 1; kk <= 5; kk = kk + 1) if(v[kk]) fb = 1;
+end
+assign front_busy = fb;
 assign st_wait  = !act && head && !h_eob && !h_ready;
 assign st_band  = !act && head && !h_eob && h_ready && copy_busy[dcopy];
 assign st_empty = !act && !head;
@@ -297,6 +328,17 @@ always @(posedge clk) begin
 		r_ry[k] <= r_ry[k-1]; r_x[k] <= r_x[k-1]; r_col[k] <= r_col[k-1]; r_wy[k] <= r_wy[k-1];
 		r_cpy[k] <= r_cpy[k-1]; r_keep[k] <= r_keep[k-1];
 	end
+	// P3: a turned triangle's pixel at stage 6 (stages 1 - 5 are empty then)
+	if(a_v) begin
+		v[6] <= 1; vry[6] <= a_ry;
+		r_ry[6] <= a_ry; r_x[6] <= a_x; r_col[6] <= a_col; r_wy[6] <= a_wy; r_cpy[6] <= a_cpy; r_keep[6] <= a_keep;
+	end
+	begin : rb
+		reg [15:0] m;
+		m = 0;
+		for(k = 1; k <= NS; k = k + 1) if(v[k]) m[vry[k]] = 1'b1;
+		row_busy <= m;
+	end
 	r_ry[1] <= ry; r_x[1] <= x; r_col[1] <= col; r_wy[1] <= two ? wy : 8'd0; r_cpy[1] <= cpy; r_keep[1] <= keep;
 	for(k = 2; k <= 5; k = k + 1) begin
 		e_st[k] <= e_st[k-1]; e_sb[k] <= e_sb[k-1]; e_two[k] <= e_two[k-1]; e_last[k] <= e_last[k-1];
@@ -362,6 +404,10 @@ always @(posedge clk) begin
 		else if(e_xrgb[5]) begin
 			at[31:24] = 8'hFF; bt[31:24] = 8'hFF; ab[31:24] = 8'hFF; bb[31:24] = 8'hFF;
 		end
+		// P3: a turned triangle's texels (decoded by mst_rast_aff)
+		if(a_v) begin
+			at = a_t00; bt = a_t01; ab = a_t10; bb = a_t11;
+		end
 		// channels r, g, b, a of the top row, then of the bottom row
 		for(c = 0; c < 4; c = c + 1) begin
 			A6[c]     <= at[(c == 3 ? 24 : 16 - 8 * c) +: 8];
@@ -370,7 +416,7 @@ always @(posedge clk) begin
 			B6[c + 4] <= bb[(c == 3 ? 24 : 16 - 8 * c) +: 8];
 		end
 	end
-	wx6 <= wx5;
+	wx6 <= a_v ? a_wx : wx5;
 
 	// 6 -> 7: horizontal partial products
 	for(c = 0; c < 8; c = c + 1) begin

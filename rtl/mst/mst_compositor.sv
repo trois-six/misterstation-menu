@@ -110,7 +110,7 @@ module mst_compositor #(
 localparam [31:0] MAGIC      = 32'h4354534D; // "MSTC"
 localparam [31:0] ST_MAGIC   = 32'h5354534D; // "MSTS"
 localparam [15:0] VER_MAJOR  = 16'd1;
-localparam [31:0] VERSION    = 32'h00020000;   // 1.2: layers outside the regions rejected; 1.3: clear status; 1.4: the cores' DDR3 for layers; 1.5: bilinear background on a second port; 1.6: sprite layer; 1.7: layer 2; 2.0: the sprite layer removed (the rasterizer draws what it showed; the table's sprite words are ignored)
+localparam [31:0] VERSION    = 32'h00020001;   // 1.2: layers outside the regions rejected; 1.3: clear status; 1.4: the cores' DDR3 for layers; 1.5: bilinear background on a second port; 1.6: sprite layer; 1.7: layer 2; 2.0: the sprite layer removed (the rasterizer draws what it showed; the table's sprite words are ignored); 2.1: the rasterizer's turned triangles (AFFINE)
 localparam [32:0] LAYER_MIN  = 33'h021801000;  // layers lie in 0x21801000 - 0x3FFFFFFF (1.4; 0x23FFFFFF before)
 localparam [32:0] LAYER_END  = 33'h040000000;
 localparam [28:0] DESC_W     = DESC_ADDR[31:3];

@@ -364,7 +364,7 @@ int main(int argc, char **argv)
 		set_ddr(0, 0, 20);
 		a1.rate = 2000; a2.rate = 0;   // the compositor's 960x540 page shown 2x: about 124 MB/s on ram1
 		for (int sc : { MST_SC_BATOCERA, MST_SC_BATOCERA_LV, MST_SC_BILIN_1X, MST_SC_BILIN_DOWN, MST_SC_BILIN_UP,
-			MST_SC_NEAREST_1X, MST_SC_SOLID, MST_SC_GLYPHS })
+			MST_SC_NEAREST_1X, MST_SC_SOLID, MST_SC_GLYPHS, MST_SC_TURNED })
 			run_frame(mst_rscene_name(sc), build(sc, 0));
 		for (uint32_t pace : { 8u, 12u, 16u }) {
 			char l[64];
@@ -384,6 +384,13 @@ int main(int argc, char **argv)
 			char l[64];
 			snprintf(l, sizeof l, "random %u", seed);
 			run_frame(l, build(MST_SC_RANDOM, seed));
+		}
+		// P3: turned triangles (AFFINE), the texel cache's misses, refills
+		// and evictions, odd tables
+		for (uint32_t seed = 1; seed <= 12; seed++) {
+			char l[64];
+			snprintf(l, sizeof l, "turned-random %u", seed);
+			run_frame(l, build(MST_SC_TURNED_RANDOM, seed));
 		}
 		// refused frames: nothing written
 		{

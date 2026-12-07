@@ -20,6 +20,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_sdram_clear.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_rast_arb.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_port_reg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_rast_fetch.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_rast_aff.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_rast_pix.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/mst/mst_raster.sv
 set_global_assignment -name SDC_FILE rtl/mst/mst.sdc

@@ -5,6 +5,7 @@
  *
  * Copyright (C) 2026 MiSTerStation contributors
  */
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "mst_raster.h"
@@ -62,6 +63,7 @@ void mst_rquad_pack(const struct mst_rquad *q, uint8_t out[MST_RQ_SIZE])
 	put32(out + MST_RQ_BASE, q->base);
 	put32(out + MST_RQ_STRIDE, q->stride & 0xFFFFu);
 	put32(out + MST_RQ_SIZE_WH, (q->w & 0xFFFFu) | q->h << 16);
+	put32(out + MST_RQ_TABLE, q->table);
 	put32(out + MST_RQ_U0, q->u0);
 	put32(out + MST_RQ_DU, q->du);
 	put32(out + MST_RQ_V0, q->v0);
@@ -84,6 +86,7 @@ void mst_rquad_unpack(const uint8_t in[MST_RQ_SIZE], struct mst_rquad *q)
 	q->base = get32(in + MST_RQ_BASE);
 	q->stride = get32(in + MST_RQ_STRIDE) & 0xFFFFu;
 	q->w = wh & 0xFFFFu; q->h = wh >> 16;
+	q->table = get32(in + MST_RQ_TABLE);
 	q->u0 = get32(in + MST_RQ_U0);
 	q->du = get32(in + MST_RQ_DU);
 	q->v0 = get32(in + MST_RQ_V0);
@@ -126,8 +129,17 @@ int mst_raster_ctl_ok(const struct mst_rctl *c)
 
 int mst_raster_quad_ok(const struct mst_rctl *c, const struct mst_rquad *q)
 {
-	if (q->op != MST_RQ_OP_QUAD)
+	if (q->op != MST_RQ_OP_QUAD && q->op != MST_RQ_OP_AFFINE)
 		return 0;
+	if (q->op == MST_RQ_OP_AFFINE) {
+		uint64_t end;
+		if (!q->tex || (q->table & 7) || q->table < MST_LAYER_MIN || q->w > MST_R_COORD_MAX - 1
+		    || q->h > MST_R_AFF_H_MAX)
+			return -1;
+		end = (uint64_t)q->table + (uint64_t)(q->py1 > q->py0 ? q->py1 - q->py0 : 0) * MST_RT_SIZE;
+		if (end > MST_LAYER_END)
+			return -1;
+	}
 	if (q->blend > MST_RB_COPY)
 		return -1;
 	if (q->px0 >= q->px1 || q->py0 >= q->py1)
@@ -136,7 +148,7 @@ int mst_raster_quad_ok(const struct mst_rctl *c, const struct mst_rquad *q)
 		return -1;
 	if (q->tex) {
 		uint64_t end;
-		if (q->w == 0 || q->h == 0 || q->w > MST_R_TEX_W_MAX || q->h > MST_R_COORD_MAX)
+		if (q->w == 0 || q->h == 0 || (q->op == MST_RQ_OP_QUAD && q->w > MST_R_TEX_W_MAX) || q->h > MST_R_COORD_MAX)
 			return -1;
 		if ((q->base & 3) || q->base < MST_LAYER_MIN)
 			return -1;
@@ -228,6 +240,68 @@ void mst_raster_sample(const struct mst_rquad *q, uint32_t x, uint32_t y, mst_rd
 		s[k] = mst_r_mul255(t[k], c[k]);
 }
 
+/* the bilinear sample of the texels around the 24.8 coordinates (iu, iv)
+ * (Sampler::taps, clamped) and the nearest texel's, [r, g, b, a] */
+static void sample_at(const struct mst_rquad *q, int32_t iu, int32_t iv, int linear, mst_rd32 rd, void *ctx,
+                      uint32_t t[4])
+{
+	if (!linear) {
+		texel(q, clampi(iu, q->w), clampi(iv, q->h), rd, ctx, t);
+		return;
+	}
+	{
+		int32_t i = iu >> 8, j = iv >> 8;
+		uint32_t wx = (uint32_t)iu & 255, wy = (uint32_t)iv & 255;
+		uint32_t a = clampi(i, q->w), b = clampi(i + 1, q->w);
+		uint32_t r0 = clampi(j, q->h), r1 = clampi(j + 1, q->h);
+		uint32_t t00[4], t01[4], t10[4], t11[4];
+		texel(q, a, r0, rd, ctx, t00);
+		texel(q, b, r0, rd, ctx, t01);
+		texel(q, a, r1, rd, ctx, t10);
+		texel(q, b, r1, rd, ctx, t11);
+		for (int k = 0; k < 4; k++)
+			t[k] = mst_r_lerp(mst_r_lerp(t00[k], t01[k], wx), mst_r_lerp(t10[k], t11[k], wx), wy);
+	}
+}
+
+void mst_raster_sample_affine(const struct mst_rquad *q, int64_t u, int64_t v, mst_rd32 rd, void *ctx, uint32_t s[4])
+{
+	uint32_t t[4];
+	uint32_t c[4] = { q->color >> 24, (q->color >> 16) & 255, (q->color >> 8) & 255, q->color & 255 };
+	if (q->linear)
+		/* affine.rs's fixed_linear: (t >> 24) as i32 - 128 */
+		sample_at(q, (int32_t)(uint32_t)(u >> 24) - 128, (int32_t)(uint32_t)(v >> 24) - 128, 1, rd, ctx, t);
+	else
+		/* fetch_argb(u >> 16, v >> 16): ((u >> 16) >> 16) as i32 */
+		sample_at(q, (int32_t)(uint32_t)(u >> 32), (int32_t)(uint32_t)(v >> 32), 0, rd, ctx, t);
+	for (int k = 0; k < 4; k++)
+		s[k] = mst_r_mul255(t[k], c[k]);
+}
+
+/* AFFINE: the triangle's rows from its table; returns the pixels drawn */
+static uint32_t draw_affine(const struct mst_rctl *c, const struct mst_rquad *q, uint32_t *area, mst_rd32 rd, void *ctx)
+{
+	uint32_t drawn = 0;
+	int64_t su = mst_rquad_su(q), sv = mst_rquad_sv(q);
+	for (uint32_t y = q->py0; y < q->py1; y++) {
+		uint32_t e = q->table + (y - q->py0) * MST_RT_SIZE, xs = rd(ctx, e);
+		uint32_t x0 = xs & 0xFFFFu, x1 = xs >> 16;
+		int64_t u = (int64_t)((uint64_t)rd(ctx, e + 12) << 32 | rd(ctx, e + 8));
+		int64_t v = (int64_t)((uint64_t)rd(ctx, e + 20) << 32 | rd(ctx, e + 16));
+		if (x0 >= x1 || x0 < q->px0 || x1 > q->px1)
+			continue;
+		for (uint32_t x = x0; x < x1; x++) {
+			uint32_t s[4];
+			mst_raster_sample_affine(q, u, v, rd, ctx, s);
+			mst_r_blend(&area[(size_t)(y - c->area_y) * c->area_w + (x - c->area_x)], s, q->blend, q->keep);
+			u = (int64_t)((uint64_t)u + (uint64_t)su);
+			v = (int64_t)((uint64_t)v + (uint64_t)sv);
+		}
+		drawn += x1 - x0;
+	}
+	return drawn;
+}
+
 void mst_raster_draw(const struct mst_rctl *c, mst_rd32 rd, mst_wr32 wr, void *ctx, struct mst_rstat *st)
 {
 	uint32_t n = mst_raster_count(c), *area;
@@ -255,6 +329,10 @@ void mst_raster_draw(const struct mst_rctl *c, mst_rd32 rd, mst_wr32 wr, void *c
 		if (ok <= 0)
 			continue;
 		st->quads++;
+		if (q.op == MST_RQ_OP_AFFINE) {
+			st->pixels += draw_affine(c, &q, area, rd, ctx);
+			continue;
+		}
 		st->pixels += (q.px1 - q.px0) * (q.py1 - q.py0);
 		for (uint32_t y = q.py0; y < q.py1; y++)
 			for (uint32_t x = q.px0; x < q.px1; x++) {
@@ -297,6 +375,7 @@ uint32_t mst_r_crc32(uint32_t crc, const uint8_t *p, size_t n)
 
 static const char *const scene_names[MST_SC_COUNT] = {
 	"batocera", "batocera-lv", "bilin-1x", "bilin-down", "bilin-up", "nearest-1x", "solid", "glyphs", "random",
+	"turned", "turned-random",
 };
 
 const char *mst_rscene_name(int scene)
@@ -563,6 +642,218 @@ static void scene_random(struct builder *b, struct mst_rctl *c)
 	}
 }
 
+/* P3: a triangle of page-space vertices p (pixels) and texel coordinates t
+ * (in texels of a w x h texture) as an AFFINE quad, its row table written
+ * after the textures: each row's pixels whose centres lie inside (edges
+ * at or above 0, `strict`: the shared edge's pixels left to the other
+ * triangle), the start at the first, the steps of the exact affine map,
+ * rounded to 32.32 as the software's Affine does */
+static void affine_tri(struct builder *b, const double p[3][2], const double t[3][2], uint32_t base,
+	uint32_t w, uint32_t h, uint32_t stride, int linear, uint32_t color, unsigned blend, int keep, int xrgb,
+	int strict)
+{
+	struct mst_rquad q;
+	double area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+	double minx = p[0][0], maxx = p[0][0], miny = p[0][1], maxy = p[0][1], k[2], gx[2], gy[2];
+	uint32_t table, rows;
+	int32_t x0, x1, y0, y1;
+	if (area == 0)
+		return;
+	for (int i = 1; i < 3; i++) {
+		if (p[i][0] < minx) minx = p[i][0];
+		if (p[i][0] > maxx) maxx = p[i][0];
+		if (p[i][1] < miny) miny = p[i][1];
+		if (p[i][1] > maxy) maxy = p[i][1];
+	}
+	x0 = (int32_t)minx; x1 = (int32_t)maxx + 1; y0 = (int32_t)miny; y1 = (int32_t)maxy + 1;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > 960) x1 = 960;
+	if (y1 > 540) y1 = 540;
+	if (x0 >= x1 || y0 >= y1)
+		return;
+	/* the barycentric weights' planes, then the texel coordinates' */
+	for (int a = 0; a < 2; a++) {
+		double L[3][3];   /* weight i = L[i][0] + L[i][1] x + L[i][2] y */
+		for (int i = 0; i < 3; i++) {
+			const double *P = p[(i + 1) % 3], *Q = p[(i + 2) % 3];
+			L[i][1] = (P[1] - Q[1]) / area;
+			L[i][2] = (Q[0] - P[0]) / area;
+			L[i][0] = (P[0] * Q[1] - Q[0] * P[1]) / area;
+		}
+		k[a] = gx[a] = gy[a] = 0;
+		for (int i = 0; i < 3; i++) {
+			k[a] += t[i][a] * L[i][0];
+			gx[a] += t[i][a] * L[i][1];
+			gy[a] += t[i][a] * L[i][2];
+		}
+	}
+	rows = (uint32_t)(y1 - y0);
+	table = (b->tex_next + 7) & ~7u;
+	b->tex_next = (table + rows * MST_RT_SIZE + 255) & ~255u;
+	for (int32_t y = y0; y < y1; y++) {
+		double yc = y + 0.5;
+		int32_t f = -1, l = -1;
+		for (int32_t x = x0; x < x1; x++) {
+			double xc = x + 0.5, e[3];
+			int in = 1;
+			for (int i = 0; i < 3; i++) {
+				const double *P = p[(i + 1) % 3], *Q = p[(i + 2) % 3];
+				e[i] = ((Q[0] - P[0]) * (yc - P[1]) - (Q[1] - P[1]) * (xc - P[0])) * (area > 0 ? 1 : -1);
+				if (e[i] < 0 || (strict && i == 0 && e[i] == 0))
+					in = 0;
+			}
+			if (in) {
+				if (f < 0) f = x;
+				l = x + 1;
+			}
+		}
+		{
+			uint32_t e = table + (uint32_t)(y - y0) * MST_RT_SIZE;
+			int64_t u = 0, v = 0;
+			if (f >= 0) {
+				u = (int64_t)llround((k[0] + gx[0] * (f + 0.5) + gy[0] * yc) * 4294967296.0);
+				v = (int64_t)llround((k[1] + gx[1] * (f + 0.5) + gy[1] * yc) * 4294967296.0);
+			}
+			b->wr(b->ctx, e, f >= 0 ? (uint32_t)f | (uint32_t)l << 16 : 0);
+			b->wr(b->ctx, e + 4, 0);
+			b->wr(b->ctx, e + 8, (uint32_t)u);
+			b->wr(b->ctx, e + 12, (uint32_t)((uint64_t)u >> 32));
+			b->wr(b->ctx, e + 16, (uint32_t)v);
+			b->wr(b->ctx, e + 20, (uint32_t)((uint64_t)v >> 32));
+			b->wr(b->ctx, e + 24, 0);
+			b->wr(b->ctx, e + 28, 0);
+		}
+	}
+	memset(&q, 0, sizeof q);
+	q.op = MST_RQ_OP_AFFINE; q.tex = 1; q.linear = linear; q.xrgb = xrgb; q.blend = blend; q.keep = keep;
+	q.px0 = (uint32_t)x0; q.py0 = (uint32_t)y0; q.px1 = (uint32_t)x1; q.py1 = (uint32_t)y1;
+	q.base = base; q.stride = stride; q.w = w; q.h = h;
+	q.table = table;
+	{
+		int64_t su = (int64_t)llround(gx[0] * 4294967296.0), sv = (int64_t)llround(gx[1] * 4294967296.0);
+		q.u0 = (uint32_t)su; q.du = (uint32_t)((uint64_t)su >> 32);
+		q.v0 = (uint32_t)sv; q.dv = (uint32_t)((uint64_t)sv >> 32);
+	}
+	q.color = color;
+	add_quad(b, &q);
+}
+
+/* a texture of tw x th turned by `deg` degrees about (cx, cy), drawn dw x
+ * dh: two AFFINE triangles sharing a diagonal (the second leaves it to
+ * the first) */
+static void turned(struct builder *b, uint32_t base, uint32_t tw, uint32_t th, uint32_t stride, double cx,
+	double cy, double dw, double dh, double deg, int linear, uint32_t color, unsigned blend, int keep, int xrgb,
+	double t0x, double t0y, double t1x, double t1y)
+{
+	double r = deg * 3.14159265358979323846 / 180.0, cs = cos(r), sn = sin(r), p[4][2], t[4][2];
+	double cxs[4] = { -dw / 2, dw / 2, -dw / 2, dw / 2 }, cys[4] = { -dh / 2, -dh / 2, dh / 2, dh / 2 };
+	for (int i = 0; i < 4; i++) {
+		p[i][0] = cx + cxs[i] * cs - cys[i] * sn;
+		p[i][1] = cy + cxs[i] * sn + cys[i] * cs;
+		t[i][0] = (i & 1) ? t1x * tw : t0x * tw;
+		t[i][1] = (i & 2) ? t1y * th : t0y * th;
+	}
+	{
+		double pa[3][2] = { { p[0][0], p[0][1] }, { p[1][0], p[1][1] }, { p[2][0], p[2][1] } };
+		double ta[3][2] = { { t[0][0], t[0][1] }, { t[1][0], t[1][1] }, { t[2][0], t[2][1] } };
+		double pb[3][2] = { { p[3][0], p[3][1] }, { p[1][0], p[1][1] }, { p[2][0], p[2][1] } };
+		double tb[3][2] = { { t[3][0], t[3][1] }, { t[1][0], t[1][1] }, { t[2][0], t[2][1] } };
+		affine_tri(b, pa, ta, base, tw, th, stride, linear, color, blend, keep, xrgb, 0);
+		/* (the edge opposite vertex 0, 1 - 2, is the diagonal) */
+		affine_tri(b, pb, tb, base, tw, th, stride, linear, color, blend, keep, xrgb, 1);
+	}
+}
+
+/* Hypermax-like: a picture, then a wheel of 14 logos turned from -65 to 65
+ * degrees, translucent away from the centre, the centre one larger */
+static void scene_turned(struct builder *b)
+{
+	uint32_t pic = add_texture(b, TX_PICTURE, 3, 640, 360, 640 * 4, 0);
+	uint32_t logo[3];
+	image(b, pic, 640, 360, 640 * 4, 0, 0, 960, 540, 1, 0xFFFFFFFFu, 1);
+	for (int i = 0; i < 3; i++)
+		logo[i] = add_texture(b, i == 2 ? TX_NOISE : TX_LOGO, 11 + i, 320, 80, 320 * 4, 0);
+	for (int i = 0; i < 14; i++) {
+		double a = -65.0 + 10.0 * i, r = a * 3.14159265358979323846 / 180.0;
+		double cx = 700 + 420 * cos(r) - 420, cy = 270 + 420 * sin(r);
+		int centre = i == 7;
+		turned(b, logo[i % 3], 320, 80, 320 * 4, cx, cy, centre ? 230 : 160, centre ? 58 : 40, a, i % 4 != 3,
+		       centre ? 0xFFFFFFFFu : 0xFFFFFF80u | (uint32_t)(i * 9), MST_RB_OVER, i % 5 == 0, 0, 0, 0, 1, 1);
+	}
+	/* a turned panel past the texture's edges (clamped taps), nearest */
+	turned(b, pic, 640, 360, 640 * 4, 200, 400, 300, 120, 17.5, 0, 0xE0F0FFFFu, MST_RB_OVER, 1, 1, -0.1, -0.2, 1.3, 1.1);
+}
+
+/* random turned triangles: angles, scales from 1:8 to 8:1, linear and
+ * nearest, every blend and flag, coordinates off the texture, tiny and
+ * huge, odd tables (empty rows, spans outside the box) */
+static void scene_turned_random(struct builder *b)
+{
+	uint32_t tex[4];
+	tex[0] = add_texture(b, TX_PICTURE, 21, 300, 200, 300 * 4, 0);
+	tex[1] = add_texture(b, TX_NOISE, 22, 61, 33, 64 * 4, 4);
+	tex[2] = add_texture(b, TX_LOGO, 23, 2600, 9, 2600 * 4, 0);
+	tex[3] = add_texture(b, TX_NOISE, 24, 1, 1, 8, 0);
+	uint32_t tw[4] = { 300, 61, 2600, 1 }, th[4] = { 200, 33, 9, 1 }, ts[4] = { 300 * 4, 64 * 4, 2600 * 4, 8 };
+	for (int i = 0; i < 40; i++) {
+		int k = (int)brange(b, 0, 3);
+		double p[3][2], t[3][2];
+		for (int j = 0; j < 3; j++) {
+			p[j][0] = (double)brange(b, 0, 1100) - 70 + brange(b, 0, 255) / 256.0;
+			p[j][1] = (double)brange(b, 0, 640) - 50 + brange(b, 0, 255) / 256.0;
+			t[j][0] = ((double)brange(b, 0, 4000) - 1000) / 2000.0 * tw[k];
+			t[j][1] = ((double)brange(b, 0, 4000) - 1000) / 2000.0 * th[k];
+		}
+		if (i % 4 == 0) {
+			/* small ones */
+			for (int j = 1; j < 3; j++) {
+				p[j][0] = p[0][0] + (double)brange(b, 0, 12) - 6;
+				p[j][1] = p[0][1] + (double)brange(b, 0, 12) - 6;
+			}
+		}
+		affine_tri(b, p, t, tex[k], tw[k], th[k], ts[k], (int)(brnd(b) & 1), brnd(b) | 0x40u,
+		           (unsigned)(brnd(b) % 3 == 0), (int)(brnd(b) & 1), (int)((brnd(b) & 7) == 0), 0);
+	}
+	/* odd tables: rows empty, reversed, past the box on either side, then
+	 * whole rows of the box, at a step of 3.7 texels a pixel down-left */
+	{
+		struct mst_rquad q;
+		uint32_t table = (b->tex_next + 7) & ~7u;
+		b->tex_next = (table + 8 * MST_RT_SIZE + 255) & ~255u;
+		for (uint32_t r = 0; r < 8; r++) {
+			uint32_t e = table + r * MST_RT_SIZE, xs;
+			int64_t u = (int64_t)(r * 37) << 30, v = ((int64_t)200 << 32) - ((int64_t)r << 31);
+			switch (r) {
+			case 0: xs = 300 | 300u << 16; break;   /* empty */
+			case 1: xs = 340 | 310u << 16; break;   /* reversed */
+			case 2: xs = 290 | 320u << 16; break;   /* starts left of the box */
+			case 3: xs = 320 | 401u << 16; break;   /* ends right of it */
+			default: xs = 300 | 400u << 16; break;
+			}
+			b->wr(b->ctx, e, xs);
+			b->wr(b->ctx, e + 4, 0);
+			b->wr(b->ctx, e + 8, (uint32_t)u);
+			b->wr(b->ctx, e + 12, (uint32_t)((uint64_t)u >> 32));
+			b->wr(b->ctx, e + 16, (uint32_t)v);
+			b->wr(b->ctx, e + 20, (uint32_t)((uint64_t)v >> 32));
+			b->wr(b->ctx, e + 24, 0);
+			b->wr(b->ctx, e + 28, 0);
+		}
+		memset(&q, 0, sizeof q);
+		q.op = MST_RQ_OP_AFFINE; q.tex = 1; q.linear = 1; q.blend = MST_RB_OVER;
+		q.px0 = 300; q.py0 = 20; q.px1 = 400; q.py1 = 28;
+		q.base = tex[0]; q.stride = ts[0]; q.w = tw[0]; q.h = th[0]; q.table = table;
+		{
+			int64_t su = (int64_t)(3.7 * 4294967296.0), sv = -(int64_t)(1.3 * 4294967296.0);
+			q.u0 = (uint32_t)su; q.du = (uint32_t)((uint64_t)su >> 32);
+			q.v0 = (uint32_t)sv; q.dv = (uint32_t)((uint64_t)sv >> 32);
+		}
+		q.color = 0xFFFFFFFFu;
+		add_quad(b, &q);
+	}
+}
+
 void mst_rscene_build(int scene, uint32_t seed, mst_wr32 wr, void *ctx, struct mst_rctl *c)
 {
 	struct builder b = { wr, ctx, MST_SC_TEX, 0, seed * 2654435761u + 0x1234567u };
@@ -600,6 +891,8 @@ void mst_rscene_build(int scene, uint32_t seed, mst_wr32 wr, void *ctx, struct m
 		}
 		break;
 	}
+	case MST_SC_TURNED: scene_turned(&b); break;
+	case MST_SC_TURNED_RANDOM: scene_turned_random(&b); break;
 	default: scene_random(&b, c); break;
 	}
 	c->count = b.n;

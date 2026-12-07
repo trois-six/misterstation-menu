@@ -17,7 +17,7 @@ $(BUILD)/mstctl: mstctl.c ../model/mst_ref.c ../model/mst_ref.h ../model/mst_abi
 
 $(BUILD)/mstraster: mstraster.c ../model/mst_ref.c ../model/mst_ref.h ../model/mst_raster.c ../model/mst_raster.h ../model/mst_abi.h
 	@mkdir -p $(BUILD)
-	$(ZIGCC) $(CFLAGS) -I../model -o $@ mstraster.c ../model/mst_ref.c ../model/mst_raster.c -lpthread
+	$(ZIGCC) $(CFLAGS) -I../model -o $@ mstraster.c ../model/mst_ref.c ../model/mst_raster.c -lpthread -lm
 
 clean:
 	rm -rf $(BUILD)
