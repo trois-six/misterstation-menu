@@ -231,7 +231,9 @@ Of the rasterizer's 182 blocks, the two band copies take 128 and the
 row cache 32; the list RAM (256 descriptors) and the FIFOs the rest.
 
 Timing (`clk_mem`, 133.33 MHz, setup; `CLK_VIDEO` and the others meet
-with margin in every build), worst slack and total negative slack:
+with margin in every build), worst slack and total negative slack. The
+build to use is `4f07381` at **seed 3** (the qsf's seed, as layer 2's
+own build), or seed 1:
 
 | Build | Seed 3 | Seed 1 | Seed 2 | Failing paths |
 |---|---|---|---|---|
@@ -241,7 +243,7 @@ with margin in every build), worst slack and total negative slack:
 | sprite arbiter's head registered (`b1062f5`) | -0.363 / -2.402 | | | inside the sprite fetcher (its FIFO's multiplexers into its pointer) |
 | acceptance off the heads and pacer (`f89ac9c`) | **-0.129 / -0.249** | | | the second background fetcher's burst into port 2's stage (2 paths) |
 | port stages enabled by a register (`2162210`) | -0.199 / -1.294 | | | the sprite fetcher's head records, through the pop's pointer |
-| the pop selects the next head (`4f07381`) | **+0.041 / 0: met** | | | none (every clock met: setup, hold, recovery, removal, pulse widths) |
+| the pop selects the next head (`4f07381`) | **+0.041 / 0: met** | **+0.061 / 0: met** | -0.164 / -0.296 | none at seeds 3 and 1 (every clock met: setup, hold, recovery, removal, pulse widths); at seed 2 the compositor's burst into `mst_rast_arb`'s grant, a background fetcher's counter |
 
 What changed beside the rasterizer to get there (each change keeps the
 bench's clocks or adds a clock of latency on a path that has slack in
@@ -333,9 +335,9 @@ on `clk_mem`) then the timing-clean `4f07381` (section 6), the same
   before: the DDR3 saturated);
 * the ARM's `memcpy` with the half page: 228 and 235 MB/s alone, 136
   and 115 MB/s while `batocera` is drawn back to back (-41 % and -51 %,
-  against -23 % on 2026-12-05: the port stages let the rasterizer keep
-  more requests queued, a likely cause, not measured apart), 192 and 202
-  MB/s with `bilin-1x` (-18 % and -22 %).
+  against -23 % on 2026-12-05; the build of 2026-12-05 loaded the same
+  day gives -45 %: the board's conditions, not the build), 192 and 202
+  MB/s with `bilin-1x` (-18 % and -22 %; 2026-12-05's build -26 %).
 
 MiSTerStation's motion frames on this core (P1): the study's section 8
 in MiSTerStation's repository.
