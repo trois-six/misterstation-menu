@@ -56,10 +56,11 @@ wire   [1:0] n_next = n + (push ? 2'd1 : 2'd0) - (pop ? 2'd1 : 2'd0);
 assign {ddr_addr, ddr_burst, ddr_rd, ddr_we, ddr_din, ddr_be} = (n != 2'd0) ? f[f_r] : {W{1'b0}};
 
 always @(posedge clk) begin
-	if(push) begin
-		f[f_w] <= {m_addr, m_burst, m_rd, m_we, m_din, m_be};
-		f_w    <= ~f_w;
-	end
+	// the free entry takes the masters' command each clock the FIFO is not
+	// full (its enable a register, not the masters' request); a push
+	// keeps it
+	if(!m_busy) f[f_w] <= {m_addr, m_burst, m_rd, m_we, m_din, m_be};
+	if(push) f_w <= ~f_w;
 	if(pop) f_r <= ~f_r;
 	n      <= n_next;
 	m_busy <= (n_next == 2'd2);
