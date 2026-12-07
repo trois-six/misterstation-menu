@@ -107,6 +107,12 @@ localparam [3:0] C_WAIT = 0, C_ARM = 1, C_CHECK3 = 2, C_IDLE = 3, C_POLL = 4, C_
                  C_LOAD = 7, C_VALID = 8, C_FILL = 9, C_DRAW = 10, C_STAT = 11, C_STATW = 12;
 reg  [3:0] cs = C_WAIT;
 wire       draw = (cs == C_DRAW);
+// ram1's owner in the draw (the write-out and fetcher 1) or not (the
+// control), registered: the port's mux off the state's decode
+reg        md = 0;
+always @(posedge clk) md <= draw;
+// the control's busy: the port's, or ram1 still the draw's
+wire       c_busy = m1_busy || md;
 assign active = (cs == C_LOAD) || (cs == C_VALID) || (cs == C_FILL) || draw;
 
 // the control block
@@ -216,7 +222,7 @@ always @(posedge clk) begin
 
 	// read the control block (8 beats); at the arm, its seq is done
 	C_ARM, C_POLL: begin
-		if(c_rd && !m1_busy) c_rd <= 0;
+		if(c_rd && !c_busy) c_rd <= 0;
 		if(m1_dout_ready) begin
 			c_beat <= c_beat + 1'd1;
 			case(c_beat)
@@ -285,7 +291,7 @@ always @(posedge clk) begin
 
 	// the list into the list RAM: bursts of 64 words, at most 256 in flight
 	C_LOAD: begin
-		if(c_rd && !m1_busy) c_rd <= 0;
+		if(c_rd && !c_busy) c_rd <= 0;
 		else if(!c_rd && c_issued != {nq, 3'd0} && c_issued - c_landed <= 12'd192) begin
 			c_addr   <= rc_list[31:3] + {17'd0, c_issued};
 			c_burst  <= ({nq, 3'd0} - c_issued > 12'd64) ? 8'd64 : ({nq, 3'd0} - c_issued);
@@ -391,7 +397,7 @@ always @(posedge clk) begin
 		c_din   <= {VERSION, RS_MAGIC};
 		cs      <= C_STATW;
 	end
-	C_STATW: if(!m1_busy) begin
+	C_STATW: if(!c_busy) begin
 		c_beat <= c_beat + 1'd1;
 		case(c_beat)
 		4'd0: c_din <= {s_refused, 15'd0, s_refuse, last_seq};
@@ -645,7 +651,7 @@ wire  [9:0] f1_cw_addr, f2_cw_addr;
 wire [63:0] f1_cw_data, f2_cw_data;
 
 reg  g_wo = 0;                      // ram1's grant in the draw: the write-out, else fetcher 1
-wire f1_busy = m1_busy || g_wo;
+wire f1_busy = m1_busy || g_wo || !md;
 
 mst_rast_fetch fetch1
 (
@@ -763,7 +769,7 @@ assign crc = crc_r;
 assign wo_idle = !o_act && !o_pend;
 
 wire w_we = (w_left != 8'd0) && (o_n != 4'd0);
-assign o_beat = draw && g_wo && w_we && !m1_busy;
+assign o_beat = md && g_wo && w_we && !m1_busy;
 wire o_can_read = o_act && o_own[o_copy] && !o_rdone && ({1'b0, o_n} + {4'd0, o_rv} + {4'd0, o_rv2} < 5'd7);
 wire [9:0] o_nb = (o_words - o_wk > 10'd64) ? 10'd64 : (o_words - o_wk);
 
@@ -876,7 +882,7 @@ end
 wire wo_req = (w_left != 8'd0);
 
 always @(posedge clk) begin
-	if(!draw) g_wo <= 0;
+	if(!md) g_wo <= 0;
 	else if(g_wo) begin
 		if(!wo_req && f1_rd) g_wo <= 0;
 	end
@@ -885,11 +891,11 @@ always @(posedge clk) begin
 	end
 end
 
-assign m1_addr  = !draw ? c_addr  : g_wo ? w_addr  : f1_addr;
-assign m1_burst = !draw ? c_burst : g_wo ? w_burst : f1_burst;
-assign m1_rd    = !draw ? c_rd    : g_wo ? 1'b0    : f1_rd;
-assign m1_we    = !draw ? c_we    : g_wo ? w_we    : 1'b0;
-assign m1_din   = !draw ? c_din   : o_f[o_fr];
+assign m1_addr  = !md ? c_addr  : g_wo ? w_addr  : f1_addr;
+assign m1_burst = !md ? c_burst : g_wo ? w_burst : f1_burst;
+assign m1_rd    = !md ? c_rd    : g_wo ? 1'b0    : f1_rd;
+assign m1_we    = !md ? c_we    : g_wo ? w_we    : 1'b0;
+assign m1_din   = !md ? c_din   : o_f[o_fr];
 assign m1_be    = 8'hFF;
 
 endmodule

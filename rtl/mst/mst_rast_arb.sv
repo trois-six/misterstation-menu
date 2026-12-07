@@ -22,7 +22,7 @@
 //     is accepted in that cycle.
 //
 // Read data comes back in order: a FIFO of the accepted read bursts (owner
-// and beats) routes each beat. A's masters see their own beats only
+// and beats) routes each beat, a clock later, with the data (dout). A's masters see their own beats only
 // (mst_ddr_arb and mst_ram2_arb count them), exactly as without B.
 //
 // Without B's requests nothing changes for A: its commands pass through
@@ -44,7 +44,7 @@ module mst_rast_arb #(
 	input      [63:0] a_din,
 	input       [7:0] a_be,
 	output            a_busy,
-	output            a_dout_ready,
+	output reg        a_dout_ready = 0,
 
 	// master B: the rasterizer
 	input      [28:0] b_addr,
@@ -54,7 +54,8 @@ module mst_rast_arb #(
 	input      [63:0] b_din,
 	input       [7:0] b_be,
 	output            b_busy,
-	output            b_dout_ready,
+	output reg        b_dout_ready = 0,
+	output reg [63:0] dout = 0,     // the read data, for both, a clock after the port's
 
 	// the port
 	output     [28:0] ddr_addr,
@@ -64,6 +65,7 @@ module mst_rast_arb #(
 	output     [63:0] ddr_din,
 	output      [7:0] ddr_be,
 	input             ddr_busy,
+	input      [63:0] ddr_dout,
 	input             ddr_dout_ready
 );
 
@@ -72,8 +74,8 @@ reg [7:0] wleft = 0;     // beats still to come in the owner's write burst
 reg [7:0] pacer = 0;
 
 // the accepted read bursts, oldest first: owner (1 = B) and beats
-reg       of_own[0:15];
-reg [7:0] of_beats[0:15];
+(* ramstyle = "logic" *) reg       of_own[0:15];
+(* ramstyle = "logic" *) reg [7:0] of_beats[0:15];
 reg [3:0] of_w = 0, of_r = 0;
 reg [4:0] of_n = 0;
 reg [7:0] of_cnt = 0;
@@ -89,10 +91,12 @@ wire racc  = ddr_rd & ~ddr_busy;
 
 reg  [7:0] b_wbeats = 0;                         // B's write burst length, for the pacer
 
-// the head burst's owner, registered (the read data's routing is not on
-// the masters' paths from the FIFO's state)
+// the head burst's owner and length, registered, and the read data and
+// its routing registered too: the masters see the port's data a clock
+// later, off the FIFO's paths
 reg  head_b = 0;
-wire head_last = (of_cnt + 1'd1 == of_beats[of_r]);
+reg  [7:0] head_beats = 0;
+wire head_last = (of_cnt + 1'd1 == head_beats);
 wire pop = ddr_dout_ready && of_n != 5'd0 && head_last;
 wire [4:0] of_n_next = of_n + (racc ? 5'd1 : 5'd0) - (pop ? 5'd1 : 5'd0);
 wire [3:0] of_r_next = of_r + (pop ? 4'd1 : 4'd0);
@@ -106,8 +110,6 @@ assign ddr_be    = sel_b ? b_be    : a_be;
 
 assign a_busy       = ddr_busy | sel_b;
 assign b_busy       = ddr_busy | ~sel_b;
-assign a_dout_ready = ddr_dout_ready && !head_b;
-assign b_dout_ready = ddr_dout_ready && head_b;
 
 always @(posedge clk) begin
 	if(wacc) wleft <= wnone ? ((ddr_burst == 8'd0) ? 8'd0 : ddr_burst - 8'd1) : wleft - 8'd1;
@@ -138,6 +140,10 @@ always @(posedge clk) begin
 	end
 	of_n <= of_n_next;
 	head_b <= (of_n_next != 5'd0) && ((racc && of_r_next == of_w) ? sel_b : of_own[of_r_next]);
+	head_beats <= (racc && of_r_next == of_w) ? ddr_burst : of_beats[of_r_next];
+	a_dout_ready <= ddr_dout_ready && !head_b;
+	b_dout_ready <= ddr_dout_ready && head_b;
+	dout <= ddr_dout;
 end
 
 endmodule

@@ -186,7 +186,7 @@ wire        p1_rd, p1_we, p1_busy, p1_dout_ready, p2_rd, p2_busy, p2_dout_ready;
 wire        r1_rd, r1_we, r1_busy, r1_dout_ready, r2_rd, r2_busy, r2_dout_ready;
 wire [28:0] q1_addr, q2_addr;
 wire  [7:0] q1_burst, q1_be, q2_burst;
-wire [63:0] q1_din, q1_dout, q2_dout;
+wire [63:0] q1_din, q1_dout, q2_dout, x1_dout, x2_dout;
 wire        q1_rd, q1_we, q1_busy, q1_dout_ready, q2_rd, q2_busy, q2_dout_ready;
 
 wire [28:0] cmp_addr;
@@ -222,7 +222,7 @@ mst_ram2_arb ram2_arb
 	.b_addr(bg_addr), .b_burst(bg_burst), .b_rd(bg_rd), .b_busy(bg_busy), .b_dout_ready(bg_dout_ready),
 
 	.ddr_addr(p2_addr), .ddr_burst(p2_burst), .ddr_rd(p2_rd), .ddr_busy(p2_busy),
-	.ddr_dout(q2_dout), .ddr_dout_ready(p2_dout_ready)
+	.ddr_dout(x2_dout), .ddr_dout_ready(p2_dout_ready)
 );
 
 // The rasterizer (ABI 1.7-draft, P0: docs/rasterizer.md) takes what the
@@ -235,9 +235,9 @@ mst_rast_arb rast_arb1
 	.a_addr(p1_addr), .a_burst(p1_burst), .a_rd(p1_rd), .a_we(p1_we), .a_din(p1_din), .a_be(p1_be),
 	.a_busy(p1_busy), .a_dout_ready(p1_dout_ready),
 	.b_addr(r1_addr), .b_burst(r1_burst), .b_rd(r1_rd), .b_we(r1_we), .b_din(r1_din), .b_be(r1_be),
-	.b_busy(r1_busy), .b_dout_ready(r1_dout_ready),
+	.b_busy(r1_busy), .b_dout_ready(r1_dout_ready), .dout(x1_dout),
 	.ddr_addr(q1_addr), .ddr_burst(q1_burst), .ddr_rd(q1_rd), .ddr_we(q1_we), .ddr_din(q1_din),
-	.ddr_be(q1_be), .ddr_busy(q1_busy), .ddr_dout_ready(q1_dout_ready)
+	.ddr_be(q1_be), .ddr_busy(q1_busy), .ddr_dout(q1_dout), .ddr_dout_ready(q1_dout_ready)
 );
 
 wire        r2_we_unused;
@@ -250,9 +250,9 @@ mst_rast_arb rast_arb2
 	.a_addr(p2_addr), .a_burst(p2_burst), .a_rd(p2_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),
 	.a_busy(p2_busy), .a_dout_ready(p2_dout_ready),
 	.b_addr(r2_addr), .b_burst(r2_burst), .b_rd(r2_rd), .b_we(1'b0), .b_din(64'd0), .b_be(8'hFF),
-	.b_busy(r2_busy), .b_dout_ready(r2_dout_ready),
+	.b_busy(r2_busy), .b_dout_ready(r2_dout_ready), .dout(x2_dout),
 	.ddr_addr(q2_addr), .ddr_burst(q2_burst), .ddr_rd(q2_rd), .ddr_we(r2_we_unused), .ddr_din(r2_din_unused),
-	.ddr_be(r2_be_unused), .ddr_busy(q2_busy), .ddr_dout_ready(q2_dout_ready)
+	.ddr_be(r2_be_unused), .ddr_busy(q2_busy), .ddr_dout(q2_dout), .ddr_dout_ready(q2_dout_ready)
 );
 
 // A register stage on each port (mst_port_reg): the HPS interface's busy
@@ -284,9 +284,9 @@ mst_raster raster
 (
 	.clk(clk_mem), .reset(rst_v[1]), .clr_done(ddr_clr_done),
 	.m1_addr(r1_addr), .m1_burst(r1_burst), .m1_rd(r1_rd), .m1_we(r1_we), .m1_din(r1_din), .m1_be(r1_be),
-	.m1_busy(r1_busy), .m1_dout(q1_dout), .m1_dout_ready(r1_dout_ready),
+	.m1_busy(r1_busy), .m1_dout(x1_dout), .m1_dout_ready(r1_dout_ready),
 	.m2_addr(r2_addr), .m2_burst(r2_burst), .m2_rd(r2_rd),
-	.m2_busy(r2_busy), .m2_dout(q2_dout), .m2_dout_ready(r2_dout_ready),
+	.m2_busy(r2_busy), .m2_dout(x2_dout), .m2_dout_ready(r2_dout_ready),
 	.active()
 );
 
@@ -517,14 +517,14 @@ mst_compositor compositor
 	.ddr_din(cmp_din),
 	.ddr_be(cmp_be),
 	.ddr_busy(cmp_busy),
-	.ddr_dout(q1_dout),
+	.ddr_dout(x1_dout),
 	.ddr_dout_ready(p1_dout_ready),
 
 	.ddr2_addr(bg_addr),
 	.ddr2_burst(bg_burst),
 	.ddr2_rd(bg_rd),
 	.ddr2_busy(bg_busy),
-	.ddr2_dout(q2_dout),
+	.ddr2_dout(x2_dout),
 	.ddr2_dout_ready(bg_dout_ready),
 
 	.i_rgb(HDMI_I_DATA),
