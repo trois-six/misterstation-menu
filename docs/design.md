@@ -195,7 +195,12 @@ at any mode up to the line memories' limits.
   bursts in flight** (`INFLIGHT`): the port is never flooded, whatever
   the other masters do; each burst's destination is queued in an 8-entry
   FIFO, the data lands in order, per-slot counters tell when a line has
-  landed.
+  landed. (Since the rasterizer's branch, a slot's counter counts a burst
+  from its request, not from the port's acceptance: a request is never
+  withdrawn, and the counters left the port's busy path, which failed
+  timing; the ports' busy and read data also reach the masters through
+  a register stage, `mst_port_reg`: see [the rasterizer](rasterizer.md),
+  section 8.)
 * Line bursts are spaced by at least 1.25 clocks per beat: whatever a
   table asks, the compositor reads at most 853 MB/s (80 % of its
   port's peak) on average, on each of its two ports.

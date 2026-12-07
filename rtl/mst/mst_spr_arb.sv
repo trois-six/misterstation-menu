@@ -86,15 +86,23 @@ reg       free_r = 0;
 // the accepted read bursts, oldest first: owner (1 = B) and beats (16:
 // on the second port the background's, layer 2's and the sprites' 3 each
 // may be in flight, 1.7)
-reg       of_own[0:15];
-reg [7:0] of_beats[0:15];
+// (in logic, the head's owner and length registered: the read data's
+// routing off the FIFO's memory, a path that failed clk_mem with the
+// rasterizer)
+(* ramstyle = "logic" *) reg       of_own[0:15];
+(* ramstyle = "logic" *) reg [7:0] of_beats[0:15];
 reg [3:0] of_w = 0, of_r = 0;
 reg [4:0] of_n = 0;
 reg [7:0] of_cnt = 0;    // beats of the head burst already returned
 
 wire racc = ddr_rd && !ddr_busy;
 wire [7:0] pace = ddr_burst + {2'b00, ddr_burst[7:2]};
-wire head_b = (of_n != 5'd0) && of_own[of_r];
+reg  head_b = 0;
+reg  [7:0] head_beats = 0;
+wire head_last = (of_cnt + 1'd1 == head_beats);
+wire pop = ddr_dout_ready && of_n != 5'd0 && head_last;
+wire [4:0] of_n_next = of_n + (racc ? 5'd1 : 5'd0) - (pop ? 5'd1 : 5'd0);
+wire [3:0] of_r_next = of_r + (pop ? 4'd1 : 4'd0);
 
 assign ddr_addr  = sel_b ? b_addr  : a_addr;
 assign ddr_burst = sel_b ? b_burst : a_burst;
@@ -131,14 +139,15 @@ always @(posedge clk) begin
 		of_w           <= of_w + 1'd1;
 	end
 	if(ddr_dout_ready && of_n != 5'd0) begin
-		if(of_cnt + 1'd1 == of_beats[of_r]) begin
+		if(head_last) begin
 			of_cnt <= 0;
 			of_r   <= of_r + 1'd1;
 		end
 		else of_cnt <= of_cnt + 1'd1;
 	end
-	of_n <= of_n + (racc ? 5'd1 : 5'd0)
-	             - ((ddr_dout_ready && of_n != 5'd0 && of_cnt + 1'd1 == of_beats[of_r]) ? 5'd1 : 5'd0);
+	of_n <= of_n_next;
+	head_b     <= (of_n_next != 5'd0) && ((racc && of_r_next == of_w) ? sel_b : of_own[of_r_next]);
+	head_beats <= (racc && of_r_next == of_w) ? ddr_burst : of_beats[of_r_next];
 end
 
 endmodule
