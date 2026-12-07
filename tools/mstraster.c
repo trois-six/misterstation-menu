@@ -140,15 +140,17 @@ static void prepare(int scene, uint32_t seed, struct mst_rctl *c, struct mst_rst
 	printf("scene %s (pace %u): %u quads, %u layer-pixels, textures %.1f MB; built in %.0f ms, the model drew it on the ARM in %.0f ms, crc %08x\n",
 	       mst_rscene_name(scene), MST_RC_PACE_OF(c->flags), st->quads, st->pixels, tex_used / 1e6, (t1 - t0) * 1e3, (t2 - t1) * 1e3, st->crc);
 	{
+		/* (a scene without textures, solid: no texture mapping) */
+		uint32_t tn = (tex_used + 4095) & ~4095u;
 		uint8_t *l = map(MST_SC_LIST, LIST_N);
-		uint8_t *t = map(MST_SC_TEX, (tex_used + 4095) & ~4095u);
+		uint8_t *t = tn ? map(MST_SC_TEX, tn) : NULL;
 		double u0 = now();
 		memcpy(l, m_list, c->count * MST_RQ_SIZE);
-		memcpy(t, m_tex, tex_used);
+		if (t) memcpy(t, m_tex, tex_used);
 		dmb();
 		printf("uploaded %.1f MB in %.0f ms\n", (c->count * MST_RQ_SIZE + tex_used) / 1e6, (now() - u0) * 1e3);
 		munmap(l, LIST_N);
-		munmap(t, (tex_used + 4095) & ~4095u);
+		if (t) munmap(t, tn);
 	}
 }
 
