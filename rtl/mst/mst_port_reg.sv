@@ -45,7 +45,7 @@ module mst_port_reg
 
 localparam W = 29 + 8 + 1 + 1 + 64 + 8;
 
-reg  [W-1:0] f[0:1];
+(* ramstyle = "logic" *) reg  [W-1:0] f[0:1];   // (two entries: registers, not a RAM block)
 reg          f_r = 0, f_w = 0;
 reg    [1:0] n = 0;
 
