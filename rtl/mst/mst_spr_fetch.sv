@@ -809,20 +809,22 @@ always @(posedge clk) begin : ctl
 	dn2 <= dn2 + (dw2 ? 9'd1 : 9'd0) - ((!(dn1 != 9'd0 && (dn2 == 9'd0 || rr)) && dn2 != 9'd0) ? 9'd1 : 9'd0);
 	cred1 <= cred1 + ((is == IS_UPD && !pport) ? {1'b0, b1_r} : 9'd0) - ((dn1 != 9'd0 && (dn2 == 9'd0 || rr)) ? 9'd1 : 9'd0);
 	cred2 <= cred2 + ((is == IS_UPD && pport) ? {1'b0, b2_r} : 9'd0) - ((!(dn1 != 9'd0 && (dn2 == 9'd0 || rr)) && dn2 != 9'd0) ? 9'd1 : 9'd0);
-	// the heads after this clock's pops and writes (the record at the read
-	// pointer; a record written there this clock is taken as written)
-	f1_rn = f1_r + ((r1v && last1) ? 3'd1 : 3'd0);
-	f2_rn = f2_r + ((r2v && last2) ? 3'd1 : 3'd0);
-	if(fw1 && f1_rn == f1_w) begin
+	// the heads after this clock's pops and writes: on a pop the record
+	// after the head (its multiplexers on the pointer alone, the pop only
+	// selects), else the head, unless a record is written at the read
+	// pointer (taken as written)
+	f1_rn = f1_r + 3'd1;
+	f2_rn = f2_r + 3'd1;
+	if(fw1 && ((r1v && last1) ? f1_rn : f1_r) == f1_w) begin
 		h1_ea <= ce; h1_wa <= cw; h1_na <= mgl ? cl : nbu; h1_eb <= jq_e[jq_r]; h1_nt <= nbu;
 	end
-	else begin
+	else if(r1v && last1) begin
 		h1_ea <= f1_ea[f1_rn]; h1_wa <= f1_wa[f1_rn]; h1_na <= f1_na[f1_rn]; h1_eb <= f1_eb[f1_rn]; h1_nt <= f1_nt[f1_rn];
 	end
-	if(fw2 && f2_rn == f2_w) begin
+	if(fw2 && ((r2v && last2) ? f2_rn : f2_r) == f2_w) begin
 		h2_ea <= ce; h2_wa <= cw; h2_na <= mgl ? cl : nbu; h2_eb <= jq_e[jq_r]; h2_nt <= nbu;
 	end
-	else begin
+	else if(r2v && last2) begin
 		h2_ea <= f2_ea[f2_rn]; h2_wa <= f2_wa[f2_rn]; h2_na <= f2_na[f2_rn]; h2_eb <= f2_eb[f2_rn]; h2_nt <= f2_nt[f2_rn];
 	end
 

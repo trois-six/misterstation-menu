@@ -101,7 +101,6 @@ reg  [7:0] head_beats = 0;
 wire head_last = (of_cnt + 1'd1 == head_beats);
 wire pop = ddr_dout_ready && of_n != 5'd0 && head_last;
 wire [4:0] of_n_next = of_n + (racc ? 5'd1 : 5'd0) - (pop ? 5'd1 : 5'd0);
-wire [3:0] of_r_next = of_r + (pop ? 4'd1 : 4'd0);
 
 assign ddr_addr  = sel_b ? b_addr  : a_addr;
 assign ddr_burst = sel_b ? b_burst : a_burst;
@@ -147,8 +146,14 @@ always @(posedge clk) begin
 	of_n <= of_n_next;
 	// (a burst accepted into an empty FIFO is its head a clock later: its
 	// data comes back clocks after that)
-	head_b     <= of_own[of_r_next];
-	head_beats <= of_beats[of_r_next];
+	if(pop) begin
+		head_b     <= of_own[of_r + 4'd1];
+		head_beats <= of_beats[of_r + 4'd1];
+	end
+	else begin
+		head_b     <= of_own[of_r];
+		head_beats <= of_beats[of_r];
+	end
 	a_dout_ready <= ddr_dout_ready && !head_b;
 	b_dout_ready <= ddr_dout_ready && head_b;
 	dout <= ddr_dout;
