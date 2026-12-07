@@ -1,6 +1,7 @@
 # Directory Update Log
 
 ## 2026-12-07
+* **Update**: [The rasterizer prototype (P0)](rasterizer.md): the rate cap (P2): the control block's `flags` bits 15:8 (4,267 / n MB/s a port, a debt in `mst_rast_arb`), the bench's capped frames, the build (seed 1 meets timing, the qsf's seed now), the board's sweep under the 1080p page (uncapped 1 to 6 underrun lines alone and 811 to 1,075 with the ARM's `memcpy`, cap 12 none).
 * **Update**: [The rasterizer prototype (P0)](rasterizer.md): up to 256 quads a frame; section 6, the build with layer 2 (resources, the seeds' timing, what was registered on the ports, in the arbiters and in three of layer 2's files); section 7, the board's re-run on the merged core (every frame bit-exact, the same times); section 8, the files the rasterizer changes.
 * **Update**: [Compositor menu core design](design.md): a slot's line counter counts a burst from its request, the ports' register stages (`mst_port_reg`).
 

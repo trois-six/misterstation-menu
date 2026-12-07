@@ -1,10 +1,10 @@
 ---
 type: Architecture
 title: The rasterizer prototype (P0)
-description: "Phase P0 of the textured-quad rasterizer in the menu core: what it draws (axis-aligned quads, solid or textured, nearest or bilinear, tinted, blended source-over or copied) into a 960x540 page from a command list in DDR, band by band on chip, its control block, command descriptor and status (ABI 1.8-draft), its modules, ports and arbitration beside the compositor, the DSP-free arithmetic, the reference model and its exactness against MiSTerStation's software renderer, the bench, the build's resources and timing, the board measurements, and how it sits beside layer 2."
+description: "Phase P0 of the textured-quad rasterizer in the menu core, with P2's rate cap: what it draws (axis-aligned quads, solid or textured, nearest or bilinear, tinted, blended source-over or copied) into a 960x540 page from a command list in DDR, band by band on chip, its control block, command descriptor and status (ABI 1.8-draft), its modules, ports and arbitration beside the compositor, the DSP-free arithmetic, the reference model and its exactness against MiSTerStation's software renderer, the bench, the build's resources and timing, the board measurements, and how it sits beside layer 2."
 tags: [architecture, rasterizer, gpu, compositor, mister, fpga, abi, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-07T11:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-07T18:00:00Z }
 sources:
   - { id: study, resource: "https://github.com/trois-six/misterstation/blob/raster-study/docs/research/mister-fpga-rasterizer.md", title: "MiSTerStation: a textured-quad rasterizer in the MiSTer's FPGA (the feasibility study, phase P0)" }
   - { id: sw, resource: "https://github.com/trois-six/misterstation/blob/main/src/core/renderer/software.rs", title: "MiSTerStation's software renderer (mul255, lerp_texel, bilinear, blend_k, Sampler::taps)" }
@@ -73,7 +73,7 @@ The regions are the compositor's: `0x21801000` - `0x3FFFFFFF`[^abi].
 | +0x10 | `stride` | bytes, bits 15:0 |
 | +0x14 | `area` | `x \| y << 16` (x even) |
 | +0x18 | `area_size` | `w \| h << 16` (w even, 2 - 1,024; h >= 1) |
-| +0x1C | `flags` | reserved (0) |
+| +0x1C | `flags` | bits 15:8 the rate cap `n` (P2, below); the others reserved (0) |
 | +0x20 | `clear` | `0xAARRGGBB`, the area's pixels before the first quad |
 | +0x3C | `magic` | `0x5254534D` ("MSTR") |
 
@@ -100,6 +100,23 @@ past `0x40000000`.
 A quad is **refused** (counted in the status) when it is empty, leaves
 the area, has a reserved blend, or (textured) a size or alignment out of
 range, or texels past the regions' end.
+
+## Rate cap (P2)
+
+`flags` bits 15:8 (`MST_RC_PACE(n)`): with `n` = 0 the rasterizer takes
+what the port's masters leave, paced at the core's 853 MB/s like them;
+with `n` >= 1, on **each port** it moves at most 4 / `n` beats a clock on
+average, **4,267 / `n` MB/s** (`n` <= 5 adds nothing to the core's own
+pacing; 16: 267 MB/s a port). Each of its bursts (a read's command, a
+write's first beat) adds its beats to a debt `mst_rast_arb` pays back
+4 / `n` a clock; the rasterizer asks for the port again once it is paid.
+The cap changes no pixel, only the frame's time; it is read with the
+frame (the polls and the status follow the last frame's).
+
+MiSTerStation sets it while the compositor scans a **full-size page**
+out (a motion's first frame is drawn while the still frame before it is
+shown: a 1080p page reads 498 MB/s on `ram1`), where the uncapped
+rasterizer made the scanout underrun by a few lines (section 7).
 
 ## Status (64 bytes)
 
@@ -137,7 +154,7 @@ range, or texels past the regions' end.
 | `mst_raster` | control (polling, the control block, the list into a 256 x 8-word list RAM, the quads' checks, the status), the sequencer (bands of 16 rows; per band, the quads that touch it; per quad, the first row's `v` by a 12-clock multiplier, then each pixel row's texel rows, their slots in the row cache and their fetches; a job per pixel row), the band buffer (two copies of 1,024 x 16 pixels, even and odd pixels in separate RAMs), the write-out (a band's copy read a word a clock into bursts of up to 64 beats on `ram1`, the clear colour written behind, the CRC-32 of its words) |
 | `mst_rast_pix` | the pixel pipeline, a pixel a clock, 14 stages: the column stepped, the taps clamped, the row cache's four slots (each even and odd banks of 1,024 x 32 bits, so the four texels of a bilinear pixel come in one clock), the lerps, the tint, the blend, the band's read-modify-write |
 | `mst_rast_fetch` | a texture row fetcher: a row into its slot in bursts of up to 64 beats, at most 4 bursts in flight; one on each port, `ram2` first |
-| `mst_rast_arb` | a port shared by its existing masters (A) and the rasterizer (B): B only when A presents nothing, outside A's write bursts, paced to the core's 853 MB/s cap; read data routed in order |
+| `mst_rast_arb` | a port shared by its existing masters (A) and the rasterizer (B): B only when A presents nothing, outside A's write bursts, paced to the core's 853 MB/s cap and to the frame's rate cap (`flags` 15:8: B's beats a debt paid back 4 / n a clock); read data routed in order |
 
 ## Ports
 
@@ -213,13 +230,20 @@ exact[^study].
   list, a 1,024-wide area. **All match, 0 bad pixels**, under the default
   waits and under `MST_BUSY=40 MST_GAP=20 MST_LAT=200`; the primary
   masters' beats all come back right.
-* `just raster-fast`: the throughput scenes with a DDR without waits.
+* The rate cap (P2): `batocera`, `bilin-down` and a random list drawn
+  at caps 6, 16 and 40: the same pixels, and the rasterizer's beats on
+  each port (the port's less the primary master's) within
+  `mst_raster_pace_max_beats` (4 / n a clock, plus two bursts); e.g. at
+  16, 258 + 216 MB/s for a cap of 267 a port, `batocera` in 42 ms of
+  the bench's clocks instead of 18.
+* `just raster-fast`: the throughput scenes with a DDR without waits
+  (and `batocera` capped at 8, 12 and 16).
 
 # 6. Build
 
 DE10-Nano, Quartus 17.0.2 Lite, 4 processors, the core with layer 2
 (`main` at `2e582c5`, ABI 1.7) and the rasterizer (`4f07381`), fitter
-seed 3, **timing met**:
+seed 3, **timing met** (P2's rate cap below: seed 1):
 
 | | Whole core | Rasterizer | its pixel pipeline | the two arbiters | the two port stages |
 |---|---|---|---|---|---|
@@ -244,6 +268,14 @@ own build), or seed 1:
 | acceptance off the heads and pacer (`f89ac9c`) | **-0.129 / -0.249** | | | the second background fetcher's burst into port 2's stage (2 paths) |
 | port stages enabled by a register (`2162210`) | -0.199 / -1.294 | | | the sprite fetcher's head records, through the pop's pointer |
 | the pop selects the next head (`4f07381`) | **+0.041 / 0: met** | **+0.061 / 0: met** | -0.164 / -0.296 | none at seeds 3 and 1 (every clock met: setup, hold, recovery, removal, pulse widths); at seed 2 the compositor's burst into `mst_rast_arb`'s grant, a background fetcher's counter |
+
+The rate cap (P2, `1f57d16`: a debt counter in each `mst_rast_arb`, the
+cap read with the control block) adds no RAM block: 21,795 ALMs (52 %),
+510 RAM blocks, 110 DSP blocks. Seed 3 missed (`clk_mem` -0.043 / -0.073
+inside the sprite fetcher, the HDMI clock -0.187 / -2.212 in `sys`);
+**seed 1 met every clock** (`clk_mem` +0.129 ns, `CLK_VIDEO` +1.139 ns,
+HDMI +0.217 ns, its 148.5 MHz analysis +0.219 ns; holds +0.245 ns and
+more): the build to use is `1f57d16` at seed 1. SEED2_TBD
 
 What changed beside the rasterizer to get there (each change keeps the
 bench's clocks or adds a clock of latency on a path that has slack in
@@ -339,8 +371,34 @@ on `clk_mem`) then the timing-clean `4f07381` (section 6), the same
   day gives -45 %: the board's conditions, not the build), 192 and 202
   MB/s with `bilin-1x` (-18 % and -22 %; 2026-12-05's build -26 %).
 
-MiSTerStation's motion frames on this core (P1): the study's section 8
+MiSTerStation's motion frames on this core (P1): the study's section 9
 in MiSTerStation's repository.
+
+## The rate cap (P2, 2026-12-07)
+
+The rate cap's builds (`1f57d16`, seeds 3 and 1: the same results),
+`rtest-pace` (the agents' board script: MiSTerStation idle at
+1920x1080, its 1080p page scanned out; `MST_PACE=n mstraster`):
+
+| Cap `n` (MB/s a port) | `batocera` (ms) | `bilin-1x` (ms) | underruns: 6 s of frames back to back | the same with the ARM's `memcpy` |
+|---|---|---|---|---|
+| none (853) | 22.8 | 15.8 | 6 (seed 3), 1 (seed 1) | 811, 1,075 |
+| 8 (533) | 31.5 | 17.8 | 0 | 48 |
+| 12 (356) | 47.9 | 29.6 | 0, 0 | 0, 0 |
+| 16 (267) | 61.7 | 38.4 | 0 | 0 |
+| 24 (178) | 94.9 | 58.6 | 0 | 0 |
+
+Bare (no scanout) `batocera` takes 16.0 ms uncapped and 41.6 ms at 16;
+under the half-size page 17.0 and 43.8 ms. Every frame matched the
+model's CRC. MiSTerStation uses 12 while it draws under a full-size
+page; over 16 runs of MiSTerStation's 8 themes (2026-12-07) the motions'
+first frames no longer underrun, but art-book-next's frames under the
+half-size page still did in 1 run (30 lines), which caps of 8 and 12
+there do not cure (6 to 15 lines at 8, 3 at 12): another pattern of its
+accesses than the rate, open (MiSTerStation's study, section 10). Under
+the half-size page the synthetic scenes give none with the ARM's
+`memcpy` on top, uncapped: `bilin-down` (1.3 GB/s), `batocera`,
+`glyphs` (266 frames a second), `random`, `nearest-1x`.
 
 # 8. Beside layer 2
 
