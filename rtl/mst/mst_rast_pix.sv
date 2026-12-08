@@ -270,7 +270,8 @@ reg  [9:0] ra_e[0:3], ra_o[0:3];
 reg        sw_t[3:5], sw_b[3:5];
 reg  [7:0] wx3 = 0, wx4 = 0, wx5 = 0;
 wire [31:0] qe[0:3], qo[0:3];
-reg  [31:0] qr_e[0:3], qr_o[0:3];
+// the top and bottom rows' slots' words, selected as they leave the RAMs
+reg  [31:0] qt_e = 0, qt_o = 0, qb_e = 0, qb_o = 0;
 // stage 6
 reg  [7:0] A6[0:7], B6[0:7];
 reg  [7:0] wx6 = 0;
@@ -385,19 +386,19 @@ always @(posedge clk) begin
 	sw_t[4] <= sw_t[3]; sw_b[4] <= sw_b[3]; wx4 <= wx3;
 	sw_t[5] <= sw_t[4]; sw_b[5] <= sw_b[4]; wx5 <= wx4;
 
-	// 4 -> 5: the slots' words as they leave the RAMs
-	for(s = 0; s < 4; s = s + 1) begin
-		qr_e[s] <= qe[s];
-		qr_o[s] <= qo[s];
-	end
+	// 4 -> 5: the top and bottom rows' slots' words as they leave the RAMs
+	qt_e <= qe[e_st[4]];
+	qt_o <= qo[e_st[4]];
+	qb_e <= qe[e_sb[4]];
+	qb_o <= qo[e_sb[4]];
 
 	// 5 -> 6: the texels
 	begin : sel
 		reg [31:0] at, bt, ab, bb;
-		at = sw_t[5] ? qr_o[e_st[5]] : qr_e[e_st[5]];
-		bt = sw_t[5] ? qr_e[e_st[5]] : qr_o[e_st[5]];
-		ab = sw_b[5] ? qr_o[e_sb[5]] : qr_e[e_sb[5]];
-		bb = sw_b[5] ? qr_e[e_sb[5]] : qr_o[e_sb[5]];
+		at = sw_t[5] ? qt_o : qt_e;
+		bt = sw_t[5] ? qt_e : qt_o;
+		ab = sw_b[5] ? qb_o : qb_e;
+		bb = sw_b[5] ? qb_e : qb_o;
 		if(!e_tex[5]) begin
 			at = 32'hFFFFFFFF; bt = 32'hFFFFFFFF; ab = 32'hFFFFFFFF; bb = 32'hFFFFFFFF;
 		end
