@@ -375,7 +375,7 @@ uint32_t mst_r_crc32(uint32_t crc, const uint8_t *p, size_t n)
 
 static const char *const scene_names[MST_SC_COUNT] = {
 	"batocera", "batocera-lv", "bilin-1x", "bilin-down", "bilin-up", "nearest-1x", "solid", "glyphs", "random",
-	"turned", "turned-random",
+	"turned", "turned-random", "turned-big",
 };
 
 const char *mst_rscene_name(int scene)
@@ -785,6 +785,23 @@ static void scene_turned(struct builder *b)
 	turned(b, pic, 640, 360, 640 * 4, 200, 400, 300, 120, 17.5, 0, 0xE0F0FFFFu, MST_RB_OVER, 1, 1, -0.1, -0.2, 1.3, 1.1);
 }
 
+/* Hypermax's large turned pictures (its frames' heaviest triangles): a
+ * 640 x 480 card drawn 494 x 368 turned by -4 degrees, a 512 x 858 panel
+ * drawn 255 x 530 turned by 8, a 540 x 123 logo drawn 272 x 45 turned by
+ * -9, over a picture: rows of 250 to 500 pixels that walk across more
+ * tiles than the cache's width */
+static void scene_turned_big(struct builder *b)
+{
+	uint32_t pic = add_texture(b, TX_PICTURE, 3, 640, 360, 640 * 4, 0);
+	uint32_t card = add_texture(b, TX_PICTURE, 31, 640, 480, 640 * 4, 0);
+	uint32_t panel = add_texture(b, TX_NOISE, 32, 512, 858, 512 * 4, 0);
+	uint32_t logo = add_texture(b, TX_LOGO, 33, 540, 123, 540 * 4, 0);
+	image(b, pic, 640, 360, 640 * 4, 0, 0, 960, 540, 1, 0xFFFFFFFFu, 1);
+	turned(b, panel, 512, 858, 512 * 4, 120, 278, 255, 530, 8.0, 1, 0xFFFFFFFFu, MST_RB_OVER, 0, 0, 0, 0, 1, 1);
+	turned(b, card, 640, 480, 640 * 4, 432, 262, 494, 368, -4.0, 1, 0xFFFFFFFFu, MST_RB_OVER, 0, 0, 0, 0, 1, 1);
+	turned(b, logo, 540, 123, 540 * 4, 374, 28, 272, 45, -9.0, 1, 0xFFFFFFFFu, MST_RB_OVER, 0, 0, 0, 0, 1, 1);
+}
+
 /* random turned triangles: angles, scales from 1:8 to 8:1, linear and
  * nearest, every blend and flag, coordinates off the texture, tiny and
  * huge, odd tables (empty rows, spans outside the box) */
@@ -893,6 +910,7 @@ void mst_rscene_build(int scene, uint32_t seed, mst_wr32 wr, void *ctx, struct m
 	}
 	case MST_SC_TURNED: scene_turned(&b); break;
 	case MST_SC_TURNED_RANDOM: scene_turned_random(&b); break;
+	case MST_SC_TURNED_BIG: scene_turned_big(&b); break;
 	default: scene_random(&b, c); break;
 	}
 	c->count = b.n;
