@@ -22,9 +22,29 @@
  *                                       the core draws the scene frame after
  *                                       frame: both rates, the underruns
  *   mstraster memcpy SECONDS            the ARM's memcpy rate alone
+ *   mstraster flipload SCENE SECONDS [DELAY_US]
+ *                                       MiSTerStation's overlapped frames: the
+ *                                       scene drawn into one of two half-size
+ *                                       pages (in MiSTerStation's UI pages:
+ *                                       paused, its pages overwritten) while
+ *                                       the other is shown, the shown page
+ *                                       switched at each frame and the next
+ *                                       frame kicked once the core applied the
+ *                                       table (DELAY_US after it): the frames,
+ *                                       the underruns (MST_LOAD=upload: the
+ *                                       uploads beside, as for `load`;
+ *                                       MST_VIDEO=1: a 1920x1080 video plane
+ *                                       shown under the page)
+ *   mstraster upload SECONDS CHUNK GAP  uncached writes through /dev/mem as
+ *                                       MiSTerStation uploads its textures
+ *                                       (64-byte NEON copies), CHUNK bytes at
+ *                                       a time, GAP microseconds between two
+ *                                       chunks: the rate, the underruns
  *
  * MST_PACE=n (environment) sets the frames' rate cap (the control block's
- * flags[15:8], MST_RC_PACE: 4,267 / n MB/s a port).
+ * flags[15:8], MST_RC_PACE: 4,267 / n MB/s a port). MST_LOAD=upload: `load`
+ * runs uploads through /dev/mem beside the core (MST_UP_CHUNK bytes, then
+ * MST_UP_GAP microseconds; past the scene's textures) instead of memcpy.
  *
  * The page lies in the tools' region (MST_TEST_ADDR), the list at the
  * start of BUF0, the textures in the cores' DDR3 (0x38000000): stop
@@ -196,6 +216,45 @@ static void status(void)
 
 /* ---- the compositor shows the page ------------------------------------- */
 
+static void publish(struct mst_desc *d);
+
+/* the half-size test page at `base` shown (scaled to the output); returns
+ * the table's sequence */
+static uint32_t show_base(uint32_t base)
+{
+	struct mst_desc d;
+	uint32_t ow = rd32(dpage() + 0x118) & 0xFFFF, oh = rd32(dpage() + 0x118) >> 16;
+	memset(&d, 0, sizeof d);
+	d.flags = MST_FLAG_ENABLE;
+	d.ui.enable = 1;
+	d.ui.fmt = MST_FMT_XRGB8888;
+	d.ui.opacity = 255;
+	d.ui.base = base;
+	d.ui.stride = 960 * 4;
+	d.ui.src_w = 960; d.ui.src_h = 540;
+	d.ui.dst_w = ow; d.ui.dst_h = oh;
+	mst_scale_nearest(960, ow, &d.ui.step_x, &d.ui.offs_x);
+	mst_scale_nearest(540, oh, &d.ui.step_y, &d.ui.offs_y);
+	if (getenv("MST_VIDEO")) {
+		/* a 1920x1080 I420 video plane under the UI, full screen, as
+		 * MiSTerStation's video layer reads it (contents: whatever lies
+		 * past the scene's textures) */
+		const uint32_t y = MST_SC_TEX + 0x3000000u, vw = 1920, vh = 1080;
+		d.video.enable = 1; d.video.opacity = 255;
+		d.video.base_y = y; d.video.base_u = y + vw * vh; d.video.base_v = y + vw * vh + vw * vh / 4;
+		d.video.stride_y = vw; d.video.stride_c = vw / 2; d.video.src_w = vw; d.video.src_h = vh;
+		d.video.dst_x = 0; d.video.dst_y = 0; d.video.dst_w = ow; d.video.dst_h = oh;
+		mst_scale_centered(vw, ow, &d.video.step_x, &d.video.offs_x);
+		mst_scale_centered(vh, oh, &d.video.step_y, &d.video.offs_y);
+		d.video.cstep_x = d.video.step_x / 2; d.video.coffs_x = d.video.offs_x / 2;
+		d.video.cstep_y = d.video.step_y / 2; d.video.coffs_y = d.video.offs_y / 2 - 16384;
+		d.video.csc = mst_csc_bt601_limited;
+		d.ui.opacity = 128;
+	}
+	publish(&d);
+	return d.seq + 1;
+}
+
 static void publish(struct mst_desc *d)
 {
 	volatile uint8_t *p = dpage();
@@ -274,6 +333,121 @@ static double memcpy_for(double seconds)
 	return mc_bytes / (now() - t0) / 1e6;
 }
 
+/* ---- uploads through /dev/mem -------------------------------------------- */
+
+#define UP_N (16u << 20)
+
+/* n bytes (a multiple of 64) as MiSTerStation's copy_to_device writes them:
+ * two 32-byte NEON loads, two 32-byte NEON stores */
+static void copy64(volatile uint8_t *d, const uint8_t *s, uint32_t n)
+{
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+	__asm__ volatile(
+		"1:\n\t"
+		"vld1.32 {d0-d3}, [%1]!\n\t"
+		"vld1.32 {d4-d7}, [%1]!\n\t"
+		"vst1.32 {d0-d3}, [%0]!\n\t"
+		"vst1.32 {d4-d7}, [%0]!\n\t"
+		"subs %2, %2, #64\n\t"
+		"bne 1b\n\t"
+		: "+r"(d), "+r"(s), "+r"(n)
+		:
+		: "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory", "cc");
+#else
+	memcpy((void *)d, s, n);
+#endif
+}
+
+static int upload(double seconds, uint32_t chunk, long gap_us)
+{
+	uint8_t *dst = map(MST_SC_TEX, UP_N), *src = malloc(UP_N);
+	uint32_t u0, off = 0;
+	double t0, bytes = 0, busy = 0;
+	chunk &= ~63u;
+	if (!src || chunk == 0 || UP_N % chunk) { fprintf(stderr, "chunk: a multiple of 64 dividing 16 MiB\n"); return 2; }
+	for (uint32_t i = 0; i < UP_N; i++) src[i] = (uint8_t)(i * 7);
+	u0 = underruns();
+	t0 = now();
+	while (now() - t0 < seconds) {
+		double c0 = now();
+		copy64(dst + off, src + off, chunk);
+		busy += now() - c0;
+		bytes += chunk;
+		off = (off + chunk) % UP_N;
+		if (gap_us) nap_us(gap_us);
+	}
+	t0 = now() - t0;
+	printf("RESULT upload chunk %u gap %ld us: %.1f MB/s (%.0f MB/s while writing), underruns %u in %.1f s\n", chunk, gap_us,
+	       bytes / t0 / 1e6, bytes / busy / 1e6, underruns() - u0, t0);
+	munmap(dst, UP_N);
+	free(src);
+	return 0;
+}
+
+/* `load`'s other traffic: uploads past the scene's textures (32 MiB on) */
+static void *upload_thread(void *arg)
+{
+	uint32_t chunk = getenv("MST_UP_CHUNK") ? (uint32_t)strtoul(getenv("MST_UP_CHUNK"), NULL, 0) : 65536u;
+	long gap = getenv("MST_UP_GAP") ? atol(getenv("MST_UP_GAP")) : 0;
+	uint8_t *dst = map(MST_SC_TEX + 0x2000000u, UP_N), *src = malloc(UP_N);
+	uint32_t off = 0;
+	(void)arg;
+	chunk &= ~63u;
+	if (chunk == 0 || UP_N % chunk) chunk = 65536u;
+	memset(src, 0x5A, UP_N);
+	mc_bytes = 0;
+	while (!mc_stop) {
+		copy64(dst + off, src + off, chunk);
+		mc_bytes += chunk;
+		off = (off + chunk) % UP_N;
+		if (gap) nap_us(gap);
+	}
+	munmap(dst, UP_N);
+	free(src);
+	return NULL;
+}
+
+/* MiSTerStation's overlapped frames (see the usage) */
+static int flipload(int scene, double seconds, long delay_us)
+{
+	static const uint32_t pages[2] = { 0x22000000u, 0x22800000u };
+	struct mst_rctl c;
+	struct mst_rstat st;
+	pthread_t t;
+	int up = getenv("MST_LOAD") && !strcmp(getenv("MST_LOAD"), "upload");
+	unsigned frames = 0, bad = 0, cur = 0;
+	uint32_t u0, seq;
+	double t0, waits = 0;
+	prepare(scene, 0, &c, &st);
+	seq = show_base(pages[0]);
+	while (rd32(dpage() + 0x100 + MST_S_SEQ) != seq) nap_us(100);
+	c.seq = rs(MST_RS_SEQ);
+	if (up) { mc_stop = 0; pthread_create(&t, NULL, upload_thread, NULL); }
+	u0 = underruns();
+	t0 = now();
+	while (now() - t0 < seconds) {
+		double w0;
+		c.target = pages[1 - cur];
+		c.seq++;
+		kick(&c);
+		if (wait_seq(c.seq, now()) < 0) { printf("no status\n"); break; }
+		frames++;
+		if (rs(MST_RS_CRC) != st.crc) bad++;
+		seq = show_base(pages[1 - cur]);
+		cur = 1 - cur;
+		w0 = now();
+		while (rd32(dpage() + 0x100 + MST_S_SEQ) != seq && now() - w0 < 0.1) nap_us(100);
+		waits += now() - w0;
+		if (delay_us) nap_us(delay_us);
+	}
+	if (up) { mc_stop = 1; pthread_join(t, NULL); }
+	t0 = now() - t0;
+	printf("RESULT flipload %s delay %ld us%s: %u frames (%.1f a second), %u bad crc, flip wait %.1f ms a frame, "
+	       "underruns %u\n", mst_rscene_name(scene), delay_us, up ? " with uploads" : "", frames, frames / t0, bad,
+	       waits / frames * 1e3, underruns() - u0);
+	return 0;
+}
+
 /* ---- commands ----------------------------------------------------------- */
 
 static int check_page(void)
@@ -336,8 +510,11 @@ static int run(int scene, unsigned frames, uint32_t seed)
 	return bad != 0;
 }
 
+static void *upload_thread(void *arg);
+
 static int load(int scene, double seconds)
 {
+	int up = getenv("MST_LOAD") && !strcmp(getenv("MST_LOAD"), "upload");
 	struct mst_rctl c;
 	struct mst_rstat st;
 	pthread_t t;
@@ -366,7 +543,7 @@ static int load(int scene, double seconds)
 	frames = 0; bad = 0; sum_busy = 0;
 	mc_stop = 0;
 	u0 = underruns();
-	pthread_create(&t, NULL, memcpy_thread, NULL);
+	pthread_create(&t, NULL, up ? upload_thread : memcpy_thread, NULL);
 	t0 = now();
 	while (now() - t0 < seconds) {
 		c.seq++;
@@ -436,6 +613,10 @@ int main(int argc, char **argv)
 		printf("memcpy: %.0f MB/s, underruns %u\n", mb, underruns() - u0);
 		return 0;
 	}
+	if (!strcmp(argv[1], "flipload") && argc > 3)
+		return flipload(scene_of(argv[2]), atof(argv[3]), argc > 4 ? atol(argv[4]) : 0);
+	if (!strcmp(argv[1], "upload") && argc > 4)
+		return upload(atof(argv[2]), (uint32_t)strtoul(argv[3], NULL, 0), atol(argv[4]));
 	if (!strcmp(argv[1], "run") && argc > 2)
 		return run(scene_of(argv[2]), argc > 3 ? (unsigned)atoi(argv[3]) : 1, argc > 4 ? (uint32_t)atoi(argv[4]) : 0);
 	if (!strcmp(argv[1], "load") && argc > 3) return load(scene_of(argv[2]), atof(argv[3]));
