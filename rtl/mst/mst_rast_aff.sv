@@ -8,21 +8,28 @@
 //   * the quad's row table entries of the band's rows (32 bytes a row: the
 //     span [x0, x1) in page coordinates, the 32.32 texel coordinates at x0)
 //     read in one burst into a small RAM;
-//   * each row's pixels in order, the coordinates stepped by su and sv
-//     (64-bit adds, the software's i64 steps), the taps as the software's
+//   * the band in column chunks of 64, 32 or 16 pixels (from the steps:
+//     a chunk's rows span at most about 128 texels across, the cache's
+//     reach), each row's pixels inside the chunk in order, its next
+//     pixel's column and coordinates written back to the small RAM for
+//     the next chunk: the rows of a band reuse the tiles the rows above
+//     them read; the coordinates stepped by su and sv, pixel after pixel
+//     of a row (64-bit adds, the software's i64 steps), the taps as the
+//     software's
 //     Sampler::taps (GL_LINEAR: (t >> 24) - 128 as 24.8, clamped; nearest:
 //     t >> 32 clamped), the four texels from a 2D texel cache, handed to
 //     the pixel pipeline's lerp stages (mst_rast_pix, stage 6), which tint,
 //     blend and write them as a QUAD's;
-//   * the texel cache: 256 tiles of 8 x 8 texels, direct mapped (the slot
-//     is the tile's coordinates' low 4 bits each way, the tag the quad's
-//     number and their high bits), each tile in four banks by the texels'
+//   * the texel cache: 128 tiles of 16 x 8 texels, direct mapped (the slot
+//     is the tile's column's low 3 bits and its row's low 4: 128 texels
+//     each way; the tag the quad's number and the high bits), each tile
+//     in four banks by the texels'
 //     column and row parities, so that a bilinear pixel's four texels (two
 //     columns, two rows: one of each parity, or one texel twice where the
 //     taps are clamped) are read in one clock, one from each bank. Four
 //     copies of the tags, one per texel of a pixel. Cleared at each frame.
 //   * a miss: the pixel and those behind it are dropped from the cache's
-//     stages, the missing tile is read (its rows' bursts, 4 or 5 beats,
+//     stages, the missing tile is read (its rows' bursts, 8 or 9 beats,
 //     columns and rows past the texture's left out), its tag written, and
 //     the pixel issued again. The tiles of a pixel lie in four different
 //     slots: a pixel's own fill never evicts another of its tiles.
@@ -153,10 +160,10 @@ mst_ram #(.AW(6), .DW(64)) table_ram
 
 ////////////////////////////  control  ////////////////////////////
 
-localparam [3:0] A_IDLE = 0, A_TAB = 1, A_TWAIT = 2, A_ROW = 3, A_RD0 = 4, A_RD1 = 5, A_RD2 = 6, A_RD3 = 7,
+localparam [4:0] A_IDLE = 0, A_TAB = 1, A_TWAIT = 2, A_ROW = 3, A_RD0 = 4, A_RD1 = 5, A_RD2 = 6, A_RD3 = 7,
                  A_HAZ = 8, A_RUN = 9, A_DRAIN = 10, A_FMUL = 11, A_FILL = 12, A_FWAIT = 13, A_NEXT = 14,
-                 A_CHK = 15;
-reg  [3:0] as = A_IDLE;
+                 A_CHK = 15, A_WB1 = 16, A_WB2 = 17;
+reg  [4:0] as = A_IDLE;
 
 reg  [4:0] r = 0;                    // the row
 reg [11:0] x = 0, xe = 0;            // the row's next pixel and its end (page)
@@ -165,13 +172,19 @@ reg        run = 0;                  // pixels issued into the cache's stages
 reg  [6:0] t_left = 0;               // table beats still to land
 reg        r_bad = 0;                // the row's span is empty or outside the box (registered)
 reg  [3:0] r_band = 0;               // its row in the band (registered)
-reg [31:0] f_base2 = 0;              // the tile's column in its first row: base + tx * 32
+reg        r_skip = 0;               // no pixel of the row in the chunk
+reg        r_more = 0;               // pixels of the row past the chunk
+reg [11:0] se = 0;                   // the row's segment's end: min(xe, ce)
+reg [11:0] ce = 0;                   // the chunk's end (page)
+reg  [6:0] ch = 0;                   // the chunk's width
+reg        more = 0;                 // a row has pixels past the chunk
+reg [31:0] f_base2 = 0;              // the tile's column in its first row: base + tx * 64
 // the landing beat, registered: its words, its row in the tile and the
 // column of its first texel
 reg        ld_v = 0;
 reg [63:0] ld_d = 0;
 reg  [2:0] ld_k = 0;
-reg  [3:0] ld_c0 = 0;
+reg  [4:0] ld_c0 = 0;
 
 // the miss being filled
 reg  [8:0] f_tx = 0, f_ty = 0;       // the tile
@@ -179,16 +192,13 @@ reg  [7:0] f_slot = 0;
 reg  [3:0] f_k = 0;                  // rows issued
 reg  [3:0] f_land = 0;               // rows landed
 reg  [3:0] f_rows = 0;               // rows of the tile inside the texture
-reg  [3:0] f_cols = 0;               // its columns inside the texture (1 - 8)
+reg  [4:0] f_cols = 0;               // its columns inside the texture (1 - 16)
 reg [31:0] f_row = 0;                // the next row's first byte
-reg [31:0] f_mp = 0;                 // (ty * 8) * stride, shift and add
-reg [11:0] f_mr = 0;
-reg [31:0] f_ms = 0;
-reg  [3:0] f_mn = 0;
+reg [27:0] f_mp = 0;                 // (ty * 8) * stride
 // the rows issued, in order: their first texel's offset in its word, beats
 reg        fo_off[0:7];
-reg  [2:0] fo_beats[0:7];
-reg  [2:0] fl_beat = 0;              // beats of the landing row
+reg  [3:0] fo_beats[0:7];
+reg  [3:0] fl_beat = 0;              // beats of the landing row
 
 // replay: the pixel that missed, its coordinates
 reg [11:0] rp_x = 0;
@@ -249,6 +259,13 @@ function automatic [11:0] near(input [31:0] t, input [11:0] m);
 	end
 endfunction
 
+// |t| < 2^(n - 32): t's bits from n up all equal (a 32.32 step)
+function automatic step_lt(input [63:0] t, input integer n);
+	begin
+		step_lt = (t >> n) == 64'd0 || (~t >> n) == 64'd0;
+	end
+endfunction
+
 integer k;
 
 // stage 5's compare
@@ -296,11 +313,11 @@ always @(posedge clk) begin
 		reg [11:0] c, rr;
 		c  = k[0] ? s2_b : s2_a;
 		rr = k[1] ? s2_r1 : s2_r0;
-		s3_tx[k] <= c[11:3];
+		s3_tx[k] <= {1'b0, c[11:4]};
 		s3_ty[k] <= rr[11:3];
-		s3_sl[k] <= {rr[6:3], c[6:3]};
+		s3_sl[k] <= {1'b0, rr[6:3], c[6:4]};
 		s3_tg[k] <= {id, c[11:7], rr[11:7]};
-		tg_ra[k] <= {rr[6:3], c[6:3]};
+		tg_ra[k] <= {1'b0, rr[6:3], c[6:4]};
 	end
 
 	// 3 -> 4: the tags' words arrive
@@ -331,7 +348,7 @@ always @(posedge clk) begin
 		c  = cb ? s4_b : s4_a;
 		rr = rb ? s4_r1 : s4_r0;
 		sl = s4_sl[{rb, cb}];
-		bk_ra[k] <= {sl, rr[2:1], c[2:1]};
+		bk_ra[k] <= {sl[6:0], rr[2:1], c[3:1]};
 	end
 
 	// 5 -> 6: the banks' words (a pixel that missed dropped)
@@ -372,6 +389,8 @@ always @(posedge clk) begin
 		wm1 <= q_w - 12'd1; hm1 <= q_h - 12'd1;
 		su <= q_su; sv <= q_sv; base <= q_base; stride <= q_stride; lin <= q_lin; xrgb <= q_xrgb;
 		rows <= q_rows; ry0 <= q_ry0;
+		ch   <= (step_lt(q_su, 33) && step_lt(q_sv, 33)) ? 7'd64 : (step_lt(q_su, 34) && step_lt(q_sv, 34)) ? 7'd32 : 7'd16;
+		more <= 0;
 		busy <= 1;
 		m_addr  <= q_tab[31:3];
 		m_burst <= {1'b0, q_rows, 2'b00};
@@ -388,11 +407,20 @@ always @(posedge clk) begin
 	end
 	A_TWAIT: if(t_left == 7'd0) begin
 		r  <= 0;
+		ce <= px0 + {5'd0, ch};
 		as <= A_ROW;
 	end
 
 	// a row: its entry (three words, two clocks each from the address)
-	A_ROW: if(r == rows) as <= A_NEXT;
+	// the chunk's rows done: the next chunk, while a row has pixels left
+	A_ROW: if(r == rows) begin
+		if(more) begin
+			more <= 0;
+			r    <= 0;
+			ce   <= ce + {5'd0, ch};
+		end
+		else as <= A_NEXT;
+	end
 	else begin
 		te_ra <= {r[3:0], 2'd0};
 		as <= A_RD0;
@@ -409,18 +437,26 @@ always @(posedge clk) begin
 	A_RD3: begin
 		v      <= te_q;
 		r_bad  <= x >= xe || x < px0 || xe > px1;
+		r_skip <= x >= ce;
+		r_more <= xe > ce;
+		se     <= (xe < ce) ? xe : ce;
 		r_band <= ry0 + r[3:0];
 		as     <= A_CHK;
 	end
-	// a span outside the box, or empty: the next row
-	A_CHK: if(r_bad) begin
+	// a span outside the box, or empty: the next row; a row with no pixel
+	// in the chunk (before it, or done): the next row
+	A_CHK: if(r_bad || r_skip) begin
+		if(!r_bad && r_more) more <= 1;
 		r  <= r + 1'd1;
 		as <= A_ROW;
 	end
-	else as <= A_HAZ;
+	else begin
+		if(r_more) more <= 1;
+		as <= A_HAZ;
+	end
 	A_HAZ: if(!row_busy[r_band] && !front_busy && !band_busy) begin
 		run    <= 1;
-		n_left <= xe - x;
+		n_left <= se - x;
 		as     <= A_RUN;
 	end
 
@@ -431,7 +467,7 @@ always @(posedge clk) begin
 			x      <= s5_x;
 			u      <= s5_u;
 			v      <= s5_v_;
-			n_left <= xe - s5_x;
+			n_left <= se - s5_x;
 			// the first tile missing
 			if(!miss_k[0]) begin f_tx <= s5_tx[0]; f_ty <= s5_ty[0]; f_slot <= s5_sl[0]; end
 			else if(!miss_k[1]) begin f_tx <= s5_tx[1]; f_ty <= s5_ty[1]; f_slot <= s5_sl[1]; end
@@ -440,36 +476,43 @@ always @(posedge clk) begin
 			as <= A_DRAIN;
 		end
 		else if(!run && !s1_v && !s2_v && !s3_v && !s4_v && !s5_v) begin
-			// the row's last pixel past the compare
-			r  <= r + 1'd1;
-			as <= A_ROW;
+			// the segment's last pixel past the compare: the row's next
+			// pixel and its coordinates back into the table RAM
+			te_we <= 1;
+			te_wa <= {r[3:0], 2'd0};
+			te_wd <= {36'd0, xe, 4'd0, x};
+			as    <= A_WB1;
 		end
+	end
+	A_WB1: begin
+		te_we <= 1;
+		te_wa <= {r[3:0], 2'd1};
+		te_wd <= u;
+		as    <= A_WB2;
+	end
+	A_WB2: begin
+		te_we <= 1;
+		te_wa <= {r[3:0], 2'd2};
+		te_wd <= v;
+		r     <= r + 1'd1;
+		as    <= A_ROW;
 	end
 
 	// the earlier pixels' bank reads done; then the tile's first row's
-	// address, (ty * 8) * stride by shift and add
+	// address: base + tx * 64 + (ty * 8) * stride
 	A_DRAIN: if(!s6_v) begin
-		f_mp    <= 0;
-		f_base2 <= base + {18'd0, f_tx, 5'd0};
-		f_mr <= {f_ty, 3'd0};
-		f_ms <= {16'd0, stride};
-		f_mn <= 4'd12;
-		as   <= A_FMUL;
+		f_mp    <= {f_ty, 3'd0} * stride;
+		f_base2 <= base + {17'd0, f_tx, 6'd0};
+		as      <= A_FMUL;
 	end
-	A_FMUL: if(f_mn != 4'd0) begin
-		if(f_mr[0]) f_mp <= f_mp + f_ms;
-		f_mr <= f_mr >> 1;
-		f_ms <= f_ms << 1;
-		f_mn <= f_mn - 1'd1;
-	end
-	else begin : rc
+	A_FMUL: begin : rc
 		reg [11:0] hr, wr;
 		hr = h - {f_ty, 3'd0};
-		wr = w - {f_tx, 3'd0};
-		f_row  <= f_base2 + f_mp;
+		wr = w - {f_tx[7:0], 4'd0};
+		f_row  <= f_base2 + {4'd0, f_mp};
 		// rows and columns inside the texture
 		f_rows <= (hr >= 12'd8) ? 4'd8 : hr[3:0];
-		f_cols <= (wr >= 12'd8) ? 4'd8 : wr[3:0];
+		f_cols <= (wr >= 12'd16) ? 5'd16 : wr[4:0];
 		f_k    <= 0;
 		f_land <= 0;
 		fl_beat <= 0;
@@ -481,19 +524,19 @@ always @(posedge clk) begin
 		if(m_rd && !m_busy) m_rd <= 0;
 		else if(!m_rd && f_k != f_rows) begin : iss
 			reg [31:0] last;
-			last = f_row + {26'd0, f_cols, 2'b00} - 32'd1;
+			last = f_row + {25'd0, f_cols, 2'b00} - 32'd1;
 			m_addr  <= f_row[31:3];
 			m_burst <= {5'd0, last[31:3] - f_row[31:3] + 3'd1};
 			m_rd    <= 1;
 			fo_off[f_k[2:0]]   <= f_row[2];
-			fo_beats[f_k[2:0]] <= last[5:3] - f_row[5:3] + 3'd1;
+			fo_beats[f_k[2:0]] <= last[6:3] - f_row[6:3] + 4'd1;
 			f_row <= f_row + {16'd0, stride};
 			f_k   <= f_k + 1'd1;
 		end
 		if(f_land == f_rows && f_k == f_rows && !m_rd) begin
 			tg_we <= 1;
 			tg_wa <= f_slot;
-			tg_wd <= {1'b1, id, f_tx[8:4], f_ty[8:4]};
+			tg_wd <= {1'b1, id, f_tx[7:3], f_ty[8:4]};
 			as    <= A_FWAIT;
 		end
 	end
@@ -525,7 +568,7 @@ always @(posedge clk) begin
 			ld_v  <= 1;
 			ld_d  <= m_dout;
 			ld_k  <= f_land[2:0];
-			ld_c0 <= {fl_beat, 1'b0} - {3'd0, fo_off[f_land[2:0]]};
+			ld_c0 <= {fl_beat, 1'b0} - {4'd0, fo_off[f_land[2:0]]};
 			if(fl_beat + 1'd1 == fo_beats[f_land[2:0]]) begin
 				fl_beat <= 0;
 				f_land  <= f_land + 1'd1;
@@ -537,11 +580,11 @@ always @(posedge clk) begin
 	// a landed beat's texels into the banks
 	if(ld_v) begin
 		for(k = 0; k < 2; k = k + 1) begin : wtx
-			reg [3:0] c;
-			c = ld_c0 + k[3:0];
-			if(!c[3] && c < f_cols) begin
+			reg [4:0] c;
+			c = ld_c0 + k[4:0];
+			if(!c[4] && c < f_cols) begin
 				bk_we[{ld_k[0], c[0]}] <= 1;
-				bk_wa[{ld_k[0], c[0]}] <= {f_slot, ld_k[2:1], c[2:1]};
+				bk_wa[{ld_k[0], c[0]}] <= {f_slot[6:0], ld_k[2:1], c[3:1]};
 				bk_wd[{ld_k[0], c[0]}] <= k ? ld_d[63:32] : ld_d[31:0];
 			end
 		end
