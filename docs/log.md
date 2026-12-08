@@ -1,5 +1,8 @@
 # Directory Update Log
 
+## 2026-12-08
+* **Update**: [The rasterizer (P0 to P3)](rasterizer.md) section 9 (new): the 2.0 core without the sprite layer (P4: 90 RAM blocks and 14 DSP blocks freed, 420 of 553 RAM blocks), the AFFINE op and `mst_rast_aff` (P3: turned textured triangles from a row table, a 2D texel cache of 128 tiles of 16 x 8 in four parity banks, the band walked in column chunks; the bench's `turned-big`, Hypermax's large turned pictures, 19.6 -> 15.0 ms; every bench pixel against the model), the build (492 of 553 RAM blocks, seed 3 meets every clock: the qsf's seed now) and the board (every scene's CRC, `turned` 9.6 ms, `turned-big` 15.3 ms); [Compositor descriptor ABI](compositor-abi.md): core 2.0 (no sprite layer, the table's sprite words ignored, status `0x00020000`) and 2.1 (`0x00020001`, the turned triangles).
+
 ## 2026-12-07
 * **Update**: [The rasterizer prototype (P0)](rasterizer.md): the rate cap (P2): the control block's `flags` bits 15:8 (4,267 / n MB/s a port, a debt in `mst_rast_arb`), the bench's capped frames, the build (seed 1 meets timing, the qsf's seed now), the board's sweep under the 1080p page (uncapped 1 to 6 underrun lines alone and 811 to 1,075 with the ARM's `memcpy`, cap 12 none).
 * **Update**: [The rasterizer prototype (P0)](rasterizer.md): up to 256 quads a frame; section 6, the build with layer 2 (resources, the seeds' timing, what was registered on the ports, in the arbiters and in three of layer 2's files); section 7, the board's re-run on the merged core (every frame bit-exact, the same times); section 8, the files the rasterizer changes.

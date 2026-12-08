@@ -1,10 +1,10 @@
 ---
 type: Architecture
-title: The rasterizer prototype (P0)
-description: "Phase P0 of the textured-quad rasterizer in the menu core, with P2's rate cap: what it draws (axis-aligned quads, solid or textured, nearest or bilinear, tinted, blended source-over or copied) into a 960x540 page from a command list in DDR, band by band on chip, its control block, command descriptor and status (ABI 1.8-draft), its modules, ports and arbitration beside the compositor, the DSP-free arithmetic, the reference model and its exactness against MiSTerStation's software renderer, the bench, the build's resources and timing, the board measurements, and how it sits beside layer 2."
+title: The rasterizer (P0 to P3)
+description: "The textured-quad rasterizer in the menu core (P0, P2's rate cap, the 2.0 core without the sprite layer, P3's turned triangles): what it draws (axis-aligned quads, solid or textured, nearest or bilinear, tinted, blended source-over or copied) into a 960x540 page from a command list in DDR, band by band on chip, its control block, command descriptor and status (ABI 1.8-draft), its modules, ports and arbitration beside the compositor, the DSP-free arithmetic, the reference model and its exactness against MiSTerStation's software renderer, the bench, the build's resources and timing, the board measurements, and how it sits beside layer 2."
 tags: [architecture, rasterizer, gpu, compositor, mister, fpga, abi, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-07T18:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-08T13:00:00Z }
 sources:
   - { id: study, resource: "https://github.com/trois-six/misterstation/blob/raster-study/docs/research/mister-fpga-rasterizer.md", title: "MiSTerStation: a textured-quad rasterizer in the MiSTer's FPGA (the feasibility study, phase P0)" }
   - { id: sw, resource: "https://github.com/trois-six/misterstation/blob/main/src/core/renderer/software.rs", title: "MiSTerStation's software renderer (mul255, lerp_texel, bilinear, blend_k, Sampler::taps)" }
@@ -422,6 +422,104 @@ The branch was rebased on `main` after layer 2 was merged (`2e582c5`):
   fetcher's burst counters; `mst_rast_arb` sits on that acceptance
   (`a_busy` = the port's busy or the rasterizer's grant): section 6 has
   the merged builds' seeds and what was registered.
+
+# 9. Core 2.0 (P4) and turned triangles (P3), 2026-12-07
+
+The owner's decision of 2026-12-07 (MiSTerStation's study, section 10):
+the ABI may break; the sprite layer goes (P4), and the rasterizer draws
+turned triangles in the space freed (P3).
+
+## P4: no sprite layer (2.0)
+
+The compositor's sprite fetcher and layer (`mst_spr_fetch`,
+`mst_spr_layer`) and the ports' two sprite arbiters are removed; the
+table's sprite words are ignored (`compositor-abi.md`); the status says
+`0x00020000`, the rasterizer's too. The build (`7fcadf3`, seed 1):
+17,375 ALMs (41 %), **420 of 553 RAM blocks (76 %)**, 96 of 112 DSP
+blocks: 90 RAM blocks and 14 DSP blocks freed. `clk_mem` missed by
+0.362 ns at seed 1, on the sequencer's row-cache lookup (the four slots'
+tag compare and the free slot's search into the allocation), now
+registered (2.1 below); the port 1 grant into the compositor's
+acceptance came next (-0.19 ns).
+
+## P3: the AFFINE op (2.1)
+
+An AFFINE quad (op 2) is a turned textured triangle, as MiSTerStation's
+software renderer draws it with its affine stepping: its box (the
+quad's `px0`..`py1`), a **row table** at `+0x18` (32 bytes a row of
+the box: `x0 | x1 << 16` the row's pixels in page coordinates, then the
+signed 32.32 texel coordinates `u` and `v` at `x0`), and the steps per
+pixel `su` and `sv` (signed 32.32, in the QUAD's `u0`/`du` and `v0`/`dv`
+words, low then high). Pixel `x` of a row samples at `(u + (x - x0) su,
+v + (x - x0) sv)`: `GL_LINEAR` at the 24.8 coordinates `(t >> 24) - 128`
+(the taps clamped), or the texel `t >> 32` clamped; then the tint and
+the blend of a QUAD. A row with `x0 >= x1` or outside the box draws
+nothing. Its texture may be 4,095 texels wide (the texel cache's
+coordinates); the table must lie in the regions, 8-byte aligned. The
+model: `mst_raster_sample_affine`, `draw_affine`.
+
+* **`mst_rast_aff`**: for one AFFINE quad in one band, once the pixel
+  pipeline's queue is empty: the band's table rows in one burst into a
+  small RAM; the band in **column chunks** (64 pixels, 32 where a step
+  reaches 2 texels a pixel, 16 from 4: a chunk's rows span at most
+  about 128 texels, the cache's reach), each row's pixels inside the
+  chunk, its next pixel's column and coordinates written back to the
+  small RAM for the next chunk, so that the rows of a band reuse the
+  tiles the rows above them read; the coordinates stepped in 64 bits,
+  pixel after pixel of a row (the chunks change no pixel), the taps, the
+  four texels from a **2D texel cache** (128 tiles of 16 x 8 texels,
+  direct mapped by the tile's column's low 3 bits and its row's low 4,
+  the tag the quad's number and the high bits; four banks by the texels'
+  column and row parities, so that a bilinear pixel reads one texel of
+  each in a clock; four copies of the tags; cleared at each frame),
+  handed to the pixel pipeline's stage 6 (the lerps, the tint, the
+  blend, the band). A miss drops the pixels behind it, reads the tile (a
+  burst of 8 or 9 beats a row, the rows and columns past the texture
+  left out; its first row's address by a multiply) and issues the pixel
+  again; a pixel's four tiles lie in four slots. A row waits until no
+  pixel of its band row is in flight. It reads on ram2 behind fetcher 2
+  (an `mst_rast_arb` without pacing). 64 RAM blocks for the banks, 4 for
+  the tags, 2 for the table.
+* **The cache's tiles and walk** (the bench's `turned-big`: Hypermax's
+  heaviest triangles, a 640 x 480 card drawn 494 x 368 turned by -4
+  degrees, a 512 x 858 panel, a 540 x 123 logo, over a picture): with
+  8 x 8 tiles and whole rows, 19.6 ms (15,716 misses, 92 clocks each,
+  73 % of the turned triangles' clocks: the textures are larger than
+  they are drawn, so nearly every tile is read once, its rows' latency
+  and the fill's set-up paid each time); the chunks alone 18.9 ms; the
+  16 x 8 tiles (half the misses, 118 clocks each) and the multiply
+  **15.0 ms**. The wheel (`turned`): 11.9, 11.4, **9.5 ms**.
+* **The bench**: a wheel of 14 turned logos over a picture (Hypermax-like,
+  26 AFFINE quads and a picture), and random turned triangles (scales 1:8
+  to 8:1, angles, nearest and bilinear, every blend and flag, textures
+  from 1 x 1 to 2,600 wide, coordinates off the texture, odd tables) with
+  12 seeds, and `turned-big` (above): **every pixel matches the model**,
+  with every earlier scene. The wheel took 14.9 ms of the bench's clocks
+  in the first build (41 Mpx/s: its 0.52 M pixels of picture at 130, the
+  turned logos' misses the rest), 9.5 ms now.
+* **Resources and timing**: the first 2.1 build (`1e80ae5`, seed 1)
+  missed `clk_mem` by 0.890 ns (TNS -73.3 ns: the tag compare into the
+  flush, the taps' clamps, the sequencer's drawn bit, the row cache's
+  slot selection into the lerps' products); the compare and a row's span
+  checks are registered, the taps compare with the size less one, a
+  landed beat is written a clock later (`7ef4a7f`), the row cache's slot
+  words selected as they leave the RAMs (`54042bb`). With the chunks
+  and the 16 x 8 tiles (`05c9002`): 19,039 ALMs (45 %), **492 of 553 RAM
+  blocks (89 %)**, 97 of 112 DSP blocks (the tile address's multiply);
+  `54042bb` missed at seed 1 (`clk_mem` -0.025 ns, `yc_out`'s clock
+  -0.247 ns) and met at seed 3; **at seed 3 every clock is met**
+  (`clk_mem`
+  +0.270 ns, the HDMI clock +0.331 ns, `clk_sys` +1.078 ns, holds
+  +0.201 ns and up): the qsf says seed 3 (`0991e3b`).
+* **The board** (seed 3, the half page, MiSTerStation paused): every
+  scene's every frame matches the model's CRC (`turned`, `turned-big`,
+  six `turned-random` seeds, `batocera`, `bilin-1x`, `glyphs`, four
+  `random`), no underrun; `turned` 9.6 ms (12.2 with the first build's
+  8 x 8 tiles and whole rows), `turned-big` 15.3 ms, the random turned
+  triangles 29 to 58 ms (73 to 193 ms before); the axis-aligned scenes
+  unchanged (`batocera` 17.0 ms, `bilin-1x` 15.7 ms); the ARM's `memcpy`
+  while the core draws `turned` back to back not slowed (225 MB/s alone,
+  286 MB/s meanwhile).
 
 [^study]: MiSTerStation: a textured-quad rasterizer in the MiSTer's FPGA
 [^sw]: MiSTerStation's software renderer

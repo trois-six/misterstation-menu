@@ -4,7 +4,7 @@ title: Compositor descriptor ABI
 description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.7; the 2.0 core without the sprite layer), layer 2's descriptor beside it (the background's twin), the sprite block it points to (up to 64 sprites, 8 a line, with their palettes), the regions its layers must lie in, the status block the core writes back (with the memory clears' status), the two DDR ports it reads through, and the exact pixel formulas of every layer, the bilinear background's and the sprites' included."
 tags: [abi, compositor, descriptor, mister, fpga, video, yuv, bilinear, sprites, layer2, cross-fade]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-07T22:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-08T13:00:00Z }
 sources:
   - { id: rtl, resource: ../rtl/mst/mst_compositor.sv, title: "Compositor RTL (descriptor parsing, fetcher, blending)" }
   - { id: bg, resource: ../rtl/mst/mst_bg_layer.sv, title: "The background layer's pixel path, nearest or bilinear (1.5)" }
@@ -28,7 +28,10 @@ sources:
 > reader tells a 2.0 core by the status's major version: everything of
 > 1.7 and of the rasterizer (1.8-draft) is there, the sprites are not.
 > The sections on the sprite block and the sprites' formulas below
-> describe the 1.6 and 1.7 cores.
+> describe the 1.6 and 1.7 cores. **Core 2.1** (P3) adds the
+> rasterizer's turned triangles (the AFFINE op, `rasterizer.md` section
+> 9) and reports `0x00020001`; the compositor's table and layers are
+> 2.0's.
 
 The menu core composes up to five layers into the HDMI picture, after
 the scaler: a background image, layer 2 (1.7: a second picture, the
@@ -343,7 +346,7 @@ Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
 | Offset | Field | |
 |---|---|---|
 | 0x100 | magic | `0x5354534D` ("MSTS") |
-| 0x104 | version | `0x00010007` (the core's ABI version), `0x00020000` from the 2.0 core (no sprite layer) |
+| 0x104 | version | `0x00010007` (the core's ABI version), `0x00020000` from the 2.0 core (no sprite layer), `0x00020001` from 2.1 (the rasterizer's turned triangles) |
 | 0x108 | frame | frames since the core started |
 | 0x10C | applied seq | `seq` of the table in use |
 | 0x110 | state | bit 0 table in use, 1 Main shows the framebuffer, 2 `LFB_EN`, 3 last read torn, 4 guard mismatch, 5 bad magic or version, 6 `ENABLE` clear, 7 noise background, 8 UI layer outside the regions, 9 background layer outside the regions, 10 video plane outside the regions (bits 8 - 10: 1.2), 11 the DDR3 from `0x24000000` to `0x3FFFFFFF` cleared since the core's load, 12 the SDRAM add-on's first 32 MiB cleared since the core's last reset (bits 11 - 12: 1.3), 13 the sprite block outside the regions (no sprites), 14 a sprite left out (outside the regions, rows too long, palette not loaded) (bits 13 - 14: 1.6), 15 layer 2 outside the regions (1.7) |
