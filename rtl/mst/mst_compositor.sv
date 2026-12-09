@@ -23,8 +23,9 @@
 // (video and UI swap places with the VIDEO_ABOVE_UI flag: background,
 // layer 2, UI, video), each with an opacity, in HDMI pixels. The layers
 // are described by a 256-byte descriptor table in DDR at DESC_ADDR, read
-// once per frame after the vertical sync (sequence lock); the core writes a 40-byte status block at
-// DESC_ADDR + 0x100. See docs/compositor-abi.md.
+// once per frame after the vertical sync (sequence lock); the core writes a 112-byte status block at
+// DESC_ADDR + 0x100 (2.2: with the last four underrun events). See
+// docs/compositor-abi.md.
 //
 // Without a valid, enabled descriptor (or while Main does not show the
 // Linux framebuffer) the output is the official menu's: Main's
@@ -70,6 +71,9 @@ module mst_compositor #(
 	input       [1:0] clr_done,
 	input      [31:0] clr_cycles,
 
+	// 2.2: the rasterizer draws a frame (clk), for the underrun events
+	input             rast_busy,
+
 
 	// DDR (64-bit Avalon master, in words of 8 bytes)
 	output     [28:0] ddr_addr,
@@ -110,7 +114,7 @@ module mst_compositor #(
 localparam [31:0] MAGIC      = 32'h4354534D; // "MSTC"
 localparam [31:0] ST_MAGIC   = 32'h5354534D; // "MSTS"
 localparam [15:0] VER_MAJOR  = 16'd1;
-localparam [31:0] VERSION    = 32'h00020001;   // 1.2: layers outside the regions rejected; 1.3: clear status; 1.4: the cores' DDR3 for layers; 1.5: bilinear background on a second port; 1.6: sprite layer; 1.7: layer 2; 2.0: the sprite layer removed (the rasterizer draws what it showed; the table's sprite words are ignored); 2.1: the rasterizer's turned triangles (AFFINE)
+localparam [31:0] VERSION    = 32'h00020002;   // 1.2: layers outside the regions rejected; 1.3: clear status; 1.4: the cores' DDR3 for layers; 1.5: bilinear background on a second port; 1.6: sprite layer; 1.7: layer 2; 2.0: the sprite layer removed (the rasterizer draws what it showed; the table's sprite words are ignored); 2.1: the rasterizer's turned triangles (AFFINE); 2.2: the underrun events
 localparam [32:0] LAYER_MIN  = 33'h021801000;  // layers lie in 0x21801000 - 0x3FFFFFFF (1.4; 0x23FFFFFF before)
 localparam [32:0] LAYER_END  = 33'h040000000;
 localparam [28:0] DESC_W     = DESC_ADDR[31:3];
@@ -493,6 +497,27 @@ reg [63:0] wr_data;
 reg [31:0] frame_cnt = 0;
 reg [31:0] applied_seq = 0;
 reg [31:0] underruns = 0;
+
+// 2.2: underrun events. A run of lines shown before their data arrived
+// (consecutive late lines of a frame) is one event: its first line, its
+// length, the layers it needed and the ones that were late (bits 0-3: UI,
+// background, layer 2, video), the frame, the line being fetched and the
+// fetch state at its first line, whether the UI layer was magnified (a
+// half-size page) and the rasterizer drawing, and each port's longest
+// wait for data since the last line on time (clocks, saturated). The last
+// four go into the status block with their count.
+reg [31:0] ev_cnt = 0;
+reg [63:0] ev_a[0:3], ev_b[0:3];
+reg        ev_open = 0;
+reg [11:0] ev_line = 0, ev_len = 0, ev_P = 0;
+reg  [3:0] ev_miss = 0, ev_need = 0;
+reg  [4:0] ev_st = 0;
+reg [31:0] ev_frame = 0;
+reg        ev_half = 0, ev_rast = 0;
+reg        rast_seen = 0;
+reg [11:0] pend1 = 0, pend2 = 0;      // read beats requested, not arrived
+reg [15:0] wait1 = 0, wait2 = 0;      // clocks without data while some are owed (or a read waits)
+reg [15:0] max1 = 0, max2 = 0;        // the longest since the last line on time
 reg [15:0] st_bits = 0;
 reg [31:0] seq2 = 0;
 reg        seq_we = 0;
@@ -502,6 +527,7 @@ reg        fr_pend = 0;
 reg        pub0 = 0;
 reg [15:0] pub0_to = 0;
 reg  [2:0] pub_dly = 0;
+wire       pub_go = (pub_dly == 3'd1 && ld_lt_h) || (pub0 && pub0_to >= 16'd6 && (line_rdy || &pub0_to));
 
 // line state bundle (memory side, read by the pixel side after pub_t)
 reg        pub_t = 0;
@@ -549,7 +575,7 @@ reg [63:0] w0, w1;
 reg        hd_bad, hd_torn, hd_guard;   // the header's checks (k = 3, used at k = 4)
 reg [23:0] hd_bg;
 reg        need_div;
-reg  [2:0] stat_i;
+reg  [3:0] stat_i;
 
 // bounds check of the table's layers (S_CHK): layer ck_i, phase ck_ph
 reg  [2:0] ck_i;
@@ -1239,22 +1265,32 @@ always @(posedge clk) begin : ctl
 			if(!m_we) begin
 				// the checksum of the frame that just ended: at low pixel
 				// clocks it arrives after the other words are written
-				if(stat_i != 3'd4 || ck_new || &ck_to) m_we <= 1;
-				m_addr  <= STAT_W + stat_i;
+				if(stat_i != 4'd4 || ck_new || &ck_to) m_we <= 1;
+				// 2.2: the events (words 6 - 13) before their count (5)
+				m_addr  <= STAT_W + (stat_i == 4'd5 ? 4'd13 : stat_i == 4'd13 ? 4'd5 : stat_i);
 				m_burst <= 8'd1;
 				case(stat_i)
-					3'd0: m_din <= {VERSION, ST_MAGIC};
-					3'd1: m_din <= {applied_seq, frame_cnt};
-					3'd2: m_din <= {underruns, 16'd0, st_bits[15:13], clr_done[1], clr_done[0], st_bits[10:0]};
-					3'd3: m_din <= {4'd0, s_h, 4'd0, s_w, 4'd0, H_cfg, 4'd0, W_cfg};
-					default: m_din <= {clr_cycles, chk_m};
+					4'd0: m_din <= {VERSION, ST_MAGIC};
+					4'd1: m_din <= {applied_seq, frame_cnt};
+					4'd2: m_din <= {underruns, 16'd0, st_bits[15:13], clr_done[1], clr_done[0], st_bits[10:0]};
+					4'd3: m_din <= {4'd0, s_h, 4'd0, s_w, 4'd0, H_cfg, 4'd0, W_cfg};
+					4'd4: m_din <= {clr_cycles, chk_m};
+					4'd5: m_din <= ev_b[3];
+					4'd6: m_din <= ev_a[0];
+					4'd7: m_din <= ev_b[0];
+					4'd8: m_din <= ev_a[1];
+					4'd9: m_din <= ev_b[1];
+					4'd10: m_din <= ev_a[2];
+					4'd11: m_din <= ev_b[2];
+					4'd12: m_din <= ev_a[3];
+					default: m_din <= {32'd0, ev_cnt};
 				endcase
 			end
 			else if(!m_busy) begin
 				m_we <= 0;
 				stat_i <= stat_i + 1'd1;
 				pal_i  <= 0;
-				if(stat_i == 3'd4) st <= S_PAL;
+				if(stat_i == 4'd13) st <= S_PAL;
 			end
 
 		// the palette of Main's 8 bpp framebuffer, 4 KiB below it (as the
@@ -1424,13 +1460,44 @@ always @(posedge clk) begin : ctl
 	//////// readiness have settled after line_done, line 0 once ready
 	//////// after the frame's configuration was applied (or on time-out)
 	und <= 0;
+	// 2.2: each port's wait for data
+	pend1 <= pend1 + ((ddr_rd && !ddr_busy) ? {4'd0, ddr_burst} : 12'd0) - (ddr_dout_ready ? 12'd1 : 12'd0);
+	pend2 <= pend2 + ((ddr2_rd && !ddr2_busy) ? {4'd0, ddr2_burst} : 12'd0) - (ddr2_dout_ready ? 12'd1 : 12'd0);
+	if(ddr_dout_ready || !(pend1 || (ddr_rd && ddr_busy))) wait1 <= 0;
+	else if(~&wait1) wait1 <= wait1 + 1'd1;
+	if(ddr2_dout_ready || !(pend2 || (ddr2_rd && ddr2_busy))) wait2 <= 0;
+	else if(~&wait2) wait2 <= wait2 + 1'd1;
+	if(wait1 > max1) max1 <= wait1;
+	if(wait2 > max2) max2 <= wait2;
+	if(rast_busy) rast_seen <= 1;
 	if(line_done && ld_lt_h) pub_dly <= 3'd5;
 	else if(pub_dly) pub_dly <= pub_dly - 1'd1;
 	if(pub0 && ~&pub0_to) pub0_to <= pub0_to + 1'd1;
-	if((pub_dly == 3'd1 && ld_lt_h) || (pub0 && pub0_to >= 16'd6 && (line_rdy || &pub0_to))) begin
+	if(pub_go) begin
 		pub0     <= 0;
 		pub_t    <= ~pub_t;
 		und      <= started && !line_rdy;
+		if(started && !line_rdy) begin
+			// a late line: an event starts, or the open one grows
+			if(!ev_open || ev_frame != frame_cnt) begin
+				ev_line  <= Ld;
+				ev_len   <= 12'd1;
+				ev_miss  <= {!rdy_v, !rdy_bg2, !rdy_bg, !rdy_ui};
+				ev_need  <= {v_need, bg2_need, bg_need, cl_en[0] && dr_ui};
+				ev_frame <= frame_cnt;
+				ev_P     <= P;
+				ev_st    <= st;
+				ev_half  <= cl_sy[0][31:16] == 16'd0;
+				ev_rast  <= rast_seen || rast_busy;
+			end
+			else begin
+				if(~&ev_len) ev_len <= ev_len + 1'd1;
+				ev_miss <= ev_miss | {!rdy_v, !rdy_bg2, !rdy_bg, !rdy_ui};
+				ev_need <= ev_need | {v_need, bg2_need, bg_need, cl_en[0] && dr_ui};
+				ev_rast <= ev_rast || rast_seen || rast_busy;
+			end
+			ev_open <= 1;
+		end
 		b_line   <= Ld;
 		b_ok_ui  <= rdy_ui;
 		b_ok_bg  <= rdy_bg;
@@ -1459,6 +1526,18 @@ always @(posedge clk) begin : ctl
 		b_pv     <= {m_v[d_cb], m_v[d_ca], m_u[d_cb], m_u[d_ca], m_y[d_yb], m_y[d_ya]};
 		b_fy     <= da_vy[15:8];
 		b_cfy    <= da_vc[15:8];
+	end
+
+	//////// 2.2: an event ends at the next line on time or the next
+	//////// frame's first line (a late one opens another)
+	if(ev_open && (st == S_APPLY || (pub_go && (line_rdy || ev_frame != frame_cnt)))) begin
+		ev_a[ev_cnt[1:0]] <= {ev_frame, ev_need, ev_miss, ev_len, ev_line};
+		ev_b[ev_cnt[1:0]] <= {13'd0, ev_rast, ev_half, ev_st, ev_P, max2, max1};
+		ev_cnt  <= ev_cnt + 1'd1;
+		ev_open <= pub_go && started && !line_rdy;   // (a late line of the next frame)
+	end
+	if((pub_go && line_rdy) || st == S_APPLY) begin
+		max1 <= 0; max2 <= 0; rast_seen <= 0;
 	end
 
 	//////// FIFO and slot counters

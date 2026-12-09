@@ -1,5 +1,8 @@
 # Directory Update Log
 
+## 2026-12-09
+* **Update**: [Compositor descriptor ABI](compositor-abi.md) core 2.2 (`0x00020002`): the status block's underrun events (112 bytes): their count at 0x128 and the last four at 0x130, each a run of late lines (first line, length, the layers shown and late, the frame, the line fetched and the fetch state, both ports' longest wait for data, the half page, the rasterizer drawing); [Compositor menu core design](design.md): the status writes and the events in the frame's steps.
+
 ## 2026-12-08
 * **Update**: [The rasterizer (P0 to P3)](rasterizer.md) section 9 (new): the 2.0 core without the sprite layer (P4: 90 RAM blocks and 14 DSP blocks freed, 420 of 553 RAM blocks), the AFFINE op and `mst_rast_aff` (P3: turned textured triangles from a row table, a 2D texel cache of 128 tiles of 16 x 8 in four parity banks, the band walked in column chunks; the bench's `turned-big`, Hypermax's large turned pictures, 19.6 -> 15.0 ms; every bench pixel against the model), the build (492 of 553 RAM blocks, seed 3 meets every clock: the qsf's seed now) and the board (every scene's CRC, `turned` 9.6 ms, `turned-big` 15.3 ms); [Compositor descriptor ABI](compositor-abi.md): core 2.0 (no sprite layer, the table's sprite words ignored, status `0x00020000`) and 2.1 (`0x00020001`, the turned triangles).
 

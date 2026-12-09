@@ -74,7 +74,7 @@ localparam [31:0] RC_ADDR   = DESC_ADDR + 32'h400;
 localparam [31:0] RS_ADDR   = DESC_ADDR + 32'h180;
 localparam [31:0] RC_MAGIC  = 32'h5254534D;   // "MSTR"
 localparam [31:0] RS_MAGIC  = 32'h5352534D;   // "MSRS"
-localparam [31:0] VERSION   = 32'h00020001;   // the core's, 2.1 (2.0: 1.8-draft without the sprite layer; 2.1: AFFINE)
+localparam [31:0] VERSION   = 32'h00020002;   // the core's, 2.2 (2.0: 1.8-draft without the sprite layer; 2.1: AFFINE; 2.2: the compositor's underrun events)
 localparam [32:0] REG_MIN   = 33'h021801000;
 localparam [32:0] REG_END   = 33'h040000000;
 

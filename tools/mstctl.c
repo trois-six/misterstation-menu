@@ -114,6 +114,20 @@ static void status(void)
 		printf("sprites: block %s, %s\n", state & MST_ST_REJ_SPRLIST ? "outside the regions" : "ok",
 		       state & MST_ST_REJ_SPRITE ? "some left out" : "none left out");
 	}
+	/* 2.2: the last underrun events */
+	uint32_t ver = rd32(s + MST_S_VERSION);
+	if (ver >> 16 == 2 && (ver & 0xFFFF) >= 2) {
+		uint32_t n = rd32(s + MST_S_EV_COUNT);
+		printf("underrun events: %u\n", n);
+		for (uint32_t k = n > MST_EV_SLOTS ? n - MST_EV_SLOTS : 0; k < n; k++) {
+			volatile uint8_t *e = s + MST_S_EVENTS + (k % MST_EV_SLOTS) * MST_EV_BYTES;
+			uint32_t w0 = rd32(e), w2 = rd32(e + 8), w3 = rd32(e + 12);
+			printf("  %u: frame %u line %u, %u lines, late %x of %x, waits %u / %u clocks, fetching %u (state %u)%s%s\n",
+			       k, rd32(e + 4), MST_EV_LINE(w0), MST_EV_LINES(w0), MST_EV_LATE(w0), MST_EV_NEED(w0),
+			       MST_EV_WAIT1(w2), MST_EV_WAIT2(w2), MST_EV_FETCH(w3), MST_EV_STATE(w3),
+			       w3 & MST_EV_HALF ? ", half" : "", w3 & MST_EV_RAST ? ", rasterizer" : "");
+		}
+	}
 }
 
 /* raw table word i, little-endian */

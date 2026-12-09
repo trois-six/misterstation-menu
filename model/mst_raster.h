@@ -41,7 +41,7 @@ extern "C" {
 
 #define MST_RC_MAGIC       0x5254534Du   /* "MSTR", at MST_RC_MAGIC_OFF */
 #define MST_RS_MAGIC       0x5352534Du   /* "MSRS" */
-#define MST_R_VERSION      0x00020001u   /* the core's, 2.0 (1.8-draft before the sprite layer went: the P0 - P2 prototype) */
+#define MST_R_VERSION      0x00020002u   /* the core's, 2.2 (2.0: 1.8-draft before the sprite layer went, the P0 - P2 prototype; 2.1: AFFINE; 2.2: the compositor's underrun events) */
 
 /* control block */
 #define MST_RC_SEQ         0x00   /* a value other than the status's seq starts a frame */

@@ -4,7 +4,7 @@ title: Compositor menu core design
 description: "How the MiSTerStation menu core composes Main's framebuffer, a YUV video and a background into the HDMI picture after the Template's scaler, the change to the Template's sys, clocks, DDR bandwidth and memory budgets, the memory clears at the core's load, how it is verified and built, what the first design taught on the board, the second design's board test, the fixes of the 2026-11-16 review and the fast clear still to test on the board, stage B's second port and bilinear background (ABI 1.5), stage C's sprite layer (ABI 1.6), the second picture layer (ABI 1.7), and the answers to the FPGA study's open questions."
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano, sprites]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-07T11:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-09T20:00:00Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
   - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
@@ -165,14 +165,19 @@ at any mode up to the line memories' limits.
 4. It resets the vertical DDAs and slots, writes the status block (five
    single-beat writes; the checksum word waits for the checksum of the
    frame that just ended, which arrives after the other words at SD
-   pixel clocks), reads the palette of an 8 bpp framebuffer (two 64-beat
+   pixel clocks; 2.2: nine more, the last four underrun events and their
+   count), reads the palette of an 8 bpp framebuffer (two 64-beat
    bursts at `LFB_BASE - 4096`, as `sys_top` does for `ascal`) and
    starts fetching; the bundle of line 0 is sent
    once line 0 is ready (or after 490 us). All this happens in the
    vertical blank: at 1080p 41 lines (600 us) separate the vertical sync
    from the first active line.
 5. On each line event it advances the display's vertical DDAs and sends
-   the next line's bundle (readiness counted as an underrun if missing).
+   the next line's bundle (readiness counted as an underrun if missing;
+   2.2: consecutive late lines make an underrun event, with the layers
+   they show and the late ones, the line fetched, the fetch state, both
+   ports' longest wait for data and whether the rasterizer drew, see
+   the ABI's status block).
 
 ## Line fetching
 

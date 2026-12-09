@@ -627,6 +627,47 @@ static int check_late(Bench &b, const char *name, const mst_lfb &lfb, uint32_t h
 	return late[1];
 }
 
+// 2.2: the underrun events since the counts eu0 and ec0, after a port
+// refusing commands for 7,000 clocks at a time: the last four (at most)
+// are runs of late lines of the layers they show, inside the frame, one
+// port's wait as long as a stall, `rast` as the bench drove it; with no
+// event overwritten (`exact`), their lines are the counter's and one of
+// them is a late video line
+static void check_events(Bench &b, const char *name, uint32_t eu0, uint32_t ec0, bool rast, bool exact)
+{
+	(void)b;
+	uint32_t st = MST_STAT_ADDR;
+	uint32_t lines = mem.rd32(st + MST_S_UNDERRUNS) - eu0, n = mem.rd32(st + MST_S_EV_COUNT) - ec0;
+	int bad = 0;
+	bool video = false;
+	uint32_t sum = 0, wait_max = 0, first = n > MST_EV_SLOTS ? n - MST_EV_SLOTS : 0;
+	if (!n || !lines) { printf("[%s] no event (%u lines)\n", name, lines); bad++; }
+	if (exact && n > MST_EV_SLOTS) { printf("[%s] %u events, more than the slots\n", name, n); bad++; }
+	for (uint32_t k = first; k < n; k++) {
+		uint32_t e = st + MST_S_EVENTS + ((ec0 + k) % MST_EV_SLOTS) * MST_EV_BYTES;
+		uint32_t w0 = mem.rd32(e), fr = mem.rd32(e + 4), w2 = mem.rd32(e + 8), w3 = mem.rd32(e + 12);
+		printf("[%s] event %u: frame %u line %u, %u lines, late %x of %x, waits %u / %u clocks, fetching %u (state %u)%s%s\n",
+		       name, ec0 + k, fr, MST_EV_LINE(w0), MST_EV_LINES(w0), MST_EV_LATE(w0), MST_EV_NEED(w0),
+		       MST_EV_WAIT1(w2), MST_EV_WAIT2(w2), MST_EV_FETCH(w3), MST_EV_STATE(w3),
+		       w3 & MST_EV_HALF ? ", half" : "", w3 & MST_EV_RAST ? ", rasterizer" : "");
+		sum += MST_EV_LINES(w0);
+		if (MST_EV_WAIT1(w2) > wait_max) wait_max = MST_EV_WAIT1(w2);
+		if (MST_EV_LATE(w0) & MST_EV_VIDEO) video = true;
+		if (!MST_EV_LINES(w0) || MST_EV_LINE(w0) + MST_EV_LINES(w0) > 1080 || !MST_EV_LATE(w0) ||
+		    (MST_EV_LATE(w0) & ~MST_EV_NEED(w0)) || !(w3 & MST_EV_RAST) != !rast || fr == 0 ||
+		    fr > mem.rd32(st + MST_S_FRAME))
+			bad++;
+	}
+	if (wait_max < 3000) { printf("[%s] longest wait %u clocks\n", name, wait_max); bad++; }
+	if (exact ? sum != lines || !video : sum > lines) {
+		printf("[%s] %u lines in the events, %u counted%s\n", name, sum, lines, video ? "" : ", no late video line");
+		bad++;
+	}
+	printf("[%s] %s: %u events, %u lines in the last %u (counter %u)\n", name, bad ? "FAIL" : "ok", n, sum,
+	       n - first, lines);
+	total_fail += bad ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
@@ -1251,9 +1292,23 @@ int main(int argc, char **argv)
 		v.cstep_y = v.step_y / 2; v.coffs_y = v.offs_y / 2 - 16384;
 		write_desc(d);
 		b.stall_every = 60000; b.stall_len = 7000;
+		b.dut->rast_busy = 1;
+		uint32_t eu0 = mem.rd32(MST_STAT_ADDR + MST_S_UNDERRUNS), ec0 = mem.rd32(MST_STAT_ADDR + MST_S_EV_COUNT);
 		b.frames(2);
 		check_late(b, "late video lines", lfb, hw, hh, &prev);
 		b.stall_every = b.stall_len = 0;
+		b.dut->rast_busy = 0;
+		check_events(b, "late video lines: events", eu0, ec0, true, false);
+
+		// 18b (2.2). One such stall a frame, the rasterizer idle: an
+		//     event or two of late lines, the counter's lines
+		b.stall_every = 2000000; b.stall_len = 7000;
+		b.frames(1);
+		eu0 = mem.rd32(MST_STAT_ADDR + MST_S_UNDERRUNS); ec0 = mem.rd32(MST_STAT_ADDR + MST_S_EV_COUNT);
+		b.frames(2);
+		b.stall_every = b.stall_len = 0;
+		b.frames(1);
+		check_events(b, "one stall a frame: events", eu0, ec0, false, true);
 
 		// 19. a table with ENABLE cleared (what MiSTerStation writes when a
 		//     game starts and when it quits): the official menu's picture,

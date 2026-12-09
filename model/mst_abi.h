@@ -4,7 +4,8 @@
  *
  * The descriptor table is 256 bytes at physical address MST_DESC_ADDR,
  * little-endian 32-bit fields. The core reads it once per frame during its
- * vertical blank and writes a 40-byte status block at MST_STAT_ADDR. From
+ * vertical blank and writes a status block at MST_STAT_ADDR (40 bytes, 112
+ * from the 2.2 core: the underrun events). From
  * 1.6 the table may point to a sprite block (sprite descriptors and their
  * palettes), read in the same vertical blank; from 1.7 a second picture
  * layer's descriptor at MST_L2_ADDR, valid with MST_FLAG_LAYER2. See
@@ -21,7 +22,7 @@
 #define MST_DESC_ADDR      0x21800000u
 #define MST_DESC_SIZE      256u
 #define MST_STAT_ADDR      (MST_DESC_ADDR + 0x100u)
-#define MST_STAT_SIZE      40u
+#define MST_STAT_SIZE      112u   /* 40 before the 2.2 core (MST_S_EV_COUNT, MST_S_EVENTS) */
 
 /* Free DDR the core never touches, for MiSTerStation's buffers. */
 #define MST_BUF0_ADDR      (MST_DESC_ADDR + 0x1000u)   /* to 0x21FFFFFF */
@@ -45,7 +46,7 @@
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
 #define MST_VERSION        0x00010007u   /* the table's: major 1, minor 7 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3, 1.5: bilinear background, read through a second port, 1.6: sprite layer, 1.7: layer 2); a core takes any 1.x table */
-#define MST_CORE_VERSION   0x00020001u   /* the core's (status words 0x104 and the rasterizer's): 2.0, 1.8's features without 1.6's sprite layer (the table's sprite words ignored); 2.1, the rasterizer's turned triangles (AFFINE) */
+#define MST_CORE_VERSION   0x00020002u   /* the core's (status words 0x104 and the rasterizer's): 2.0, 1.8's features without 1.6's sprite layer (the table's sprite words ignored); 2.1, the rasterizer's turned triangles (AFFINE); 2.2, the underrun events in the status block */
 
 /* header */
 #define MST_OFF_MAGIC      0x000
@@ -160,6 +161,28 @@ enum mst_spr_fmt {
 #define MST_S_LFB_SIZE     0x1C   /* Main's framebuffer width | height << 16 */
 #define MST_S_CHECKSUM     0x20   /* CRC-32 of the last composed frame (mst_frame_checksum) */
 #define MST_S_CLEAR_CYCLES 0x24   /* 1.3: the DDR3 clear's length in 133.33 MHz clocks (counting until done) */
+#define MST_S_EV_COUNT     0x28   /* 2.2: underrun events since the core started (written after the events) */
+#define MST_S_EVENTS       0x30   /* 2.2: the last MST_EV_SLOTS events, event n at slot n % MST_EV_SLOTS */
+
+/* 2.2: an underrun event, a run of consecutive late lines of one frame:
+ * two 64-bit words, the first ending at +8 */
+#define MST_EV_SLOTS       4u
+#define MST_EV_BYTES       16u
+#define MST_EV_LINE(w0)    ((w0) & 0xFFFu)           /* its first line */
+#define MST_EV_LINES(w0)   ((w0) >> 12 & 0xFFFu)     /* its length in lines (saturated) */
+#define MST_EV_LATE(w0)    ((w0) >> 24 & 0xFu)       /* the layers late on one of its lines (MST_EV_UI ...) */
+#define MST_EV_NEED(w0)    ((w0) >> 28 & 0xFu)       /* the layers one of its lines shows */
+/* w1 (+0x04): the frame (MST_S_FRAME) of its first line */
+#define MST_EV_WAIT1(w2)   ((w2) & 0xFFFFu)          /* the core's port: the longest wait for read data, clocks */
+#define MST_EV_WAIT2(w2)   ((w2) >> 16)              /* the second port's, likewise (since the last line on time) */
+#define MST_EV_FETCH(w3)   ((w3) & 0xFFFu)           /* the line being fetched at its first line */
+#define MST_EV_STATE(w3)   ((w3) >> 12 & 0x1Fu)      /* the fetch state machine's state then */
+#define MST_EV_HALF        (1u << 17)                /* w3: the UI layer magnified (a half-size page) */
+#define MST_EV_RAST        (1u << 18)                /* w3: the rasterizer drew since the last line on time */
+#define MST_EV_UI          (1u << 0)
+#define MST_EV_BG          (1u << 1)
+#define MST_EV_LAYER2      (1u << 2)
+#define MST_EV_VIDEO       (1u << 3)
 
 #define MST_ST_DESC_ACTIVE (1u << 0)
 #define MST_ST_FB_SHOWN    (1u << 1)

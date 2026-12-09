@@ -768,12 +768,14 @@ static void test_clear(void)
 	      "table and tools below the clear");
 	CHECK(MST_LAYER_END == MST_CLEAR_ADDR + MST_CLEAR_SIZE, "1.4: layers up to the clear's end");
 	CHECK(MST_S_CLEAR_CYCLES + 4 <= MST_STAT_SIZE, "the clear's length inside the status block");
+	CHECK(MST_S_EVENTS + MST_EV_SLOTS * MST_EV_BYTES <= MST_STAT_SIZE && MST_STAT_ADDR + MST_STAT_SIZE <= MST_DESC_ADDR + 0x180u,
+	      "2.2: the underrun events inside the status block, before the rasterizer's");
 	CHECK(!((MST_ST_DDR_CLEARED | MST_ST_SDR_CLEARED) & (MST_ST_REJ_VIDEO * 2 - 1)) &&
 	      MST_ST_DDR_CLEARED != MST_ST_SDR_CLEARED, "clear bits above the 1.2 bits");
 	CHECK(!((MST_ST_REJ_SPRLIST | MST_ST_REJ_SPRITE) & (MST_ST_SDR_CLEARED * 2 - 1)) &&
 	      MST_ST_REJ_SPRLIST != MST_ST_REJ_SPRITE, "1.6: sprite bits above the clear bits");
 	CHECK(MST_ST_REJ_LAYER2 == (MST_ST_REJ_SPRITE << 1), "1.7: the layer 2 bit after the sprite bits");
-	CHECK(MST_VERSION == 0x00010007u && MST_CORE_VERSION == 0x00020001u, "table 1.7, core 2.1");
+	CHECK(MST_VERSION == 0x00010007u && MST_CORE_VERSION == 0x00020002u, "table 1.7, core 2.2");
 	CHECK(MST_L2_ADDR >= MST_STAT_ADDR + MST_STAT_SIZE && MST_L2_ADDR + MST_L2_SIZE <= MST_BUF0_ADDR, "1.7: layer 2 in the table's page, after the status");
 }
 

@@ -282,6 +282,8 @@ mst_port_reg port2
 	.ddr_be(q2_be_unused), .ddr_busy(DDRAM2_BUSY), .ddr_dout(DDRAM2_DOUT), .ddr_dout_ready(DDRAM2_DOUT_READY)
 );
 
+wire r_active;
+
 mst_raster raster
 (
 	.clk(clk_mem), .reset(rst_v[1]), .clr_done(ddr_clr_done),
@@ -289,7 +291,7 @@ mst_raster raster
 	.m1_busy(r1_busy), .m1_dout(x1_dout), .m1_dout_ready(r1_dout_ready),
 	.m2_addr(r2_addr), .m2_burst(r2_burst), .m2_rd(r2_rd),
 	.m2_busy(r2_busy), .m2_dout(x2_dout), .m2_dout_ready(r2_dout_ready),
-	.active(), .pace(r_pace)
+	.active(r_active), .pace(r_pace)
 );
 
 ////////////////////////////  MT32pi  //////////////////////////////////
@@ -511,6 +513,7 @@ mst_compositor compositor
 	.fb_shown(FB),
 	.clr_done({sclr_v[1], ddr_clr_done}),
 	.clr_cycles(ddr_clr_cycles),
+	.rast_busy(r_active),
 
 	.ddr_addr(cmp_addr),
 	.ddr_burst(cmp_burst),

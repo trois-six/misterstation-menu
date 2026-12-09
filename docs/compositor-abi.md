@@ -1,10 +1,10 @@
 ---
 type: Reference
 title: Compositor descriptor ABI
-description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.7; the 2.0 core without the sprite layer), layer 2's descriptor beside it (the background's twin), the sprite block it points to (up to 64 sprites, 8 a line, with their palettes), the regions its layers must lie in, the status block the core writes back (with the memory clears' status), the two DDR ports it reads through, and the exact pixel formulas of every layer, the bilinear background's and the sprites' included."
+description: "The descriptor table MiSTerStation writes in DDR to drive the menu core's compositor (version 1.7; the 2.0 core without the sprite layer), layer 2's descriptor beside it (the background's twin), the sprite block it points to (up to 64 sprites, 8 a line, with their palettes), the regions its layers must lie in, the status block the core writes back (with the memory clears' status and, from the 2.2 core, the last underrun events), the two DDR ports it reads through, and the exact pixel formulas of every layer, the bilinear background's and the sprites' included."
 tags: [abi, compositor, descriptor, mister, fpga, video, yuv, bilinear, sprites, layer2, cross-fade]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-08T13:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-09T18:00:00Z }
 sources:
   - { id: rtl, resource: ../rtl/mst/mst_compositor.sv, title: "Compositor RTL (descriptor parsing, fetcher, blending)" }
   - { id: bg, resource: ../rtl/mst/mst_bg_layer.sv, title: "The background layer's pixel path, nearest or bilinear (1.5)" }
@@ -17,7 +17,7 @@ sources:
   - { id: main, resource: "https://github.com/MiSTer-devel/Main_MiSTer/blob/7912f7693a2328ef5b53ac83be74d5c99b932a47/video.cpp", title: "Main_MiSTer video.cpp (FB_ADDR, video_fb_enable, fb_cmd)" }
 ---
 
-# Compositor descriptor ABI (version 1.7, core 2.0)
+# Compositor descriptor ABI (version 1.7, core 2.2)
 
 > **Core 2.0** (the rasterizer's phase P4, 2026-12-07): the sprite layer
 > (1.6) is removed, the rasterizer (`rasterizer.md`) drawing what it
@@ -39,8 +39,8 @@ background's twin right over it), a video (planar YUV 4:2:0), sprites
 (1.6) and the UI (by default Main's Linux framebuffer). MiSTerStation
 describes them in a 256-byte table in DDR, which the core reads once per
 frame, after the HDMI vertical sync, with the sprite block the table
-points to; after each read the core writes a 40-byte status
-block[^rtl]. The constants are in
+points to; after each read the core writes a status block (40 bytes,
+112 from the 2.2 core)[^rtl]. The constants are in
 `model/mst_abi.h`[^abi-h]; the formulas below are the reference model's
 (`model/mst_ref.c`), which the RTL matches bit for bit[^model].
 
@@ -49,7 +49,7 @@ block[^rtl]. The constants are in
 | What | Physical address | Size |
 |---|---|---|
 | Descriptor table | `0x21800000` | 256 bytes |
-| Status block (written by the core) | `0x21800100` | 40 bytes |
+| Status block (written by the core) | `0x21800100` | 40 bytes (2.2: 112) |
 | Layer 2's descriptor (1.7, with the header's flag bit 2) | `0x21800200` | 64 bytes |
 | Free for MiSTerStation's buffers | `0x21801000` - `0x21FFFFFF` | 8 MiB - 4 KiB |
 | Free for MiSTerStation's buffers | `0x237BB000` - `0x23FFFFFF` | 8.27 MiB |
@@ -341,12 +341,12 @@ Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
 
 (`c_ry = c_gy = c_by = y`, `c_ru = c_bv = 0`.)
 
-## Status block (0x100, written by the core, 40 bytes)
+## Status block (0x100, written by the core, 40 bytes; 2.2: 112)
 
 | Offset | Field | |
 |---|---|---|
 | 0x100 | magic | `0x5354534D` ("MSTS") |
-| 0x104 | version | `0x00010007` (the core's ABI version), `0x00020000` from the 2.0 core (no sprite layer), `0x00020001` from 2.1 (the rasterizer's turned triangles) |
+| 0x104 | version | `0x00010007` (the core's ABI version), `0x00020000` from the 2.0 core (no sprite layer), `0x00020001` from 2.1 (the rasterizer's turned triangles), `0x00020002` from 2.2 (the underrun events) |
 | 0x108 | frame | frames since the core started |
 | 0x10C | applied seq | `seq` of the table in use |
 | 0x110 | state | bit 0 table in use, 1 Main shows the framebuffer, 2 `LFB_EN`, 3 last read torn, 4 guard mismatch, 5 bad magic or version, 6 `ENABLE` clear, 7 noise background, 8 UI layer outside the regions, 9 background layer outside the regions, 10 video plane outside the regions (bits 8 - 10: 1.2), 11 the DDR3 from `0x24000000` to `0x3FFFFFFF` cleared since the core's load, 12 the SDRAM add-on's first 32 MiB cleared since the core's last reset (bits 11 - 12: 1.3), 13 the sprite block outside the regions (no sprites), 14 a sprite left out (outside the regions, rows too long, palette not loaded) (bits 13 - 14: 1.6), 15 layer 2 outside the regions (1.7) |
@@ -355,6 +355,36 @@ Signed Q13 coefficients (8192 = 1.0). Presets in `mst_ref.c`:
 | 0x11C | Main's framebuffer size | `width \| height << 16` |
 | 0x120 | checksum | of the last composed frame (before the OSD): the CRC-32 of zlib / IEEE 802.3 (reflected, polynomial `0xEDB88320`, initial value and result inverted) of its active pixels in raster order as the bytes R, G, B, i.e. zlib's `crc32(0, frame, W * H * 3)` of the frame as packed RGB24 (`mst_frame_checksum`) |
 | 0x124 | clear length | 1.3: the DDR3 clear's length in 133.33 MHz clocks, from its first write; it counts while the clear runs and stays once bit 11 is set (about 73.4 M, 0.55 s, with a free port) |
+| 0x128 | event count | 2.2: underrun events since the core started (see below); written after the events |
+| 0x12C | reserved | zero |
+| 0x130 | events | 2.2: the last four underrun events, 16 bytes each, event `n` at `0x130 + 16 * (n % 4)` |
+
+**Underrun events (2.2).** An event is a run of consecutive late lines
+of one frame (the lines the counter at 0x114 counts): it ends at the
+next line on time or at the frame's end. Each one, in four words:
+
+| Offset | Bits | Field |
+|---|---|---|
+| +0x0 | 0 - 11 | its first line |
+| | 12 - 23 | its length in lines (saturated at 4095) |
+| | 24 - 27 | the layers late on one of its lines: bit 0 the UI, 1 the background, 2 layer 2, 3 the video |
+| | 28 - 31 | the layers one of its lines shows, likewise |
+| +0x4 | | the frame (as at 0x108) of its first line |
+| +0x8 | 0 - 15 | the core's port: the longest wait for read data since the last line on time, in 133.33 MHz clocks (saturated): clocks with read data owed (or a read command waiting) and none arriving |
+| | 16 - 31 | the second port's, likewise |
+| +0xC | 0 - 11 | the line being fetched at its first line |
+| | 12 - 16 | the fetch state machine's state then (`st` of `mst_compositor.sv`) |
+| | 17 | the UI layer magnified (a half-size page) |
+| | 18 | the rasterizer drew since the last line on time |
+
+The core writes the events and then their count once per frame, with the
+rest of the block: an event is there by the status of the frame after
+its last line. A reader that reads the count, then the events since the
+count it read last, misses none while there are at most four between
+two reads; the frame word tells an event overwritten meanwhile. The
+core cannot see the HPS's own accesses (MiSTerStation's uploads): the
+ports' waits show how long the memory kept the scanout's data back,
+whoever held it.
 
 The block is written once per frame, after the table is read, a few
 microseconds after the HDMI vertical sync; the checksum is always the
@@ -388,7 +418,9 @@ shown as by 1.6; state bit 15. The table's layout
 is unchanged, and the core accepts any table of major version 1. The 2.0
 core (status version `0x00020000`) removes the sprite layer: the
 sprite block's words are ignored, and a table of 1.6 or 1.7 is shown as
-by 1.7 without its sprites.
+by 1.7 without its sprites. 2.2 changes only the status block: the
+underrun events from 0x128 (zero before), for a diagnosis of the
+scanout's late lines.
 
 ## Pixel formulas
 
