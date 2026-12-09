@@ -1,10 +1,10 @@
 ---
 type: Architecture
-title: The rasterizer (P0 to P3)
-description: "The textured-quad rasterizer in the menu core (P0, P2's rate cap, the 2.0 core without the sprite layer, P3's turned triangles): what it draws (axis-aligned quads, solid or textured, nearest or bilinear, tinted, blended source-over or copied) into a 960x540 page from a command list in DDR, band by band on chip, its control block, command descriptor and status (ABI 1.8-draft), its modules, ports and arbitration beside the compositor, the DSP-free arithmetic, the reference model and its exactness against MiSTerStation's software renderer, the bench, the build's resources and timing, the board measurements, and how it sits beside layer 2."
+title: The rasterizer (P0 to P3, core 2.2)
+description: "The textured-quad rasterizer in the menu core (P0, P2's rate cap, the 2.0 core without the sprite layer, P3's turned triangles): what it draws (axis-aligned quads, solid or textured, nearest or bilinear, tinted, blended source-over or copied) into a 960x540 page from a command list in DDR, band by band on chip, its control block, command descriptor and status (ABI 1.8-draft), its modules, ports and arbitration beside the compositor, the DSP-free arithmetic, the reference model and its exactness against MiSTerStation's software renderer, the bench, the build's resources and timing, the board measurements, how it sits beside layer 2, and the 2.2 core's underrun events and the rasterizer's hold while the scanout is short of lines."
 tags: [architecture, rasterizer, gpu, compositor, mister, fpga, abi, bandwidth, de10-nano]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-12-08T13:00:00Z }
+generated: { by: claude-code/claude-opus-5-5, at: 2026-12-09T22:00:00Z }
 sources:
   - { id: study, resource: "https://github.com/trois-six/misterstation/blob/raster-study/docs/research/mister-fpga-rasterizer.md", title: "MiSTerStation: a textured-quad rasterizer in the MiSTer's FPGA (the feasibility study, phase P0)" }
   - { id: sw, resource: "https://github.com/trois-six/misterstation/blob/main/src/core/renderer/software.rs", title: "MiSTerStation's software renderer (mul255, lerp_texel, bilinear, blend_k, Sampler::taps)" }
@@ -154,7 +154,7 @@ rasterizer made the scanout underrun by a few lines (section 7).
 | `mst_raster` | control (polling, the control block, the list into a 256 x 8-word list RAM, the quads' checks, the status), the sequencer (bands of 16 rows; per band, the quads that touch it; per quad, the first row's `v` by a 12-clock multiplier, then each pixel row's texel rows, their slots in the row cache and their fetches; a job per pixel row), the band buffer (two copies of 1,024 x 16 pixels, even and odd pixels in separate RAMs), the write-out (a band's copy read a word a clock into bursts of up to 64 beats on `ram1`, the clear colour written behind, the CRC-32 of its words) |
 | `mst_rast_pix` | the pixel pipeline, a pixel a clock, 14 stages: the column stepped, the taps clamped, the row cache's four slots (each even and odd banks of 1,024 x 32 bits, so the four texels of a bilinear pixel come in one clock), the lerps, the tint, the blend, the band's read-modify-write |
 | `mst_rast_fetch` | a texture row fetcher: a row into its slot in bursts of up to 64 beats, at most 4 bursts in flight; one on each port, `ram2` first |
-| `mst_rast_arb` | a port shared by its existing masters (A) and the rasterizer (B): B only when A presents nothing, outside A's write bursts, paced to the core's 853 MB/s cap and to the frame's rate cap (`flags` 15:8: B's beats a debt paid back 4 / n a clock); read data routed in order |
+| `mst_rast_arb` | a port shared by its existing masters (A) and the rasterizer (B): B only when A presents nothing, outside A's write bursts, paced to the core's 853 MB/s cap and to the frame's rate cap (`flags` 15:8: B's beats a debt paid back 4 / n a clock), and (2.2) not while the port's scanout is short of lines (`b_stop`); read data routed in order |
 
 ## Ports
 
@@ -163,7 +163,13 @@ existing arbiters: on `ram1` after `mst_ddr_arb` (the compositor and the
 DDR3 clear), on `ram2` after `mst_ram2_arb` (ALSA and the background, the
 sprites). The existing masters see their own read beats only, exactly as
 without the rasterizer, and keep priority: the compositor waits for one of
-the rasterizer's commands at most (a 64-beat burst). The rasterizer reads
+the rasterizer's commands at most (a 64-beat burst). From the 2.2 core
+the rasterizer gets no new command on a port while that port's scanout
+is short of lines (`b_stop`: the compositor's fetcher, for `ram1`, or
+the background's or layer 2's, for `ram2`, less than 2 output lines
+ahead of the display with lines left to fetch): those waits, each
+behind one of the rasterizer's bursts, made a fetcher fall behind and a
+line come late (section 10). The rasterizer reads
 textures on both ports (a row per fetcher, `ram2` first) and writes the
 page on `ram1`. Without a frame to draw it reads its control block every
 123 us and nothing else.
@@ -520,6 +526,45 @@ model: `mst_raster_sample_affine`, `draw_affine`.
   unchanged (`batocera` 17.0 ms, `bilin-1x` 15.7 ms); the ARM's `memcpy`
   while the core draws `turned` back to back not slowed (225 MB/s alone,
   286 MB/s meanwhile).
+
+# 10. Core 2.2: the underrun events and the scanout's hold, 2026-12-09
+
+* **The events** (the ABI's status block from 0x128): each run of late
+  lines with the layers it showed and the late ones, the line being
+  fetched, the fetch state, each port's longest wait for data, the half
+  page and the rasterizer's activity (`rast_busy`, `mst_raster`'s
+  `active`); the last four with their count. The 2.2 build without the
+  hold met every clock at seed 3 (`clk_mem` +0.037 ns): 19,368 ALMs,
+  492 RAM blocks, 97 DSP blocks.
+* **What they showed** on the board (MiSTerStation's overlapped frames
+  and main's binary, 8 themes): every underrun of the half-size page
+  alike, in both binaries: one or two lines (2 to 14 on art-book-next),
+  the video or the UI late, the rasterizer drawing, the compositor's
+  fetcher one line ahead of the display instead of three, the port
+  waiting at most 1 to 6 us for its data, no write of the CPU's around:
+  the compositor's commands, each behind one of the rasterizer's
+  bursts (section 3's "Ports"), the fetcher falling behind.
+* **The hold** (`b_stop`): each port's fetchers report when they are
+  less than 2 output lines ahead of the display with lines left to fetch
+  (`tight1`: the compositor's on `ram1`; `tight2`: the background's and
+  layer 2's, `mst_bg_fetch`'s `tight`, on `ram2`); `mst_rast_arb` gives
+  the rasterizer no new command on that port meanwhile. The bench prints
+  the share of clocks each port is short of lines: 0.1 to 0.2 % in most
+  scenes, 1 to 4 % with a video shrunk, 8 to 17 % with a background
+  shrunk 3x. Built at seed 3, every clock met (`clk_mem` +0.158 ns, the
+  HDMI clock +0.587 ns, holds +0.139 ns and up): 19,514 ALMs (47 %), 492
+  RAM blocks, 97 DSP blocks.
+* **On the board** with the hold (MiSTerStation's overlapped frames and
+  main's binary, 8 themes, two interleaved rounds, with and without the
+  theme resources beside the binary): no underrun line outside
+  art-book-next in either binary (before: 1 to 2 lines for main's, 11 to
+  13 for the overlap's), art-book-next 0 and 1 line (before: 25 to 73 a
+  run in both); the overlap's fps within 4 % of the hold-less core's
+  (carbon, carbon-2021 and Hypermax-Plus-PixN unchanged, art-book-next
+  -2 %, knulli -4 %), carbon-batocera's runs (20.7 to 27.2 fps either
+  way) 8 % lower on average over two runs each, 4 % with two more each.
+  The board results are in MiSTerStation's rasterizer study
+  (section 12)[^study].
 
 [^study]: MiSTerStation: a textured-quad rasterizer in the MiSTer's FPGA
 [^sw]: MiSTerStation's software renderer
