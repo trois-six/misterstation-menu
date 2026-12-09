@@ -28,7 +28,9 @@
 // after line_adv, as the compositor's own layers' state): whether the
 // line is inside the layer and the layer enabled (need), whether the
 // line's source lines have landed (rdy), their slots, the pixel offset of
-// each line's start in its first word, and fy.
+// each line's start in its first word, and fy. 2.2: tight, while it
+// fetches less than 2 output lines ahead of the display (the
+// rasterizer's commands on the port wait, mst_rast_arb's b_stop).
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
@@ -56,6 +58,7 @@ module mst_bg_fetch #(
 	input             start,        // the frame's configuration is applied
 	input             abort,        // vertical sync: stop fetching
 	output            idle,         // nothing in flight, not fetching
+	output reg        tight = 0,    // 2.2: fetching, less than 2 lines ahead of the display
 	input      [11:0] Ld,           // the displayed line (the compositor's)
 	input             line_adv,     // Ld advances at this clock
 
@@ -214,6 +217,9 @@ always @(posedge clk) begin
 	f_behind <= P < Ld && Ld <= H;
 	f_more   <= P < H;
 	f_room   <= {1'b0, P} < {1'b0, Ld} + 13'd4;
+	// 2.2: the layer's lines are about to come late: the rasterizer's
+	// commands wait (mst_rast_arb's b_stop)
+	tight    <= st != F_STOP && en && P < H && Ld < H && {1'b0, P} < {1'b0, Ld} + 13'd2;
 	p_top    <= clamp0(fa, src_h);
 	p_bot    <= bil ? clamp1(fa, src_h) : clamp0(fa, src_h);
 end

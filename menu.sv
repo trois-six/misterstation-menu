@@ -230,6 +230,7 @@ mst_ram2_arb ram2_arb
 // own read data only, exactly as without it.
 
 wire  [7:0] r_pace;               // the rasterizer's rate cap on both ports
+wire        c_tight1, c_tight2;     // 2.2: a port's scanout is short of lines (the rasterizer waits)
 
 mst_rast_arb rast_arb1
 (
@@ -237,7 +238,7 @@ mst_rast_arb rast_arb1
 	.a_addr(p1_addr), .a_burst(p1_burst), .a_rd(p1_rd), .a_we(p1_we), .a_din(p1_din), .a_be(p1_be),
 	.a_busy(p1_busy), .a_dout_ready(p1_dout_ready),
 	.b_addr(r1_addr), .b_burst(r1_burst), .b_rd(r1_rd), .b_we(r1_we), .b_din(r1_din), .b_be(r1_be),
-	.b_busy(r1_busy), .b_dout_ready(r1_dout_ready), .dout(x1_dout), .b_pace(r_pace),
+	.b_busy(r1_busy), .b_dout_ready(r1_dout_ready), .dout(x1_dout), .b_pace(r_pace), .b_stop(c_tight1),
 	.ddr_addr(q1_addr), .ddr_burst(q1_burst), .ddr_rd(q1_rd), .ddr_we(q1_we), .ddr_din(q1_din),
 	.ddr_be(q1_be), .ddr_busy(q1_busy), .ddr_dout(q1_dout), .ddr_dout_ready(q1_dout_ready)
 );
@@ -252,7 +253,7 @@ mst_rast_arb rast_arb2
 	.a_addr(p2_addr), .a_burst(p2_burst), .a_rd(p2_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),
 	.a_busy(p2_busy), .a_dout_ready(p2_dout_ready),
 	.b_addr(r2_addr), .b_burst(r2_burst), .b_rd(r2_rd), .b_we(1'b0), .b_din(64'd0), .b_be(8'hFF),
-	.b_busy(r2_busy), .b_dout_ready(r2_dout_ready), .dout(x2_dout), .b_pace(r_pace),
+	.b_busy(r2_busy), .b_dout_ready(r2_dout_ready), .dout(x2_dout), .b_pace(r_pace), .b_stop(c_tight2),
 	.ddr_addr(q2_addr), .ddr_burst(q2_burst), .ddr_rd(q2_rd), .ddr_we(r2_we_unused), .ddr_din(r2_din_unused),
 	.ddr_be(r2_be_unused), .ddr_busy(q2_busy), .ddr_dout(q2_dout), .ddr_dout_ready(q2_dout_ready)
 );
@@ -514,6 +515,8 @@ mst_compositor compositor
 	.clr_done({sclr_v[1], ddr_clr_done}),
 	.clr_cycles(ddr_clr_cycles),
 	.rast_busy(r_active),
+	.tight1(c_tight1),
+	.tight2(c_tight2),
 
 	.ddr_addr(cmp_addr),
 	.ddr_burst(cmp_burst),

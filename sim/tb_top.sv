@@ -34,6 +34,8 @@ module tb_top
 	output     [31:0] clr_cycles,
 	output            cmp_req,     // the compositor presents a command
 	output            cmp_busy,    // and waits
+	output            tight1,      // 2.2: the scanout short of lines on each port
+	output            tight2,
 
 	output     [28:0] ddr_addr,
 	output      [7:0] ddr_burst,
@@ -117,6 +119,7 @@ mst_compositor compositor
 	.clr_done({sdram_done, clr_done}),
 	.clr_cycles(clr_cycles),
 	.rast_busy(rast_busy),
+	.tight1(tight1), .tight2(tight2),
 	.ddr_addr(cmp_addr), .ddr_burst(cmp_burst), .ddr_rd(cmp_rd), .ddr_we(cmp_we), .ddr_din(cmp_din), .ddr_be(cmp_be),
 	.ddr_busy(cmp_busy), .ddr_dout(ddr_dout), .ddr_dout_ready(ddr_dout_ready),
 	.ddr2_addr(bg_addr), .ddr2_burst(bg_burst), .ddr2_rd(bg_rd), .ddr2_busy(bg_busy),

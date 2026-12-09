@@ -740,7 +740,7 @@ mst_rast_arb #(.PACE(0)) arb_aff
 	.a_addr(g2_addr), .a_burst(g2_burst), .a_rd(g2_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),
 	.a_busy(g2_busy), .a_dout_ready(g2_dr),
 	.b_addr(a2_addr), .b_burst(a2_burst), .b_rd(a2_rd), .b_we(1'b0), .b_din(64'd0), .b_be(8'hFF),
-	.b_busy(a2_busy), .b_dout_ready(a2_dr), .dout(r2_dout), .b_pace(8'd0),
+	.b_busy(a2_busy), .b_dout_ready(a2_dr), .dout(r2_dout), .b_pace(8'd0), .b_stop(1'b0),
 	.ddr_addr(m2_addr), .ddr_burst(m2_burst), .ddr_rd(m2_rd), .ddr_we(r2_we_unused), .ddr_din(r2_din_unused),
 	.ddr_be(r2_be_unused), .ddr_busy(m2_busy), .ddr_dout(m2_dout), .ddr_dout_ready(m2_dout_ready)
 );

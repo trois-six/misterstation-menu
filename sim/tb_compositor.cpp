@@ -160,6 +160,8 @@ struct Bench {
 	uint64_t clr_beats = 0, clr_twice = 0, clr_bad = 0, wr_out = 0;
 	uint32_t wr_left = 0, wr_addr = 0;    // the write burst under way
 	uint64_t cmp_wait = 0, cmp_wait_max = 0, cmp_wait_beats = 0, cmp_wait_beats_max = 0;
+	// 2.2: clocks with each port's scanout short of lines, since the last check
+	uint64_t tight[2] = { 0, 0 }, tight_from = 0;
 
 	Bench() : dut(new Vtb_top) {
 		dut->clk = 0;
@@ -280,6 +282,8 @@ struct Bench {
 		if (!hold && dut->clr_hold && mcyc > clr_start && !dut->clr_done) restart = true;
 		dut->clr_hold = hold;
 		dut->eval();
+		if (dut->tight1) tight[0]++;
+		if (dut->tight2) tight[1]++;
 		// the compositor's wait for the port, and the clear's beats meanwhile
 		if (dut->cmp_req && dut->cmp_busy) {
 			cmp_wait++;
@@ -571,10 +575,14 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		       (unsigned long long)b.spr_bursts[0], (unsigned long long)b.spr_bursts[1]);
 		bad++;
 	}
-	printf("[%s] %s: %ux%u, %d mismatches, checksum %08x, frame %u, underruns %u, state %02x, DDR reads %.0f + %.0f MB/s at 60 Hz\n",
+	double span = (double)(b.mcyc - b.tight_from + 1);
+	printf("[%s] %s: %ux%u, %d mismatches, checksum %08x, frame %u, underruns %u, state %02x, DDR reads %.0f + %.0f MB/s at 60 Hz, "
+	       "short of lines %.2f %% + %.2f %%\n",
 	       name, bad ? "FAIL" : "ok", f.out_w, f.out_h, bad, mem.rd32(st + MST_S_CHECKSUM), mem.rd32(st + MST_S_FRAME),
 	       mem.rd32(st + MST_S_UNDERRUNS), mem.rd32(st + MST_S_STATE) & 0xFF, b.frame_beats * 8 * 60 / 1e6,
-	       b.frame_beats2 * 8 * 60 / 1e6);
+	       b.frame_beats2 * 8 * 60 / 1e6, 100.0 * b.tight[0] / span, 100.0 * b.tight[1] / span);
+	b.tight[0] = b.tight[1] = 0;
+	b.tight_from = b.mcyc;
 	total_fail += bad ? 1 : 0;
 	return cfg;
 }

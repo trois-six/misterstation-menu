@@ -20,6 +20,10 @@
 //     moves at most 4 / n beats a clock on average (4,267 / n MB/s; n <= 5
 //     adds nothing to the pacer's cap), A unchanged. MiSTerStation sets it
 //     while a full-size page is scanned out;
+//   * 2.2: B gets no new command while b_stop is set (the port's
+//     scanout less than 2 lines ahead of the display, mst_compositor's
+//     tight1 / tight2): each of A's commands waiting behind one of B's
+//     bursts had made a fetcher fall behind and a line come late;
 //   * A is never paced by B and keeps the port whenever it presents a
 //     command: it waits for one of B's commands at most (a read burst's
 //     command, or a write burst of up to 64 beats);
@@ -64,6 +68,7 @@ module mst_rast_arb #(
 	output reg        b_dout_ready = 0,
 	output reg [63:0] dout = 0,     // the read data, for both, a clock after the port's
 	input       [7:0] b_pace,       // B's rate cap: 0 none, n: 4 / n beats a clock (static over a frame)
+	input             b_stop,       // 2.2: no new command for B (the scanout is short of lines)
 
 	// the port
 	output     [28:0] ddr_addr,
@@ -137,7 +142,7 @@ always @(posedge clk) begin
 	if(wacc && wnone && sel_b) b_wbeats <= ddr_burst;
 
 	if(!sel_b) begin
-		if(!a_req && wnone && b_req && ((pacer == 8'd0 && !pv_r) || !PACE) && !b_hold && !dl_v) sel_b <= 1;
+		if(!a_req && wnone && b_req && ((pacer == 8'd0 && !pv_r) || !PACE) && !b_hold && !dl_v && !b_stop) sel_b <= 1;
 	end
 	else begin
 		if(done || (!b_req && wnone)) sel_b <= 0;

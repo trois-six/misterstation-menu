@@ -71,8 +71,12 @@ module mst_compositor #(
 	input       [1:0] clr_done,
 	input      [31:0] clr_cycles,
 
-	// 2.2: the rasterizer draws a frame (clk), for the underrun events
+	// 2.2: the rasterizer draws a frame (clk), for the underrun events;
+	// the fetchers of a port are less than 2 lines ahead of the display:
+	// the rasterizer's new commands on that port wait (mst_rast_arb)
 	input             rast_busy,
+	output reg        tight1 = 0,
+	output            tight2,
 
 
 	// DDR (64-bit Avalon master, in words of 8 bytes)
@@ -458,7 +462,7 @@ always @(posedge clk) begin
 end
 
 // the background's: mst_bg_fetch
-wire       rdy_bg, bg_need;
+wire       rdy_bg, bg_need, bg_tight, bg2_tight;
 wire [1:0] bg_st, bg_sb;
 wire [2:0] bg_pt, bg_pb;
 wire [7:0] bg_fy;
@@ -1470,6 +1474,9 @@ always @(posedge clk) begin : ctl
 	if(wait1 > max1) max1 <= wait1;
 	if(wait2 > max2) max2 <= wait2;
 	if(rast_busy) rast_seen <= 1;
+	// the UI's and the video's lines about to come late (P fetched
+	// next, less than 2 lines ahead of the display, more to fetch)
+	tight1 <= started && ld_lt_h && P < H_cfg && {1'b0, P} < {1'b0, Ld} + 13'd2;
 	if(line_done && ld_lt_h) pub_dly <= 3'd5;
 	else if(pub_dly) pub_dly <= pub_dly - 1'd1;
 	if(pub0 && ~&pub0_to) pub0_to <= pub0_to + 1'd1;
@@ -1658,6 +1665,8 @@ assign m_busy       = ddr_busy;
 assign m_dout_ready = ddr_dout_ready;
 assign m_pace_ok    = 1'b1;
 
+assign tight2       = bg_tight || bg2_tight;
+
 assign ddr2_addr    = b2_addr;
 assign ddr2_burst   = b2_burst;
 assign ddr2_rd      = b2_rd;
@@ -1699,7 +1708,7 @@ mst_bg_fetch #(.INFLIGHT(INFLIGHT)) bg_fetch
 	.bytes(cl_b32[1] ? {cl_sw[1], 2'b00} : {1'b0, cl_sw[1], 1'b0}),
 	.dst_y(cl_dy[1]), .dst_ye(cl_dye[1]), .step_y(cl_sy[1]), .offs_y(cl_oy[1]),
 	.H(H_cfg),
-	.start(st == S_APPLY), .abort(fr_pend), .idle(bg_idle),
+	.start(st == S_APPLY), .abort(fr_pend), .idle(bg_idle), .tight(bg_tight),
 	.Ld(Ld), .line_adv(line_done && ld_lt_h),
 	.need(bg_need), .rdy(rdy_bg), .slot_t(bg_st), .slot_b(bg_sb), .poff_t(bg_pt), .poff_b(bg_pb), .fy(bg_fy),
 	.ddr_addr(f1_addr), .ddr_burst(f1_burst), .ddr_rd(f1_rd), .ddr_busy(f1_busy), .pace_ok(f1_pace_ok),
@@ -1722,7 +1731,7 @@ mst_bg_fetch #(.INFLIGHT(INFLIGHT)) bg2_fetch
 	.bytes(cl_b32[2] ? {cl_sw[2], 2'b00} : {1'b0, cl_sw[2], 1'b0}),
 	.dst_y(cl_dy[2]), .dst_ye(cl_dye[2]), .step_y(cl_sy[2]), .offs_y(cl_oy[2]),
 	.H(H_cfg),
-	.start(st == S_APPLY), .abort(fr_pend), .idle(bg2_idle),
+	.start(st == S_APPLY), .abort(fr_pend), .idle(bg2_idle), .tight(bg2_tight),
 	.Ld(Ld), .line_adv(line_done && ld_lt_h),
 	.need(bg2_need), .rdy(rdy_bg2), .slot_t(bg2_st), .slot_b(bg2_sb), .poff_t(bg2_pt), .poff_b(bg2_pb), .fy(bg2_fy),
 	.ddr_addr(f2_addr), .ddr_burst(f2_burst), .ddr_rd(f2_rd), .ddr_busy(f2_busy), .pace_ok(1'b1),
