@@ -59,7 +59,8 @@ extern "C" {
 #define MST_RS_MAGIC_OFF   0x00
 #define MST_RS_VERSION     0x04
 #define MST_RS_SEQ         0x08   /* the last frame drawn or refused */
-#define MST_RS_STATE       0x0C   /* bit 0: the frame was refused (control block); bits 31:16 quads refused */
+#define MST_RS_STATE       0x0C   /* bit 0: the frame was refused (control block); bit 1: stopped by the
+                                     watchdog (core 2.2 from 2026-12-10); bits 31:16 quads refused */
 #define MST_RS_QUADS       0x10   /* quads drawn */
 #define MST_RS_BUSY        0x14   /* clocks (133.33 MHz) from the start to the last write */
 #define MST_RS_WAIT        0x18   /* clocks the pixel pipeline waited for texture rows */
@@ -72,6 +73,9 @@ extern "C" {
 #define MST_RS_FRAMES      0x34   /* frames drawn since the core's load */
 
 #define MST_RS_ST_REFUSED  (1u << 0)
+/* the frame made no progress for 2^24 clocks (126 ms) and was stopped,
+ * partly written (a safety net: never seen since the band-end fix) */
+#define MST_RS_ST_ABORTED  (1u << 1)
 
 /* The rate cap (flags bits 15:8, n): 0 none (the core's 853 MB/s pacing a
  * port); n >= 1: on each port the rasterizer moves at most 4 / n beats a

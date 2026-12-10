@@ -135,6 +135,12 @@ wire [11:0] a_end = ay[11:0] + ah[11:0];   // past the area's last row
 reg [31:0] s_busy = 0, s_wait = 0, s_starve = 0, s_bandw = 0, s_pixels = 0, s_rd = 0, s_wr = 0, s_frames = 0, s_crc = 0;
 reg [15:0] s_quads = 0, s_refused = 0;
 reg        s_refuse = 0;
+// the watchdog: a frame that makes no progress (no pixel, no beat written
+// or landed) for 2^WD_W clocks (126 ms at 133 MHz) is stopped and reported
+// (state bit 1) instead of holding the rasterizer for good
+localparam WD_W = 24;
+reg [WD_W-1:0] wdog = 0;
+reg        s_abort = 0;
 
 // the control master on ram1
 reg [28:0] c_addr = 0;
@@ -277,7 +283,7 @@ always @(posedge clk) begin
 			c_mul_b  <= {16'd0, rc_stride};
 			c_mul_go <= 1;
 			s_busy <= 0; s_wait <= 0; s_starve <= 0; s_bandw <= 0; s_pixels <= 0; s_rd <= 0; s_wr <= 0;
-			s_quads <= 0; s_refused <= 0; s_refuse <= 0; s_crc <= 0;
+			s_quads <= 0; s_refused <= 0; s_refuse <= 0; s_crc <= 0; s_abort <= 0;
 			cs <= C_CHECK2;
 		end
 	end
@@ -375,6 +381,7 @@ always @(posedge clk) begin
 	// both band copies to the clear colour (8,192 clocks); the area's
 	// first row address meanwhile
 	C_FILL: begin
+		wdog <= 0;
 		if(!fill_a[13]) fill_a <= fill_a + 1'd1;
 		if(!mul_busy && !row0_ok) begin
 			row0    <= rc_target + mul_p[31:0] + {18'd0, ax[11:0], 2'b00};
@@ -393,6 +400,15 @@ always @(posedge clk) begin
 			s_crc    <= ~crc;
 			s_frames <= s_frames + 1'd1;
 			cs       <= C_STAT;
+		end
+		// the watchdog: stopped with nothing on the port (no write burst
+		// under way, no row being fetched), so that the status's burst is
+		// the port's next one
+		if(st_issue || o_beat || f1_cw_we || f2_cw_we || seq_go) wdog <= 0;
+		else if(~&wdog) wdog <= wdog + 1'd1;
+		else if(w_left == 8'd0 && f1_idle && f2_idle) begin
+			s_abort <= 1;
+			cs      <= C_STAT;
 		end
 		if(st_issue) s_pixels <= s_pixels + 1'd1;
 		if(st_wait || aff_wait) s_wait <= s_wait + 1'd1;
@@ -414,7 +430,7 @@ always @(posedge clk) begin
 	C_STATW: if(!c_busy) begin
 		c_beat <= c_beat + 1'd1;
 		case(c_beat)
-		4'd0: c_din <= {s_refused, 15'd0, s_refuse, last_seq};
+		4'd0: c_din <= {s_refused, 14'd0, s_abort, s_refuse, last_seq};
 		4'd1: c_din <= {s_busy, 16'd0, s_quads};
 		4'd2: c_din <= {s_crc, s_wait};
 		4'd3: c_din <= {s_starve, s_pixels};

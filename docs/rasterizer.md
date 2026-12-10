@@ -125,7 +125,7 @@ rasterizer made the scanout underrun by a few lines (section 7).
 | +0x00 | `0x5352534D` ("MSRS") |
 | +0x04 | version `0x00010008` |
 | +0x08 | `seq` of the last frame drawn or refused |
-| +0x0C | state: bit 0 the frame refused; bits 31:16 the quads refused |
+| +0x0C | state: bit 0 the frame refused; bit 1 the frame stopped by the watchdog (no progress for 2^24 clocks, 126 ms: partly written; section 11); bits 31:16 the quads refused |
 | +0x10 | quads drawn |
 | +0x14 | clocks (133.33 MHz) from the start to the last write |
 | +0x18 | clocks the pixel pipeline waited for texture rows |
