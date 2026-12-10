@@ -1,5 +1,8 @@
 # Directory Update Log
 
+## 2026-12-10
+* **Update**: [The rasterizer (P0 to P3, core 2.2)](rasterizer.md) section 11 (new): the hang of two band ends in a row (MiSTerStation's NeoGeo runs on the board, the state a diagnostic build caught, the cause between the pixel pipeline's `mark` and the write-out's start, the bench's frames with empty bands), the fix in `mst_rast_pix`, the routing FIFO's bound in `mst_rast_arb` (`A_MAX`), the watchdog (status state bit 1), the bench's new knobs and the model's `empty-tail` scene, the build and the board; section 2's status table: state bit 1.
+
 ## 2026-12-09
 * **Update**: [The rasterizer (P0 to P3, core 2.2)](rasterizer.md) section 10 (new): the underrun events (what they record, what they showed on the board: the compositor's commands behind the rasterizer's bursts, a fetcher a line behind), the rasterizer held on a port while that port's scanout is short of lines (`b_stop`, the fetchers' `tight`), the bench's share of such clocks, the build (seed 3, every clock met, 19,514 ALMs) and the board (no underrun line outside art-book-next in either binary, art-book-next's gone too, the overlap's fps within 4 % but carbon-batocera's spread); section 3's ports.
 * **Update**: [Compositor descriptor ABI](compositor-abi.md) core 2.2 (`0x00020002`): the status block's underrun events (112 bytes): their count at 0x128 and the last four at 0x130, each a run of late lines (first line, length, the layers shown and late, the frame, the line fetched and the fetch state, both ports' longest wait for data, the half page, the rasterizer drawing); [Compositor menu core design](design.md): the status writes and the events in the frame's steps.

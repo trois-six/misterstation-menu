@@ -596,11 +596,11 @@ model: `mst_raster_sample_affine`, `draw_affine`.
 * **The fix** (`mst_rast_pix`): a band's end waits for the clock after
   a `band_done`, when the write-out has taken the band. At most a clock
   a band.
-* **The routing FIFO** (`mst_rast_arb`): its 16 bursts in flight held
-  both masters' with no bound on the rasterizer's; on `ram2` its
-  fetcher and AFFINE tiles keep up to 12 beside the picture layers' and
-  ALSA's 7: under long latencies the FIFO could overflow and route beats
-  to the wrong master. The rasterizer is now granted only while its own
+* **The routing FIFO** (`mst_rast_arb`, found while looking): its 16
+  bursts in flight held both masters' with no bound on the rasterizer's;
+  since P3 its fetcher and AFFINE tiles keep up to 12 on `ram2` beside
+  the picture layers' and ALSA's 7: under long latencies the FIFO could
+  overflow and route beats to the wrong master (no hang traced to it). The rasterizer is now granted only while its own
   bursts in flight leave room for one more and `A_MAX` of the port's
   masters' (8 on `ram1`, 7 on `ram2`: up to 9 of its own there).
 * **The watchdog** (`mst_raster`): a frame that draws no pixel and moves
@@ -611,11 +611,30 @@ model: `mst_raster_sample_affine`, `draw_affine`.
 * **The bench**: the empty bands' frames, the hold (`MST_STOP`,
   `MST_STOP_LEN`: `b_stop` on each port for random runs, tied low until
   now), the primary masters' bursts in flight (`MST_AIN`), `MST_SEED`,
-  `MST_ONLY` (the frames whose label starts with it); the model's
-  `empty-tail` scene (eight solid layers over rows 0 - 99) for
-  `mstraster run` on the board.
-* **Build** (seed 3): FIXME-BUILD
-* **Board**: FIXME-BOARD
+  `MST_ONLY` (the frames whose label starts with it), `MST_LIMIT` (a
+  frame's clocks, 60 M by default); the model's `empty-tail` scene (eight
+  solid layers over rows 0 - 99) for `mstraster run` on the board. The
+  bench passes, and its turned frames pass under each of the hold (30 %
+  of the clocks, in runs of 500), 7 bursts of the primary masters, and a
+  3,000-clock latency with 7 bursts; with a busy 70 % and gaps 40 % on top
+  of that latency, turned frames outlast
+  the 60 M clocks (`turned-random 10`: 83.7 M clocks, exact): slow, not
+  stopped. The compositor's bench passes.
+* **Build** (seed 3, the fixes and the watchdog): every clock met
+  (`clk_mem` +0.154 ns, the HDMI clock at 148.5 MHz +0.297 ns, holds
+  +0.244 ns and up; the faster HDMI modes as before), 19,388 ALMs (46 %),
+  492 of 553 RAM blocks, 97 of 112 DSP blocks.
+* **Board** (2026-12-10, `menu.rbf` md5 8271bfab, built from the
+  fixes and the watchdog; MiSTerStation's runs in its rasterizer study,
+  section 12[^study]): `mstraster run empty-tail` hung the old core on
+  its first frame (no status after 3 s) and the fixed one drew 3,000 of
+  them (7.85 ms each, every CRC the model's, no underrun), then
+  `random` (300 frames), `batocera` (300, 16.0 ms) and `turned-random`
+  (200), every CRC the model's, no underrun. NeoGeo's held carousel with
+  MiSTerStation's main binary: no frame lost in 8 runs (53.3 to
+  59.0 fps; on the old core 2 of 7 runs lost the rasterizer, 17.6 and
+  19.6 fps), no underrun; carbon, art-book-next and knulli as on the
+  old core.
 
 [^study]: MiSTerStation: a textured-quad rasterizer in the MiSTer's FPGA
 [^sw]: MiSTerStation's software renderer
