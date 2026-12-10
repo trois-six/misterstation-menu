@@ -13,6 +13,8 @@ module tb_raster_top
 	input             clk,
 	input             reset,
 	input             clr_done,
+	input             stop1,      // the arbiters' b_stop (2.2: the scanout short of lines)
+	input             stop2,
 
 	// ram1's primary master
 	input      [28:0] a1_addr,
@@ -75,7 +77,7 @@ mst_rast_arb arb1
 	.a_addr(a1_addr), .a_burst(a1_burst), .a_rd(a1_rd), .a_we(a1_we), .a_din(a1_din), .a_be(8'hFF),
 	.a_busy(a1_busy), .a_dout_ready(a1_dout_ready),
 	.b_addr(r1_addr), .b_burst(r1_burst), .b_rd(r1_rd), .b_we(r1_we), .b_din(r1_din), .b_be(r1_be),
-	.b_busy(r1_busy), .b_dout_ready(r1_dout_ready), .dout(x1_dout), .b_pace(r_pace), .b_stop(1'b0),
+	.b_busy(r1_busy), .b_dout_ready(r1_dout_ready), .dout(x1_dout), .b_pace(r_pace), .b_stop(stop1),
 	.ddr_addr(q1_addr), .ddr_burst(q1_burst), .ddr_rd(q1_rd), .ddr_we(q1_we), .ddr_din(q1_din), .ddr_be(q1_be),
 	.ddr_busy(q1_busy), .ddr_dout(q1_dout), .ddr_dout_ready(q1_dout_ready)
 );
@@ -89,13 +91,13 @@ mst_port_reg port1
 	.ddr_busy(ddr_busy), .ddr_dout(ddr_dout), .ddr_dout_ready(ddr_dout_ready)
 );
 
-mst_rast_arb arb2
+mst_rast_arb #(.A_MAX(7)) arb2
 (
 	.clk(clk),
 	.a_addr(a2_addr), .a_burst(a2_burst), .a_rd(a2_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),
 	.a_busy(a2_busy), .a_dout_ready(a2_dout_ready),
 	.b_addr(r2_addr), .b_burst(r2_burst), .b_rd(r2_rd), .b_we(1'b0), .b_din(64'd0), .b_be(8'hFF),
-	.b_busy(r2_busy), .b_dout_ready(r2_dout_ready), .dout(x2_dout), .b_pace(r_pace), .b_stop(1'b0),
+	.b_busy(r2_busy), .b_dout_ready(r2_dout_ready), .dout(x2_dout), .b_pace(r_pace), .b_stop(stop2),
 	.ddr_addr(q2_addr), .ddr_burst(q2_burst), .ddr_rd(q2_rd), .ddr_we(ddr2_we_unused), .ddr_din(ddr2_din_unused),
 	.ddr_be(ddr2_be_unused), .ddr_busy(q2_busy), .ddr_dout(q2_dout), .ddr_dout_ready(q2_dout_ready)
 );

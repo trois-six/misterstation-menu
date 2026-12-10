@@ -103,6 +103,11 @@ struct Prim {
 };
 
 static std::unique_ptr<Vtb_raster_top> dut;
+// 2.2's hold (mst_rast_arb's b_stop): set on a port for runs of clocks
+// (MST_STOP: the percent of clocks, MST_STOP_LEN: the mean run)
+static int stop_pct = 0, stop_len = 200, a_inflight = 3;
+static int stop_left[2];
+static bool stop_on[2];
 static Port p1, p2;
 static Prim a1, a2;
 static uint64_t cyc = 0;
@@ -121,7 +126,7 @@ static void prim_inputs(Prim &a)
 {
 	if (!a.rd && !a.we) {
 		if (a.idle > 0) a.idle--;
-		else if (a.out.size() < 3 && a.rate > 0) {
+		else if ((int)a.out.size() < a_inflight && a.rate > 0) {
 			a.burst = 1 + rnd() % 64;
 			if (a.writes && rnd() % 4 == 0) {
 				a.we = true;
@@ -151,6 +156,17 @@ static void step()
 			p.dout = mem.rd64(p.q.front().addr);
 		}
 	}
+	for (int k = 0; k < 2; k++) {
+		if (stop_left[k] > 0) stop_left[k]--;
+		else if (stop_pct) {
+			// a run on, then a run off, their mean lengths in the ratio asked
+			stop_on[k] = !stop_on[k];
+			int mean = stop_on[k] ? stop_len : stop_len * (100 - stop_pct) / (stop_pct ? stop_pct : 1);
+			stop_left[k] = 1 + rnd() % (2 * mean + 1);
+		}
+	}
+	d->stop1 = stop_pct && stop_on[0];
+	d->stop2 = stop_pct && stop_on[1];
 	d->ddr_busy = p1.busy; d->ddr_dout = p1.dout; d->ddr_dout_ready = p1.dv;
 	d->ddr2_busy = p2.busy; d->ddr2_dout = p2.dout; d->ddr2_dout_ready = p2.dv;
 	prim_inputs(a1);
@@ -338,6 +354,10 @@ int main(int argc, char **argv)
 	if (getenv("MST_BUSY")) set_ddr(atoi(getenv("MST_BUSY")), getenv("MST_GAP") ? atoi(getenv("MST_GAP")) : 15,
 		getenv("MST_LAT") ? atoi(getenv("MST_LAT")) : 60);
 	bool fast = getenv("MST_FAST") && atoi(getenv("MST_FAST"));
+	if (getenv("MST_STOP")) stop_pct = atoi(getenv("MST_STOP"));
+	if (getenv("MST_STOP_LEN")) stop_len = atoi(getenv("MST_STOP_LEN"));
+	if (getenv("MST_AIN")) a_inflight = atoi(getenv("MST_AIN"));
+	if (getenv("MST_SEED")) rng_state = (uint32_t)atoi(getenv("MST_SEED"));
 	a1.writes = true;
 
 	// a stale control block in DDR at the core's load: taken as done
@@ -403,6 +423,27 @@ int main(int argc, char **argv)
 			c = build(MST_SC_SOLID, 0);
 			c.area_w = 1026;
 			run_frame("refused: area too wide", c, true);
+		}
+		// bands without a quad after bands the pipeline is slower to draw
+		// than the write-out to write (NeoGeo's frames on the board): two
+		// band ends in a row, the second while the first still waits for
+		// the write-out (the hang of 2026-12-10)
+		for (int fast_ddr = 0; fast_ddr < 2; fast_ddr++) {
+			if (fast_ddr) set_ddr(0, 0, 20);
+			for (uint32_t rows : { 100u, 112u, 463u }) {
+				mst_rctl c = build(MST_SC_SOLID, 0);
+				for (uint32_t i = 0; i < c.count; i++) {
+					uint32_t a = c.list + 64 * i + 8;
+					uint32_t w = mem.rd32(a);
+					if ((w >> 16) > rows) mem.wr32(a, (w & 0xFFFFu) | rows << 16);
+				}
+				char l[64];
+				snprintf(l, sizeof l, "empty bands after row %u%s", rows, fast_ddr ? ", fast DDR" : "");
+				run_frame(l, c);
+			}
+			if (fast_ddr && getenv("MST_BUSY")) set_ddr(atoi(getenv("MST_BUSY")), getenv("MST_GAP") ? atoi(getenv("MST_GAP")) : 15,
+				getenv("MST_LAT") ? atoi(getenv("MST_LAT")) : 60);
+			else if (fast_ddr) set_ddr(25, 15, 60);
 		}
 		// an empty list: the area cleared
 		{
