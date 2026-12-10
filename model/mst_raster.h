@@ -230,6 +230,8 @@ enum mst_rscene {
 	MST_SC_TURNED,         /* P3: a wheel of turned logos (AFFINE pairs) over a picture, Hypermax-like */
 	MST_SC_TURNED_RANDOM,  /* P3: random turned triangles of every kind (seeded), odd tables included */
 	MST_SC_TURNED_BIG,     /* P3: large turned pictures (Hypermax's card, panel and logo), the cache's reuse */
+	MST_SC_EMPTY_TAIL,     /* eight blended solid layers over rows 0 - 99, the bands below without a quad
+	                          (the core's hang of 2026-12-10 before the band-end fix) */
 	MST_SC_COUNT
 };
 

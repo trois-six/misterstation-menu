@@ -375,7 +375,7 @@ uint32_t mst_r_crc32(uint32_t crc, const uint8_t *p, size_t n)
 
 static const char *const scene_names[MST_SC_COUNT] = {
 	"batocera", "batocera-lv", "bilin-1x", "bilin-down", "bilin-up", "nearest-1x", "solid", "glyphs", "random",
-	"turned", "turned-random", "turned-big",
+	"turned", "turned-random", "turned-big", "empty-tail",
 };
 
 const char *mst_rscene_name(int scene)
@@ -891,6 +891,10 @@ void mst_rscene_build(int scene, uint32_t seed, mst_wr32 wr, void *ctx, struct m
 	case MST_SC_SOLID:
 		for (int i = 0; i < 8; i++)
 			solid(&b, 0, 0, 960, 540, 0x20408000u | (uint32_t)(i * 30 + 10), i & 1);
+		break;
+	case MST_SC_EMPTY_TAIL:
+		for (int i = 0; i < 8; i++)
+			solid(&b, 0, 0, 960, 100, 0x20408000u | (uint32_t)(i * 30 + 10), i & 1);
 		break;
 	case MST_SC_GLYPHS: {
 		uint32_t atlas = add_texture(&b, TX_ATLAS, 4, 384, 64, 384 * 4, 0);

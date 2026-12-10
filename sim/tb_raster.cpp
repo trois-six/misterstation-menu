@@ -275,6 +275,8 @@ static Result run_frame(const char *label, mst_rctl c, bool expect_refused = fal
 {
 	Result r = {};
 	mst_rstat st;
+	// MST_ONLY: the frames whose label starts with it
+	if (getenv("MST_ONLY") && strncmp(label, getenv("MST_ONLY"), strlen(getenv("MST_ONLY"))) != 0) return r;
 	c.seq = ++seqno;
 	expect_px.clear();
 	mst_raster_draw(&c, m_rd, e_wr, nullptr, &st);
