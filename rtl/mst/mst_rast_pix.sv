@@ -173,7 +173,12 @@ end
 // there yet is not taken)
 reg  ok_r = 0;
 wire load = head && (!act || last_px) && ok_r && !reset;
-wire mark = head && h_eob && !pipe_busy && !copy_busy[dcopy] && !reset;
+// (not the clock after a band's end: the write-out takes a band a clock
+// after its band_done and sees the copy busy a clock after that; two band
+// ends in a row, the second an empty band's, gave the write-out the
+// second band only, the first one's copy busy for good: the rasterizer's
+// hang of 2026-12-10)
+wire mark = head && h_eob && !pipe_busy && !copy_busy[dcopy] && !band_done && !reset;
 
 assign st_issue = act || a_v;
 assign q_idle   = (q_n == 3'd0) && !act;
