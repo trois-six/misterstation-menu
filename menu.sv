@@ -247,7 +247,7 @@ wire        r2_we_unused;
 wire [63:0] r2_din_unused;
 wire  [7:0] r2_be_unused;
 
-mst_rast_arb rast_arb2
+mst_rast_arb #(.A_MAX(7)) rast_arb2   // (A: the background's and layer 2's 3 bursts each, ALSA's one)
 (
 	.clk(clk_mem),
 	.a_addr(p2_addr), .a_burst(p2_burst), .a_rd(p2_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),

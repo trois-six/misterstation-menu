@@ -24,6 +24,11 @@
 //     scanout less than 2 lines ahead of the display, mst_compositor's
 //     tight1 / tight2): each of A's commands waiting behind one of B's
 //     bursts had made a fetcher fall behind and a line come late;
+//   * the routing FIFO's 16 entries: B is granted only while its bursts
+//     in flight leave room for one more and A_MAX of A's (on ram2 the
+//     rasterizer's fetcher 2 and its AFFINE tiles keep up to 12 in flight,
+//     the background's, layer 2's and ALSA's up to 7: an overflow would
+//     route beats to the wrong master);
 //   * A is never paced by B and keeps the port whenever it presents a
 //     command: it waits for one of B's commands at most (a read burst's
 //     command, or a write burst of up to 64 beats);
@@ -42,7 +47,13 @@
 // Copyright (C) 2026 MiSTerStation contributors
 
 module mst_rast_arb #(
-	parameter PACE = 1
+	parameter PACE = 1,
+	// A's read bursts in flight at most (the compositor's line fetcher and
+	// its table, status and palette reads on ram1; the background's and
+	// layer 2's 3 each and ALSA's on ram2): B gets the port only while its
+	// own bursts in flight leave the routing FIFO room for one more and
+	// all of A's
+	parameter A_MAX = 8
 )
 (
 	input             clk,
@@ -94,6 +105,7 @@ reg [7:0] pl_r = 0;
 reg [3:0] of_w = 0, of_r = 0;
 reg [4:0] of_n = 0;
 reg [7:0] of_cnt = 0;
+reg [4:0] b_n = 0;       // B's read bursts in flight (accepted, not all landed)
 
 wire a_req = a_rd | a_we;
 wire b_req = b_rd | b_we;
@@ -142,7 +154,8 @@ always @(posedge clk) begin
 	if(wacc && wnone && sel_b) b_wbeats <= ddr_burst;
 
 	if(!sel_b) begin
-		if(!a_req && wnone && b_req && ((pacer == 8'd0 && !pv_r) || !PACE) && !b_hold && !dl_v && !b_stop) sel_b <= 1;
+		if(!a_req && wnone && b_req && ((pacer == 8'd0 && !pv_r) || !PACE) && !b_hold && !dl_v && !b_stop
+		   && b_n <= 5'd15 - A_MAX[4:0]) sel_b <= 1;
 	end
 	else begin
 		if(done || (!b_req && wnone)) sel_b <= 0;
@@ -176,6 +189,7 @@ always @(posedge clk) begin
 		else of_cnt <= of_cnt + 1'd1;
 	end
 	of_n <= of_n_next;
+	b_n  <= b_n + ((racc && sel_b) ? 5'd1 : 5'd0) - ((pop && head_b) ? 5'd1 : 5'd0);
 	// (a burst accepted into an empty FIFO is its head a clock later: its
 	// data comes back clocks after that)
 	if(pop) begin
