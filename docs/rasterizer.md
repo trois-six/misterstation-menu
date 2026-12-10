@@ -566,6 +566,57 @@ model: `mst_raster_sample_affine`, `draw_affine`.
   The board results are in MiSTerStation's rasterizer study
   (section 12)[^study].
 
+# 11. The hang of two band ends in a row, 2026-12-10
+
+* **On the board**: with MiSTerStation's overlapped frames, about one
+  NeoGeo run in four lost the rasterizer for good: a frame never
+  reported, the status unchanged seconds later, the same control block
+  under a new sequence unanswered, the scanout running (no underrun)
+  until the core was loaded again. Always a frame kicked after texture
+  uploads, in a held carousel or a view transition.
+* **The state caught** (a diagnostic build writing the rasterizer's
+  state into the compositor's status block, branch `raster-hang-dbg`):
+  the control in `C_DRAW`, the sequencer back in `S_IDLE` after the
+  frame's end, the fetchers and the write-out idle with nothing
+  pending, the pixel pipeline's queue holding the frame's end and
+  waiting for band copy 0, marked busy (`copy_busy` 01).
+* **The cause**: the pixel pipeline ends a band (`mark`) once it has
+  drained and the next copy is free; the write-out takes a band a clock
+  after its `band_done`, and a `band_done` blocks that start. Two band
+  ends on consecutive clocks, the second an empty band's (no pixel to
+  wait for: the bands below NeoGeo's frames had no quad), gave the
+  write-out the second band only; the first band's copy stayed busy and
+  the pipeline waited for it forever. It takes the last full band being
+  slower to draw than the band before it to write out (the write-out
+  idle when the band ends), as after uploads (new texture rows); frames
+  covered to their last row (backgrounds) never meet it. The bench,
+  given frames with empty bands after full ones (`empty bands after row
+  100`, `112`, `463`, with the default DDR and one without waits),
+  stopped on every one of them.
+* **The fix** (`mst_rast_pix`): a band's end waits for the clock after
+  a `band_done`, when the write-out has taken the band. At most a clock
+  a band.
+* **The routing FIFO** (`mst_rast_arb`): its 16 bursts in flight held
+  both masters' with no bound on the rasterizer's; on `ram2` its
+  fetcher and AFFINE tiles keep up to 12 beside the picture layers' and
+  ALSA's 7: under long latencies the FIFO could overflow and route beats
+  to the wrong master. The rasterizer is now granted only while its own
+  bursts in flight leave room for one more and `A_MAX` of the port's
+  masters' (8 on `ram1`, 7 on `ram2`: up to 9 of its own there).
+* **The watchdog** (`mst_raster`): a frame that draws no pixel and moves
+  no beat for 2^24 clocks (126 ms) is stopped with nothing on the port
+  and reported (status state bit 1): the rasterizer reads the control
+  block again instead of holding a hang until the core's next load.
+  MiSTerStation takes such a frame as not drawn.
+* **The bench**: the empty bands' frames, the hold (`MST_STOP`,
+  `MST_STOP_LEN`: `b_stop` on each port for random runs, tied low until
+  now), the primary masters' bursts in flight (`MST_AIN`), `MST_SEED`,
+  `MST_ONLY` (the frames whose label starts with it); the model's
+  `empty-tail` scene (eight solid layers over rows 0 - 99) for
+  `mstraster run` on the board.
+* **Build** (seed 3): FIXME-BUILD
+* **Board**: FIXME-BOARD
+
 [^study]: MiSTerStation: a textured-quad rasterizer in the MiSTer's FPGA
 [^sw]: MiSTerStation's software renderer
 [^abi]: Compositor descriptor ABI

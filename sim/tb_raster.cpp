@@ -291,7 +291,8 @@ static Result run_frame(const char *label, mst_rctl c, bool expect_refused = fal
 	uint64_t t0 = cyc, bw0 = bad_writes;
 	uint64_t rb0[2] = { port_beats[0] - prim_beats[0], port_beats[1] - prim_beats[1] };
 	write_ctl(c);
-	if (!wait_status(c.seq, 60000000)) {
+	// MST_LIMIT: the clocks a frame may take (60 M by default)
+	if (!wait_status(c.seq, getenv("MST_LIMIT") ? strtoull(getenv("MST_LIMIT"), nullptr, 10) : 60000000)) {
 		printf("FAILED %s: no status for seq %u\n", label, c.seq);
 		failures++;
 		return r;
