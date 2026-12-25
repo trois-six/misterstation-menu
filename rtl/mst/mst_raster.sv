@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// MiSTerStation menu core: a textured-quad rasterizer (ABI 1.7-draft, the
-// prototype P0 of MiSTerStation's docs/research/mister-fpga-rasterizer.md;
-// docs/rasterizer.md). It draws a list of axis-aligned quads (solid or
+// MiSTerStation menu core: the textured-quad rasterizer
+// (docs/rasterizer.md). It draws a list of axis-aligned quads (solid or
 // textured, nearest or bilinear, tinted, blended source-over or copied)
 // into a rectangle of a page in DDR:
 //
@@ -20,7 +19,7 @@
 //     clear colour behind itself (the copy is clean for its next band) and
 //     computes the CRC-32 of what it writes.
 //
-// P3: AFFINE quads (turned textured triangles: a row table of spans and
+// AFFINE quads (turned textured triangles: a row table of spans and
 // 32.32 starts, the steps su and sv) are drawn by mst_rast_aff, a band at
 // a time, once the pixel pipeline's queue is empty; it reads their tables
 // and its 2D texel cache's tiles on ram2, behind fetcher 2 (an
@@ -74,7 +73,7 @@ localparam [31:0] RC_ADDR   = DESC_ADDR + 32'h400;
 localparam [31:0] RS_ADDR   = DESC_ADDR + 32'h180;
 localparam [31:0] RC_MAGIC  = 32'h5254534D;   // "MSTR"
 localparam [31:0] RS_MAGIC  = 32'h5352534D;   // "MSRS"
-localparam [31:0] VERSION   = 32'h00020002;   // the core's, 2.2 (2.0: 1.8-draft without the sprite layer; 2.1: AFFINE; 2.2: the compositor's underrun events)
+localparam [31:0] VERSION   = 32'h00010000;   // the ABI's version, 1.0 (MST_VERSION)
 localparam [32:0] REG_MIN   = 33'h021801000;
 localparam [32:0] REG_END   = 33'h040000000;
 
@@ -211,7 +210,7 @@ wire        rc_ok = (aw >= 16'd2) && (aw <= 16'd1024) && !aw[0] && !ax[0] && (ah
 wire [15:0] v_px0 = vb0[47:32], v_py0 = vb0[63:48], v_px1 = vb1[15:0], v_py1 = vb1[31:16];
 wire [31:0] v_op = vb0[31:0], v_base = vb1[63:32];
 wire [15:0] v_w = vb2[47:32], v_h = vb2[63:48];
-wire        v_aff = (v_op[3:0] == 4'd2);   // P3: AFFINE
+wire        v_aff = (v_op[3:0] == 4'd2);   // AFFINE
 wire        v_isq = (v_op[3:0] == 4'd1) || v_aff;
 wire [31:0] v_tab = vb3[31:0];
 wire [32:0] v_tend = {1'b0, v_tab} + {16'd0, v_py1 - v_py0, 5'd0};
@@ -497,7 +496,7 @@ wire [1:0] f1_dslot, f2_dslot;
 
 // the pixel pipeline's queue
 wire       j_full;
-// P3: mst_rast_aff
+// mst_rast_aff
 reg        aff_go = 0;
 wire       aff_busy, aff_clrb, aff_wait, pix_qidle;
 wire       rel, rel_two;
@@ -583,7 +582,7 @@ always @(posedge clk) begin
 	S_QTEST: begin
 		if(!f_qv || f_py0 >= bend || f_py1 <= by) ss <= S_NEXTQ;
 		else if(f_op[3:0] == 4'd2) begin
-			// P3: an AFFINE quad's rows of the band, to mst_rast_aff
+			// an AFFINE quad's rows of the band, to mst_rast_aff
 			y  <= (f_py0 > by) ? f_py0 : by;
 			yl <= (f_py1 < bend) ? f_py1 : bend;
 			ss <= S_AWAIT;
@@ -667,7 +666,7 @@ always @(posedge clk) begin
 		ss <= (y + 1'd1 == yl) ? S_NEXTQ : S_ROW;
 	end
 
-	// P3: the queue drained, then the affine quad's band handed over, then
+	// the queue drained, then the affine quad's band handed over, then
 	// waited for
 	S_AWAIT: if(!j_full && pix_qidle && !aff_busy && !aff_clrb) begin
 		aff_go <= 1;
@@ -729,7 +728,7 @@ mst_rast_fetch fetch1
 	.done(f1_done), .done_slot(f1_dslot), .idle(f1_idle)
 );
 
-// fetcher 2 and (P3) mst_rast_aff share ram2: fetcher 2 first (an
+// fetcher 2 and mst_rast_aff share ram2: fetcher 2 first (an
 // mst_rast_arb without pacing; the port's own arbiter paces both)
 wire [28:0] g2_addr, a2_addr;
 wire  [7:0] g2_burst, a2_burst;
@@ -761,7 +760,7 @@ mst_rast_arb #(.PACE(0)) arb_aff
 	.ddr_be(r2_be_unused), .ddr_busy(m2_busy), .ddr_dout(m2_dout), .ddr_dout_ready(m2_dout_ready)
 );
 
-// P3: the turned triangles
+// the turned triangles
 wire        aw_v;
 wire  [3:0] aw_ry;
 wire [10:0] aw_x;

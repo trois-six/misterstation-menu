@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// MiSTerStation menu core: Verilator testbench of the rasterizer (ABI
-// 1.7-draft, P0: rtl/mst/mst_raster.sv) behind its two port arbiters
+// MiSTerStation menu core: Verilator testbench of the rasterizer
+// (rtl/mst/mst_raster.sv) behind its two port arbiters
 // (tb_raster_top.sv).
 //
 // A DDR model per port (Avalon slave with random waitrequest, latency and
@@ -103,7 +103,7 @@ struct Prim {
 };
 
 static std::unique_ptr<Vtb_raster_top> dut;
-// 2.2's hold (mst_rast_arb's b_stop): set on a port for runs of clocks
+// the hold (mst_rast_arb's b_stop): set on a port for runs of clocks
 // (MST_STOP: the percent of clocks, MST_STOP_LEN: the mean run)
 static int stop_pct = 0, stop_len = 200, a_inflight = 3;
 static int stop_left[2];
@@ -376,7 +376,7 @@ int main(int argc, char **argv)
 	dut->reset = 0;
 	for (int i = 0; i < 200; i++) step();
 	dut->clr_done = 1;
-	if (!wait_status(77, 200000) || mem.rd32(MST_RS_ADDR + MST_RS_FRAMES) != 0 || mem.rd32(MST_RS_ADDR + MST_RS_VERSION) != MST_R_VERSION) {
+	if (!wait_status(77, 200000) || mem.rd32(MST_RS_ADDR + MST_RS_FRAMES) != 0 || mem.rd32(MST_RS_ADDR + MST_RS_VERSION) != MST_VERSION) {
 		printf("FAILED arm: status %08x seq %u frames %u\n", mem.rd32(MST_RS_ADDR), mem.rd32(MST_RS_ADDR + MST_RS_SEQ),
 			mem.rd32(MST_RS_ADDR + MST_RS_FRAMES));
 		failures++;
@@ -408,7 +408,7 @@ int main(int argc, char **argv)
 			snprintf(l, sizeof l, "random %u", seed);
 			run_frame(l, build(MST_SC_RANDOM, seed));
 		}
-		// P3: turned triangles (AFFINE), the texel cache's misses, refills
+		// turned triangles (AFFINE), the texel cache's misses, refills
 		// and evictions, odd tables
 		for (uint32_t seed = 1; seed <= 12; seed++) {
 			char l[64];
@@ -428,9 +428,9 @@ int main(int argc, char **argv)
 			run_frame("refused: area too wide", c, true);
 		}
 		// bands without a quad after bands the pipeline is slower to draw
-		// than the write-out to write (NeoGeo's frames on the board): two
-		// band ends in a row, the second while the first still waits for
-		// the write-out (the hang of 2026-12-10)
+		// than the write-out to write (a page whose lower part is empty):
+		// two band ends in a row, the second while the first still waits
+		// for the write-out, which must see both
 		for (int fast_ddr = 0; fast_ddr < 2; fast_ddr++) {
 			if (fast_ddr) set_ddr(0, 0, 20);
 			for (uint32_t rows : { 100u, 112u, 463u }) {
