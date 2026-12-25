@@ -4,7 +4,7 @@
  *
  * Integer formulas only, the same as the RTL: the Verilator testbench
  * checks the core's pixels against it, and MiSTerStation's software
- * fallback (step 3) uses the same formulas so that both paths draw the same
+ * fallback uses the same formulas so that both paths draw the same
  * picture.
  *
  * Copyright (C) 2026 MiSTerStation contributors
@@ -67,7 +67,7 @@ struct mst_rgb_layer {
 	uint32_t src_w, src_h, dst_x, dst_y, dst_w, dst_h;
 	uint32_t step_x, step_y;
 	int32_t offs_x, offs_y;
-	int bilinear;   /* 1.5, background (1.7: and layer 2) only: bilinear sampling, else nearest */
+	int bilinear;   /* background and layer 2 only: bilinear sampling, else nearest */
 };
 
 struct mst_video_layer {
@@ -84,36 +84,16 @@ struct mst_desc {
 	uint32_t seq, flags, bg_color, lfb_guard;
 	struct mst_rgb_layer ui, bg;
 	struct mst_video_layer video;
-	/* 1.6: the sprite block (0 sprites: no sprite layer, as before 1.6) */
-	uint32_t spr_list;
-	unsigned spr_count, spr_npal;
-	/* 1.7: layer 2, at MST_L2_ADDR (not in the 256-byte table), used with
+	/* layer 2, at MST_L2_ADDR (not in the 256-byte table), used with
 	 * MST_FLAG_LAYER2 */
 	struct mst_rgb_layer layer2;
 };
 
 void mst_desc_pack(const struct mst_desc *d, uint8_t out[MST_DESC_SIZE]);
 void mst_desc_unpack(const uint8_t in[MST_DESC_SIZE], struct mst_desc *d);
-/* 1.7: layer 2's 64 bytes at MST_L2_ADDR (d->layer2) */
+/* layer 2's 64 bytes at MST_L2_ADDR (d->layer2) */
 void mst_layer2_pack(const struct mst_desc *d, uint8_t out[MST_L2_SIZE]);
 void mst_layer2_unpack(const uint8_t in[MST_L2_SIZE], struct mst_desc *d);
-
-/* 1.6: a sprite of the sprite block, laid out as an RGB layer (fmt 0 - 7,
- * enum mst_rgb_fmt and enum mst_spr_fmt) with its palette pal (0 - 3,
- * PAL8 formats) */
-struct mst_sprite {
-	int enable, swap_rb, bilinear;
-	unsigned fmt, opacity, pal;
-	uint32_t base, stride;
-	uint32_t src_w, src_h, dst_x, dst_y, dst_w, dst_h;
-	uint32_t step_x, step_y;
-	int32_t offs_x, offs_y;
-};
-
-void mst_sprite_pack(const struct mst_sprite *s, uint8_t out[MST_SPR_SIZE]);
-void mst_sprite_unpack(const uint8_t in[MST_SPR_SIZE], struct mst_sprite *s);
-/* bytes per pixel of a sprite format: 4, 2 or 1 */
-uint32_t mst_sprite_bpp(unsigned fmt);
 
 /* ---- whole frame --------------------------------------------------------- */
 
@@ -143,26 +123,14 @@ struct mst_frame {
 struct mst_config {
 	int desc_mode, noise, video_above_ui;
 	uint32_t bg_color;
-	struct mst_rgb_layer layer[3];   /* 0 UI, 1 background, 2 layer 2 (1.7, right over the background) */
+	struct mst_rgb_layer layer[3];   /* 0 UI, 1 background, 2 layer 2 (right over the background) */
 	struct mst_video_layer video;
 	uint32_t state;                  /* MST_ST_* bits */
-	/* 1.6: the sprite layer, between the video (or the background with
-	 * VIDEO_ABOVE_UI) and the UI. spr_ok[i]: sprite i is drawn (enabled,
-	 * inside the regions, its rows short enough, its palette loaded) */
-	unsigned spr_n, spr_npal;
-	uint32_t spr_pal;                /* address of palette 0 */
-	struct mst_sprite spr[MST_SPR_MAX];
-	int spr_ok[MST_SPR_MAX];
 };
 
 /* Decode the descriptor at MST_DESC_ADDR as the core does. prev is the
  * configuration of the previous frame (kept on a torn read), or NULL. */
 void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, struct mst_config *cfg);
-
-/* The core modelled: with the sprite layer (1.6 - 1.7, the default), or
- * without it (on = 0: the 2.0 core, which ignores the table's sprite
- * block: no sprite drawn, state bits 13 and 14 never set). */
-void mst_ref_set_sprites(int on);
 
 /* Draw the frame: rgb gets out_w * out_h * 3 bytes. */
 void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, uint8_t *rgb);
@@ -172,7 +140,7 @@ void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, ui
  * and calls chain as zlib's do. */
 uint32_t mst_crc32(uint32_t crc, const uint8_t *p, size_t n);
 
-/* The core's checksum of a composed frame (status block, ABI 1.1): the
+/* The core's checksum of a composed frame (status block): the
  * CRC-32 of its pixels in raster order as the bytes R, G, B (the frame
  * as packed RGB24, w * h * 3 bytes). */
 uint32_t mst_frame_checksum(const uint8_t *rgb, uint32_t w, uint32_t h);

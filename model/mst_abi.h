@@ -1,16 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
- * MiSTerStation menu core: compositor descriptor ABI, version 1.7.
+ * MiSTerStation menu core: the ABI between MiSTerStation and the core,
+ * version 1.0: the compositor's descriptor table and status block (this
+ * file), the rasterizer's control block, command list and status
+ * (mst_raster.h).
  *
  * The descriptor table is 256 bytes at physical address MST_DESC_ADDR,
  * little-endian 32-bit fields. The core reads it once per frame during its
- * vertical blank and writes a status block at MST_STAT_ADDR (40 bytes, 112
- * from the 2.2 core: the underrun events). From
- * 1.6 the table may point to a sprite block (sprite descriptors and their
- * palettes), read in the same vertical blank; from 1.7 a second picture
- * layer's descriptor at MST_L2_ADDR, valid with MST_FLAG_LAYER2. See
- * docs/compositor-abi.md
- * for the rules (sequence lock, alignment, limits).
+ * vertical blank, with the second picture layer's descriptor at
+ * MST_L2_ADDR when MST_FLAG_LAYER2 is set, and writes a status block at
+ * MST_STAT_ADDR. See docs/compositor-abi.md for the rules (sequence lock,
+ * alignment, limits). Words and bits said to be reserved are written 0 and
+ * ignored by the reader.
  *
  * Copyright (C) 2026 MiSTerStation contributors
  */
@@ -22,7 +23,7 @@
 #define MST_DESC_ADDR      0x21800000u
 #define MST_DESC_SIZE      256u
 #define MST_STAT_ADDR      (MST_DESC_ADDR + 0x100u)
-#define MST_STAT_SIZE      112u   /* 40 before the 2.2 core (MST_S_EV_COUNT, MST_S_EVENTS) */
+#define MST_STAT_SIZE      112u
 
 /* Free DDR the core never touches, for MiSTerStation's buffers. */
 #define MST_BUF0_ADDR      (MST_DESC_ADDR + 0x1000u)   /* to 0x21FFFFFF */
@@ -31,9 +32,9 @@
 #define MST_BUF1_SIZE      (0x24000000u - 0x237BB000u)
 
 /* Where a layer read from the table may lie: the two free regions, Main's
- * framebuffers between them and, from 1.4, the cores' DDR3 after them
+ * framebuffers between them and the cores' DDR3 after them
  * (MST_CLEAR_ADDR to 0x3FFFFFFF: the core clears it when it is loaded). A
- * layer outside is left out (1.2). */
+ * layer outside is left out. */
 #define MST_LAYER_MIN      MST_BUF0_ADDR
 #define MST_LAYER_END      0x40000000u
 
@@ -45,8 +46,8 @@
 
 #define MST_MAGIC          0x4354534Du   /* "MSTC" */
 #define MST_STAT_MAGIC     0x5354534Du   /* "MSTS" */
-#define MST_VERSION        0x00010007u   /* the table's: major 1, minor 7 (1.1: CRC-32 checksum, 1.2: layers bounded, 1.3: clear status, 1.4: layers in the cores' DDR3, 1.5: bilinear background, read through a second port, 1.6: sprite layer, 1.7: layer 2); a core takes any 1.x table */
-#define MST_CORE_VERSION   0x00020002u   /* the core's (status words 0x104 and the rasterizer's): 2.0, 1.8's features without 1.6's sprite layer (the table's sprite words ignored); 2.1, the rasterizer's turned triangles (AFFINE); 2.2, the underrun events in the status block */
+#define MST_VERSION        0x00010000u   /* 1.0: the table's, the compositor's status's and the rasterizer's
+                                            status's; the core takes a table of any 1.x */
 
 /* header */
 #define MST_OFF_MAGIC      0x000
@@ -55,16 +56,15 @@
 #define MST_OFF_FLAGS      0x00C
 #define MST_OFF_BG_COLOR   0x010   /* 0x00RRGGBB */
 #define MST_OFF_LFB_GUARD  0x014   /* 0, or LFB width | height << 16 */
-#define MST_OFF_SPR_LIST   0x018   /* 1.6 - 1.7: physical address of the sprite block (8-byte aligned), or 0; ignored by 2.0 */
-#define MST_OFF_SPR_CTRL   0x01C   /* 1.6: sprites [6:0] (0 - 64), palettes [10:8] (0 - 4) */
+/* 0x018 - 0x01F: reserved */
 
 #define MST_FLAG_ENABLE         (1u << 0)
 #define MST_FLAG_VIDEO_ABOVE_UI (1u << 1)
-/* 1.7: the descriptor at MST_L2_ADDR is valid (layer 2, right over the
- * background); written as zero before 1.7, so the core ignores it */
+/* the descriptor at MST_L2_ADDR is valid (layer 2, right over the
+ * background); without it the core does not read it */
 #define MST_FLAG_LAYER2         (1u << 2)
 
-/* 1.7: layer 2, the background's twin, laid out as an RGB layer (MST_L_*
+/* layer 2, the background's twin, laid out as an RGB layer (MST_L_*
  * offsets, BILINEAR as the background's), in the table's page */
 #define MST_L2_ADDR        (MST_DESC_ADDR + 0x200u)
 #define MST_L2_SIZE        64u
@@ -87,8 +87,8 @@
 #define MST_CTRL_FOLLOW_LFB     (1u << 1)
 #define MST_CTRL_FMT(f)         (((uint32_t)(f) & 7u) << 4)
 #define MST_CTRL_SWAP_RB        (1u << 8)
-/* 1.5, background layer only: bilinear sampling (sub-pixel positions, as
- * the video layer), else nearest; reserved (0) on the UI layer */
+/* background and layer 2 only: bilinear sampling (sub-pixel positions, as
+ * the video layer), else nearest; reserved on the UI layer */
 #define MST_CTRL_BILINEAR       (1u << 9)
 #define MST_CTRL_OPACITY(o)     (((uint32_t)(o) & 0xFFu) << 16)
 
@@ -127,29 +127,6 @@ enum mst_rgb_fmt {
 #define MST_C_B            0x0C   /* c_by | c_bu << 16 */
 #define MST_C_BV_YOFF      0x10   /* c_bv | y_off << 16 */
 
-/* 1.6: the sprite layer. The table's spr_list points to a sprite block:
- * MST_SPR_MAX descriptors of MST_SPR_SIZE bytes (the first spr_count are
- * read), then, at MST_SPR_PAL_OFF, spr_npal palettes of 256 u32
- * 0xAARRGGBB entries. The block (MST_SPR_PAL_OFF + npal * MST_SPR_PAL_SIZE
- * bytes) must lie in the regions. A sprite descriptor is laid out as an
- * RGB layer (MST_L_* offsets, 64 bytes) with PAL in ctrl[11:10]. */
-#define MST_SPR_SIZE       64u
-#define MST_SPR_MAX        64u
-#define MST_SPR_PAL_OFF    0x1000u
-#define MST_SPR_PAL_SIZE   0x400u
-#define MST_SPR_PAL_MAX    4u
-#define MST_SPR_LINE_MAX   8u      /* sprites drawn on one output line */
-#define MST_SPR_ROW_MAX    1024u   /* bytes of a sprite row, with its first word's offset */
-#define MST_SPR_CTRL(n, npal)  (((uint32_t)(n) & 0x7Fu) | ((uint32_t)(npal) & 7u) << 8)
-#define MST_CTRL_PAL(p)    (((uint32_t)(p) & 3u) << 10)
-
-enum mst_spr_fmt {
-	/* 0 - 4: enum mst_rgb_fmt */
-	MST_FMT_ARGB4444 = 5,   /* u16 AAAARRRRGGGGBBBB, straight alpha */
-	MST_FMT_PAL8 = 6,       /* 8-bit index into palette PAL, entries straight alpha */
-	MST_FMT_PPAL8 = 7       /* 8-bit index, entries premultiplied */
-};
-
 /* status block, written by the core after each read */
 #define MST_S_MAGIC        0x00
 #define MST_S_VERSION      0x04
@@ -160,11 +137,11 @@ enum mst_spr_fmt {
 #define MST_S_OUT_SIZE     0x18   /* output width | height << 16 */
 #define MST_S_LFB_SIZE     0x1C   /* Main's framebuffer width | height << 16 */
 #define MST_S_CHECKSUM     0x20   /* CRC-32 of the last composed frame (mst_frame_checksum) */
-#define MST_S_CLEAR_CYCLES 0x24   /* 1.3: the DDR3 clear's length in 133.33 MHz clocks (counting until done) */
-#define MST_S_EV_COUNT     0x28   /* 2.2: underrun events since the core started (written after the events) */
-#define MST_S_EVENTS       0x30   /* 2.2: the last MST_EV_SLOTS events, event n at slot n % MST_EV_SLOTS */
+#define MST_S_CLEAR_CYCLES 0x24   /* the DDR3 clear's length in 133.33 MHz clocks (counting until done) */
+#define MST_S_EV_COUNT     0x28   /* underrun events since the core started (written after the events) */
+#define MST_S_EVENTS       0x30   /* the last MST_EV_SLOTS events, event n at slot n % MST_EV_SLOTS */
 
-/* 2.2: an underrun event, a run of consecutive late lines of one frame:
+/* an underrun event, a run of consecutive late lines of one frame:
  * two 64-bit words, the first ending at +8 */
 #define MST_EV_SLOTS       4u
 #define MST_EV_BYTES       16u
@@ -192,16 +169,15 @@ enum mst_spr_fmt {
 #define MST_ST_BAD_MAGIC   (1u << 5)
 #define MST_ST_DISABLED    (1u << 6)
 #define MST_ST_NOISE       (1u << 7)
-#define MST_ST_REJ_UI      (1u << 8)    /* 1.2: the UI layer lies outside the regions */
-#define MST_ST_REJ_BG      (1u << 9)    /* 1.2: the background layer, likewise */
-#define MST_ST_REJ_VIDEO   (1u << 10)   /* 1.2: a video plane, likewise */
-#define MST_ST_DDR_CLEARED (1u << 11)   /* 1.3: the DDR3 from MST_CLEAR_ADDR is cleared since the core's load */
-#define MST_ST_SDR_CLEARED (1u << 12)   /* 1.3: the SDRAM's first 32 MiB, likewise */
-#define MST_ST_REJ_SPRLIST (1u << 13)   /* 1.6: the sprite block lies outside the regions: no sprites */
-#define MST_ST_REJ_SPRITE  (1u << 14)   /* 1.6: a sprite is left out (outside the regions, rows too long, palette not loaded) */
-#define MST_ST_REJ_LAYER2  (1u << 15)   /* 1.7: layer 2 lies outside the regions */
+#define MST_ST_REJ_UI      (1u << 8)    /* the UI layer lies outside the regions */
+#define MST_ST_REJ_BG      (1u << 9)    /* the background layer, likewise */
+#define MST_ST_REJ_VIDEO   (1u << 10)   /* a video plane, likewise */
+#define MST_ST_DDR_CLEARED (1u << 11)   /* the DDR3 from MST_CLEAR_ADDR is cleared since the core's load */
+#define MST_ST_SDR_CLEARED (1u << 12)   /* the SDRAM's first 32 MiB, likewise */
+/* bits 13 and 14: reserved */
+#define MST_ST_REJ_LAYER2  (1u << 15)   /* layer 2 lies outside the regions */
 
-/* 1.3: what the core clears with zeros when it is loaded, as the official
+/* what the core clears with zeros when it is loaded, as the official
  * menu core does (it clears them while Main hides its framebuffer) */
 #define MST_CLEAR_ADDR     0x24000000u   /* DDR3, to 0x3FFFFFFF */
 #define MST_CLEAR_SIZE     0x1C000000u

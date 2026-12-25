@@ -164,8 +164,6 @@ void mst_desc_pack(const struct mst_desc *d, uint8_t out[MST_DESC_SIZE])
 	put32(out + MST_OFF_FLAGS, d->flags);
 	put32(out + MST_OFF_BG_COLOR, d->bg_color & 0xFFFFFF);
 	put32(out + MST_OFF_LFB_GUARD, d->lfb_guard);
-	put32(out + MST_OFF_SPR_LIST, d->spr_list);
-	put32(out + MST_OFF_SPR_CTRL, MST_SPR_CTRL(d->spr_count, d->spr_npal));
 	pack_rgb(&d->ui, out + MST_OFF_UI);
 	pack_rgb(&d->bg, out + MST_OFF_BG);
 
@@ -205,9 +203,6 @@ void mst_desc_unpack(const uint8_t in[MST_DESC_SIZE], struct mst_desc *d)
 	d->flags = get32(in + MST_OFF_FLAGS);
 	d->bg_color = get32(in + MST_OFF_BG_COLOR) & 0xFFFFFF;
 	d->lfb_guard = get32(in + MST_OFF_LFB_GUARD);
-	d->spr_list = get32(in + MST_OFF_SPR_LIST);
-	d->spr_count = get32(in + MST_OFF_SPR_CTRL) & 0x7F;
-	d->spr_npal = (get32(in + MST_OFF_SPR_CTRL) >> 8) & 7;
 	unpack_rgb(in + MST_OFF_UI, &d->ui);
 	unpack_rgb(in + MST_OFF_BG, &d->bg);
 
@@ -258,39 +253,6 @@ void mst_layer2_unpack(const uint8_t in[MST_L2_SIZE], struct mst_desc *d)
 	unpack_rgb(in, &d->layer2);
 }
 
-uint32_t mst_sprite_bpp(unsigned fmt)
-{
-	return fmt <= 2 ? 4 : fmt <= 5 ? 2 : 1;
-}
-
-void mst_sprite_pack(const struct mst_sprite *sp, uint8_t out[MST_SPR_SIZE])
-{
-	struct mst_rgb_layer l;
-	memset(&l, 0, sizeof(l));
-	memset(out, 0, MST_SPR_SIZE);
-	l.enable = sp->enable; l.swap_rb = sp->swap_rb; l.bilinear = sp->bilinear;
-	l.fmt = sp->fmt; l.opacity = sp->opacity;
-	l.base = sp->base; l.stride = sp->stride;
-	l.src_w = sp->src_w; l.src_h = sp->src_h; l.dst_x = sp->dst_x; l.dst_y = sp->dst_y;
-	l.dst_w = sp->dst_w; l.dst_h = sp->dst_h;
-	l.step_x = sp->step_x; l.step_y = sp->step_y; l.offs_x = sp->offs_x; l.offs_y = sp->offs_y;
-	pack_rgb(&l, out);
-	put32(out + MST_L_CTRL, get32(out + MST_L_CTRL) | MST_CTRL_PAL(sp->pal));
-}
-
-void mst_sprite_unpack(const uint8_t in[MST_SPR_SIZE], struct mst_sprite *sp)
-{
-	struct mst_rgb_layer l;
-	unpack_rgb(in, &l);
-	memset(sp, 0, sizeof(*sp));
-	sp->enable = l.enable; sp->swap_rb = l.swap_rb; sp->bilinear = l.bilinear;
-	sp->fmt = l.fmt; sp->opacity = l.opacity; sp->pal = (get32(in + MST_L_CTRL) >> 10) & 3;
-	sp->base = l.base; sp->stride = l.stride;
-	sp->src_w = l.src_w; sp->src_h = l.src_h; sp->dst_x = l.dst_x; sp->dst_y = l.dst_y;
-	sp->dst_w = l.dst_w; sp->dst_h = l.dst_h;
-	sp->step_x = l.step_x; sp->step_y = l.step_y; sp->offs_x = l.offs_x; sp->offs_y = l.offs_y;
-}
-
 /* ---- whole frame --------------------------------------------------------- */
 
 static int lfb_fmt32(unsigned fmt) { return (fmt & 7) == 6; }
@@ -339,14 +301,6 @@ static int layer_bounded(uint32_t base, uint32_t w, uint32_t h, uint32_t stride,
 	return w && h && base >= MST_LAYER_MIN && end <= MST_LAYER_END;
 }
 
-/* the core modelled has the sprite layer (1.6 - 1.7), or not (2.0) */
-static int model_sprites = 1;
-
-void mst_ref_set_sprites(int on)
-{
-	model_sprites = on;
-}
-
 void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, struct mst_config *cfg)
 {
 	uint8_t raw[MST_DESC_SIZE];
@@ -387,8 +341,6 @@ void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, st
 
 	if (def) {
 		struct mst_rgb_layer *ui = &cfg->layer[0];
-		cfg->spr_n = 0;
-		cfg->spr_npal = 0;
 		cfg->desc_mode = 0;
 		cfg->noise = !s->en;
 		cfg->bg_color = 0;
@@ -417,7 +369,7 @@ void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, st
 	cfg->layer[1] = d.bg;
 	cfg->layer[0].bilinear = 0;   /* the UI is nearest (bit 9 reserved there) */
 	cfg->layer[1].follow_lfb = 0;
-	/* 1.7: layer 2, read in the same vertical blank when the flag says so */
+	/* layer 2, read in the same vertical blank when the flag says so */
 	memset(&cfg->layer[2], 0, sizeof(cfg->layer[2]));
 	if (d.flags & MST_FLAG_LAYER2) {
 		uint8_t l2[MST_L2_SIZE];
@@ -453,43 +405,6 @@ void mst_ref_config(const struct mst_frame *f, const struct mst_config *prev, st
 		    !layer_bounded(v->base_u, cw, ch, v->stride_c, cw) || !layer_bounded(v->base_v, cw, ch, v->stride_c, cw)) {
 			cfg->video.enable = 0;
 			cfg->state |= MST_ST_REJ_VIDEO;
-		}
-	}
-
-	/* 1.6: the sprite block, read in the same vertical blank (2.0: no
-	 * sprite layer, the block ignored) */
-	cfg->spr_n = 0;
-	cfg->spr_npal = 0;
-	if (d.spr_count && model_sprites) {
-		uint32_t n = d.spr_count > MST_SPR_MAX ? MST_SPR_MAX : d.spr_count;
-		uint32_t npal = d.spr_npal > MST_SPR_PAL_MAX ? MST_SPR_PAL_MAX : d.spr_npal;
-		uint32_t list = d.spr_list & ~7u;
-		uint64_t end = (uint64_t)list + MST_SPR_PAL_OFF + npal * MST_SPR_PAL_SIZE;
-		if (list < MST_LAYER_MIN || end > MST_LAYER_END) {
-			cfg->state |= MST_ST_REJ_SPRLIST;
-		} else {
-			cfg->spr_n = n;
-			cfg->spr_npal = npal;
-			cfg->spr_pal = list + MST_SPR_PAL_OFF;
-			for (uint32_t i = 0; i < n; i++) {
-				uint8_t raw[MST_SPR_SIZE];
-				struct mst_sprite *sp = &cfg->spr[i];
-				for (uint32_t b = 0; b < MST_SPR_SIZE; b++)
-					raw[b] = f->rd(f->ctx, list + i * MST_SPR_SIZE + b);
-				mst_sprite_unpack(raw, sp);
-				cfg->spr_ok[i] = 0;
-				if (!sp->enable)
-					continue;
-				{
-					uint32_t bytes = sp->src_w * mst_sprite_bpp(sp->fmt);
-					uint32_t off = (sp->stride & 7) ? 7 : (sp->base & 7);
-					int ok = layer_bounded(sp->base, sp->src_w, sp->src_h, sp->stride, bytes) &&
-					         bytes + off <= MST_SPR_ROW_MAX && (sp->fmt < MST_FMT_PAL8 || sp->pal < npal);
-					cfg->spr_ok[i] = ok;
-					if (!ok)
-						cfg->state |= MST_ST_REJ_SPRITE;
-				}
-			}
 		}
 	}
 }
@@ -555,7 +470,7 @@ static void rgb_texel(const struct mst_frame *f, const struct mst_rgb_layer *l, 
 	px[3] = a;
 }
 
-/* the layer's pixel at output (x, y): nearest, or (1.5, background)
+/* the layer's pixel at output (x, y): nearest, or (background, layer 2)
  * bilinear over the four decoded neighbours, each channel (alpha too) as
  * the video's planes */
 static void rgb_pixel(const struct mst_frame *f, const struct mst_rgb_layer *l, uint32_t x, uint32_t y,
@@ -606,111 +521,6 @@ static void video_pixel(const struct mst_frame *f, const struct mst_video_layer 
 	mst_yuv_to_rgb(&v->csc, Y, U, V, rgb);
 }
 
-/* 1.6: one pixel of a sprite's source, decoded to R, G, B, A: the RGB
- * layers' formats, ARGB4444, or an 8-bit index into one of the block's
- * palettes (0xAARRGGBB entries); SWAP_RB exchanges red and blue in all */
-static void sprite_texel(const struct mst_frame *f, const struct mst_config *cfg, const struct mst_sprite *sp,
-                         uint32_t line, uint32_t idx, uint8_t px[4])
-{
-	uint32_t bpp = mst_sprite_bpp(sp->fmt);
-	uint32_t addr = sp->base + line * sp->stride + idx * bpp, p = 0;
-	uint8_t r = 0, g = 0, b = 0, a = 0;
-
-	for (uint32_t i = 0; i < bpp; i++)
-		p |= (uint32_t)f->rd(f->ctx, addr + i) << (8 * i);
-	if (sp->fmt >= MST_FMT_PAL8) {
-		uint32_t e = cfg->spr_pal + sp->pal * MST_SPR_PAL_SIZE + 4 * p;
-		p = f->rd(f->ctx, e) | (uint32_t)f->rd(f->ctx, e + 1) << 8 | (uint32_t)f->rd(f->ctx, e + 2) << 16 |
-		    (uint32_t)f->rd(f->ctx, e + 3) << 24;
-	}
-	switch (sp->fmt) {
-	case 0: case 1: case 2: case 6: case 7:
-		r = (uint8_t)(p >> 16);
-		g = (uint8_t)(p >> 8);
-		b = (uint8_t)p;
-		a = sp->fmt == 0 ? 255 : (uint8_t)(p >> 24);
-		break;
-	case 3:
-		r = (uint8_t)((p >> 11 & 31) << 3 | (p >> 13 & 7));
-		g = (uint8_t)((p >> 5 & 63) << 2 | (p >> 9 & 3));
-		b = (uint8_t)((p & 31) << 3 | (p >> 2 & 7));
-		a = 255;
-		break;
-	case 4:
-		r = (uint8_t)((p >> 10 & 31) << 3 | (p >> 12 & 7));
-		g = (uint8_t)((p >> 5 & 31) << 3 | (p >> 7 & 7));
-		b = (uint8_t)((p & 31) << 3 | (p >> 2 & 7));
-		a = (p >> 15) & 1 ? 255 : 0;
-		break;
-	default: /* 5: ARGB4444 */
-		a = (uint8_t)((p >> 12 & 15) * 17);
-		r = (uint8_t)((p >> 8 & 15) * 17);
-		g = (uint8_t)((p >> 4 & 15) * 17);
-		b = (uint8_t)((p & 15) * 17);
-		break;
-	}
-	if (sp->swap_rb) {
-		uint8_t t = r;
-		r = b;
-		b = t;
-	}
-	px[0] = r;
-	px[1] = g;
-	px[2] = b;
-	px[3] = a;
-}
-
-/* a sprite's pixel at its n-th pixel of line y: the background's
- * positions, nearest or bilinear */
-static void sprite_pixel(const struct mst_frame *f, const struct mst_config *cfg, const struct mst_sprite *sp,
-                         uint32_t n, uint32_t y, uint8_t px[4])
-{
-	uint32_t ay = sp->offs_y + (y - sp->dst_y) * sp->step_y;
-	uint32_t ax = sp->offs_x + n * sp->step_x;
-
-	if (sp->bilinear) {
-		uint32_t x0, x1, y0, y1;
-		uint8_t fx, fy, t[4][4];
-		mst_bilinear_index((int32_t)ax, sp->src_w, &x0, &x1, &fx);
-		mst_bilinear_index((int32_t)ay, sp->src_h, &y0, &y1, &fy);
-		sprite_texel(f, cfg, sp, y0, x0, t[0]);
-		sprite_texel(f, cfg, sp, y0, x1, t[1]);
-		sprite_texel(f, cfg, sp, y1, x0, t[2]);
-		sprite_texel(f, cfg, sp, y1, x1, t[3]);
-		for (int c = 0; c < 4; c++)
-			px[c] = mst_bilinear(t[0][c], t[1][c], t[2][c], t[3][c], fx, fy);
-		return;
-	}
-	sprite_texel(f, cfg, sp, mst_nearest_index((int32_t)ay, sp->src_h), mst_nearest_index((int32_t)ax, sp->src_w),
-	             px);
-}
-
-/* The sprite layer's pixels of line y (1.6): the line's spans are the
- * first MST_SPR_LINE_MAX drawn sprites (list order) whose rows hold y. A
- * walker goes along the line: at each pixel x it starts the next span when
- * that span's dst_x <= x (one span per pixel), which then draws from x on
- * (its n-th pixel at x + n) until its dst_x + dst_w; a span started cuts
- * the one before it. Sprites listed by increasing dst_x start at their
- * dst_x. spr[x] gets the span's index or -1, n[x] the pixel's n. */
-static void sprite_line(const struct mst_config *cfg, uint32_t y, uint32_t w, int *spr, uint32_t *n)
-{
-	int span[MST_SPR_LINE_MAX], ns = 0, p = 0, cur = -1;
-	uint32_t x0 = 0, x1 = 0;
-
-	for (uint32_t i = 0; i < cfg->spr_n && ns < (int)MST_SPR_LINE_MAX; i++)
-		if (cfg->spr_ok[i] && inside(y, cfg->spr[i].dst_y, cfg->spr[i].dst_h))
-			span[ns++] = (int)i;
-	for (uint32_t x = 0; x < w; x++) {
-		if (p < ns && cfg->spr[span[p]].dst_x <= x) {
-			cur = span[p++];
-			x0 = x;
-			x1 = cfg->spr[cur].dst_x + cfg->spr[cur].dst_w;
-		}
-		spr[x] = (cur >= 0 && x < x1) ? cur : -1;
-		n[x] = x - x0;
-	}
-}
-
 static void over(uint8_t d[3], const uint8_t s[3], uint8_t a, uint8_t op, int premul)
 {
 	for (int i = 0; i < 3; i++)
@@ -721,8 +531,6 @@ void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, ui
 {
 	const struct mst_rgb_layer *ui = &cfg->layer[0], *bg = &cfg->layer[1], *l2 = &cfg->layer[2];
 	const struct mst_video_layer *v = &cfg->video;
-	static int spr[MST_MAX_OUT_W];
-	static uint32_t sn[MST_MAX_OUT_W];
 
 	for (uint32_t y = 0; y < f->out_h; y++) {
 		int ui_y = ui->enable && inside(y, ui->dst_y, ui->dst_h);
@@ -730,13 +538,11 @@ void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, ui
 		int l2_y = l2->enable && inside(y, l2->dst_y, l2->dst_h);
 		int v_y = v->enable && inside(y, v->dst_y, v->dst_h);
 
-		sprite_line(cfg, y, f->out_w < MST_MAX_OUT_W ? f->out_w : MST_MAX_OUT_W, spr, sn);
 		for (uint32_t x = 0; x < f->out_w; x++) {
 			uint8_t *o = rgb + 3 * (y * f->out_w + x);
-			uint8_t px[4], vid[3], sp[4];
+			uint8_t px[4], vid[3];
 			int ui_in = ui_y && inside(x, ui->dst_x, ui->dst_w);
 			int v_in = v_y && inside(x, v->dst_x, v->dst_w);
-			const struct mst_sprite *s = x < MST_MAX_OUT_W && spr[x] >= 0 ? &cfg->spr[spr[x]] : NULL;
 
 			if (cfg->noise) {
 				if (f->scaler)
@@ -753,7 +559,7 @@ void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, ui
 				rgb_pixel(f, bg, x, y, px);
 				over(o, px, px[3], (uint8_t)bg->opacity, bg->fmt == MST_FMT_PARGB8888);
 			}
-			/* 1.7: layer 2, right over the background */
+			/* layer 2, right over the background */
 			if (l2_y && inside(x, l2->dst_x, l2->dst_w)) {
 				rgb_pixel(f, l2, x, y, px);
 				over(o, px, px[3], (uint8_t)l2->opacity, l2->fmt == MST_FMT_PARGB8888);
@@ -763,24 +569,15 @@ void mst_ref_compose(const struct mst_frame *f, const struct mst_config *cfg, ui
 				video_pixel(f, v, x, y, vid);
 			if (ui_in)
 				rgb_pixel(f, ui, x, y, px);
-			if (s)
-				sprite_pixel(f, cfg, s, sn[x], y, sp);
 
-			/* the sprites lie right under the UI: background, video,
-			 * sprites, UI, or with VIDEO_ABOVE_UI background, sprites,
-			 * UI, video */
+			/* the video, then the UI, or with VIDEO_ABOVE_UI the UI,
+			 * then the video */
 			if (!cfg->video_above_ui) {
 				if (v_in)
 					over(o, vid, 255, (uint8_t)v->opacity, 0);
-				if (s)
-					over(o, sp, sp[3], (uint8_t)s->opacity,
-					     s->fmt == MST_FMT_PARGB8888 || s->fmt == MST_FMT_PPAL8);
 				if (ui_in)
 					over(o, px, px[3], (uint8_t)ui->opacity, ui->fmt == MST_FMT_PARGB8888);
 			} else {
-				if (s)
-					over(o, sp, sp[3], (uint8_t)s->opacity,
-					     s->fmt == MST_FMT_PARGB8888 || s->fmt == MST_FMT_PPAL8);
 				if (ui_in)
 					over(o, px, px[3], (uint8_t)ui->opacity, ui->fmt == MST_FMT_PARGB8888);
 				if (v_in)

@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
- * MiSTerStation menu core: the textured-quad rasterizer (phase P0 of
- * MiSTerStation's docs/research/mister-fpga-rasterizer.md), its command
- * list ABI (1.7-draft) and its bit-exact reference model.
+ * MiSTerStation menu core: the textured-quad rasterizer, its part of the
+ * ABI (version MST_VERSION) and its bit-exact reference model.
  *
  * The rasterizer draws a list of axis-aligned quads (solid or textured,
- * nearest or bilinear, tinted, blended source-over or copied) into a
+ * nearest or bilinear, tinted, blended source-over or copied) and turned
+ * textured triangles into a
  * rectangle of a page in DDR, band by band in an on-chip band buffer, each
  * output pixel written to DDR once. MiSTerStation (or the board tool)
  * writes the list, then a new sequence number into the control block; the
@@ -14,10 +14,9 @@
  * The per-pixel arithmetic is the software renderer's
  * (src/core/renderer/software.rs in MiSTerStation): mul255, llvmpipe's
  * two-step 8-bit lerp, the source-over blend with or without the kept
- * alpha. The texel coordinates are 16.16 steppers (the study's "motion
- * mode"): nearest columns are the software's own stepping, rows and
- * bilinear taps approximate its per-row and per-column floats (exact
- * tables are phase P2).
+ * alpha. A quad's texel coordinates are 16.16 steppers: nearest columns
+ * are the software's own stepping, rows and bilinear taps approximate its
+ * per-row and per-column floats.
  *
  * Copyright (C) 2026 MiSTerStation contributors
  */
@@ -41,7 +40,6 @@ extern "C" {
 
 #define MST_RC_MAGIC       0x5254534Du   /* "MSTR", at MST_RC_MAGIC_OFF */
 #define MST_RS_MAGIC       0x5352534Du   /* "MSRS" */
-#define MST_R_VERSION      0x00020002u   /* the core's, 2.2 (2.0: 1.8-draft before the sprite layer went, the P0 - P2 prototype; 2.1: AFFINE; 2.2: the compositor's underrun events) */
 
 /* control block */
 #define MST_RC_SEQ         0x00   /* a value other than the status's seq starts a frame */
@@ -60,7 +58,7 @@ extern "C" {
 #define MST_RS_VERSION     0x04
 #define MST_RS_SEQ         0x08   /* the last frame drawn or refused */
 #define MST_RS_STATE       0x0C   /* bit 0: the frame was refused (control block); bit 1: stopped by the
-                                     watchdog (core 2.2 from 2026-12-10); bits 31:16 quads refused */
+                                     watchdog; bits 31:16 quads refused */
 #define MST_RS_QUADS       0x10   /* quads drawn */
 #define MST_RS_BUSY        0x14   /* clocks (133.33 MHz) from the start to the last write */
 #define MST_RS_WAIT        0x18   /* clocks the pixel pipeline waited for texture rows */
@@ -74,7 +72,7 @@ extern "C" {
 
 #define MST_RS_ST_REFUSED  (1u << 0)
 /* the frame made no progress for 2^24 clocks (126 ms) and was stopped,
- * partly written (a safety net: never seen since the band-end fix) */
+ * partly written (a safety net: no known cause) */
 #define MST_RS_ST_ABORTED  (1u << 1)
 
 /* The rate cap (flags bits 15:8, n): 0 none (the core's 853 MB/s pacing a
@@ -83,7 +81,7 @@ extern "C" {
  * the core's own pacing). Each of its bursts adds its beats to a debt
  * paid back 4 / n a clock; it asks for the port again once the debt is
  * paid. It changes no pixel. MiSTerStation sets it while the compositor
- * scans a full-size page out (P2): a 1080p page reads 498 MB/s on ram1. */
+ * scans a full-size page out: a 1080p page reads 498 MB/s on ram1. */
 #define MST_RC_PACE(n)     (((uint32_t)(n) & 0xFFu) << 8)
 #define MST_RC_PACE_OF(f)  (((f) >> 8) & 0xFFu)
 
@@ -108,7 +106,7 @@ extern "C" {
 #define MST_RQ_OP_MASK     0xFu
 #define MST_RQ_OP_NOP      0u
 #define MST_RQ_OP_QUAD     1u
-#define MST_RQ_OP_AFFINE   2u   /* a turned textured triangle: spans and starts from a row table (P3) */
+#define MST_RQ_OP_AFFINE   2u   /* a turned textured triangle: spans and starts from a row table */
 #define MST_RQ_TEX         (1u << 4)   /* textured, else the colour alone */
 #define MST_RQ_LINEAR      (1u << 5)   /* GL_LINEAR, else nearest */
 #define MST_RQ_BLEND(b)    (((uint32_t)(b) & 3u) << 6)
@@ -136,7 +134,7 @@ struct mst_rctl {
 	uint32_t flags, clear;
 };
 
-/* AFFINE (P3): the triangle's box [px0, px1) x [py0, py1); its row table at
+/* AFFINE: the triangle's box [px0, px1) x [py0, py1); its row table at
  * MST_RQ_TABLE, one MST_RT_SIZE entry per row py0 .. py1 - 1:
  *   +0  x0 | x1 << 16: the row's pixels [x0, x1) (page coordinates; a
  *       row with x0 >= x1, or outside [px0, px1), draws nothing)
@@ -227,11 +225,11 @@ enum mst_rscene {
 	MST_SC_SOLID,          /* eight blended solid full-area layers */
 	MST_SC_GLYPHS,         /* 1,500 small nearest quads (12x16) from an atlas */
 	MST_SC_RANDOM,         /* random quads of every kind (seeded) */
-	MST_SC_TURNED,         /* P3: a wheel of turned logos (AFFINE pairs) over a picture, Hypermax-like */
-	MST_SC_TURNED_RANDOM,  /* P3: random turned triangles of every kind (seeded), odd tables included */
-	MST_SC_TURNED_BIG,     /* P3: large turned pictures (Hypermax's card, panel and logo), the cache's reuse */
+	MST_SC_TURNED,         /* a wheel of turned logos (AFFINE pairs) over a picture, Hypermax-like */
+	MST_SC_TURNED_RANDOM,  /* random turned triangles of every kind (seeded), odd tables included */
+	MST_SC_TURNED_BIG,     /* large turned pictures (Hypermax's card, panel and logo), the cache's reuse */
 	MST_SC_EMPTY_TAIL,     /* eight blended solid layers over rows 0 - 99, the bands below without a quad
-	                          (the core's hang of 2026-12-10 before the band-end fix) */
+	                          (band ends in a row, docs/rasterizer.md) */
 	MST_SC_COUNT
 };
 

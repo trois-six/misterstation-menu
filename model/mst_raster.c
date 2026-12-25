@@ -642,7 +642,7 @@ static void scene_random(struct builder *b, struct mst_rctl *c)
 	}
 }
 
-/* P3: a triangle of page-space vertices p (pixels) and texel coordinates t
+/* a triangle of page-space vertices p (pixels) and texel coordinates t
  * (in texels of a w x h texture) as an AFFINE quad, its row table written
  * after the textures: each row's pixels whose centres lie inside (edges
  * at or above 0, `strict`: the shared edge's pixels left to the other
