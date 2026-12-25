@@ -2,7 +2,7 @@
 //
 // MiSTerStation menu core: the second DDR3 port (the Template's f2sdram
 // port ram2, 64-bit Avalon, in the core's memory clock), shared by ALSA
-// and the compositor's background layer (ABI 1.5).
+// and the compositor's picture layers (the background, layer 2).
 //
 // The Template gives ram2 to its ddr_svc, at the audio clock (24.576 MHz),
 // for ALSA's ring buffer and the scaler's 8 bpp palette. Under
@@ -17,9 +17,9 @@
 //     put on the port as soon as master B presents no command (or its
 //     command is accepted): B's commands then wait while ALSA's is on the
 //     port. Its data comes after the beats of B's bursts already accepted,
-//     which the module counts; at most INFLIGHT bursts of 64 beats, about
-//     1.5 us at the port's rate, against ALSA's 20.8 us a sample pair;
-//   * master B, the background layer's fetcher (mst_bg_fetch), with the
+//     which the module counts: at most 3 bursts of 64 beats a fetcher,
+//     under 4 us at the port's rate, against ALSA's 20.8 us a sample pair;
+//   * master B, the picture layers' two fetchers (mst_l2_arb), with the
 //     rest of the port: the read beats that are not ALSA's are B's.
 //
 // A command presented to the port is never withdrawn before it is

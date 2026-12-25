@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
- * MiSTerStation menu core: board tool of the rasterizer's prototype (ABI
- * 1.7-draft, P0; docs/rasterizer.md). Writes one of the model's synthetic
+ * MiSTerStation menu core: board tool of the rasterizer
+ * (docs/rasterizer.md). Writes one of the model's synthetic
  * scenes (textures, command list) through /dev/mem, has the core draw it
  * into the 960x540 test page, times it, and checks the CRC the core
  * computes against the model's (model/mst_raster.c, run on the ARM over a

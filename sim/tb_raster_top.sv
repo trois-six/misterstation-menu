@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// MiSTerStation menu core: the rasterizer (ABI 1.7-draft, P0) behind its
+// MiSTerStation menu core: the rasterizer behind its
 // two port arbiters, as menu.sv wires them, for the Verilator testbench
 // (tb_raster.cpp), with the ports' register stages (mst_port_reg). Each
 // port's primary master A (the compositor's chain in
@@ -13,7 +13,7 @@ module tb_raster_top
 	input             clk,
 	input             reset,
 	input             clr_done,
-	input             stop1,      // the arbiters' b_stop (2.2: the scanout short of lines)
+	input             stop1,      // the arbiters' b_stop (the scanout short of lines)
 	input             stop2,
 
 	// ram1's primary master

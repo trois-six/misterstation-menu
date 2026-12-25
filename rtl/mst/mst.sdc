@@ -13,7 +13,7 @@
 # double-registered in clk_mem (rst_v, sclr_v).
 #
 # ALSA's reads cross between the audio clock and clk_mem in mst_ram2_arb
-# (ABI 1.5: the second DDR port in clk_mem): the request toggle and the
+# (the second DDR port runs in clk_mem): the request toggle and the
 # ready toggle through three registers each, the address and the data
 # stable from their toggle on. sys_top.sdc already puts the audio PLL's
 # clock in a group exclusive of the core's PLL's, so none of it is timed.

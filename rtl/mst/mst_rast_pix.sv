@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// MiSTerStation menu core: the rasterizer's pixel pipeline (ABI
-// 1.7-draft, P0): a pixel a clock, from the row jobs the sequencer queues
+// MiSTerStation menu core: the rasterizer's pixel pipeline: a pixel a clock, from the row jobs the sequencer queues
 // (one quad's pixel row in the band) to the band buffer.
 //
 //   issue   the job's pixels left to right, the 16.16 column stepped
@@ -21,7 +20,7 @@
 //           kept alpha a + mul255(d_a, 255 - a), or the copy
 //   15      the band's write
 //
-// P3: the turned triangles' pixels (mst_rast_aff) come in at stage 6 with
+// The turned triangles' pixels (mst_rast_aff) come in at stage 6 with
 // their four texels and both weights, while no job of the queue is being
 // issued; the stages after are the same.
 //
@@ -101,7 +100,7 @@ module mst_rast_pix
 	output            st_band,      // waiting for the copy's write-out
 	output            st_empty,     // no job
 
-	// P3: the turned triangles' pixels, into stage 6 (mst_rast_aff)
+	// the turned triangles' pixels, into stage 6 (mst_rast_aff)
 	input             a_v,
 	input       [3:0] a_ry,
 	input      [10:0] a_x,
@@ -174,10 +173,10 @@ end
 reg  ok_r = 0;
 wire load = head && (!act || last_px) && ok_r && !reset;
 // (not the clock after a band's end: the write-out takes a band a clock
-// after its band_done and sees the copy busy a clock after that; two band
-// ends in a row, the second an empty band's, gave the write-out the
-// second band only, the first one's copy busy for good: the rasterizer's
-// hang of 2026-12-10)
+// after its band_done and sees the copy busy a clock after that. Two band
+// ends in a row, the second an empty band's, would give the write-out the
+// second band only and leave the first one's copy busy for good: the
+// rasterizer would hang)
 wire mark = head && h_eob && !pipe_busy && !copy_busy[dcopy] && !band_done && !reset;
 
 assign st_issue = act || a_v;
@@ -334,7 +333,7 @@ always @(posedge clk) begin
 		r_ry[k] <= r_ry[k-1]; r_x[k] <= r_x[k-1]; r_col[k] <= r_col[k-1]; r_wy[k] <= r_wy[k-1];
 		r_cpy[k] <= r_cpy[k-1]; r_keep[k] <= r_keep[k-1];
 	end
-	// P3: a turned triangle's pixel at stage 6 (stages 1 - 5 are empty then)
+	// a turned triangle's pixel at stage 6 (stages 1 - 5 are empty then)
 	if(a_v) begin
 		v[6] <= 1; vry[6] <= a_ry;
 		r_ry[6] <= a_ry; r_x[6] <= a_x; r_col[6] <= a_col; r_wy[6] <= a_wy; r_cpy[6] <= a_cpy; r_keep[6] <= a_keep;
@@ -410,7 +409,7 @@ always @(posedge clk) begin
 		else if(e_xrgb[5]) begin
 			at[31:24] = 8'hFF; bt[31:24] = 8'hFF; ab[31:24] = 8'hFF; bb[31:24] = 8'hFF;
 		end
-		// P3: a turned triangle's texels (decoded by mst_rast_aff)
+		// a turned triangle's texels (decoded by mst_rast_aff)
 		if(a_v) begin
 			at = a_t00; bt = a_t01; ab = a_t10; bb = a_t11;
 		end

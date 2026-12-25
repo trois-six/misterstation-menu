@@ -3,9 +3,9 @@
 // MiSTerStation menu core: a register stage between the core's masters and
 // an f2sdram port (Avalon, waitrequest = busy). The HPS interface's busy
 // and read data reach the masters' state machines a clock later, through
-// registers: with the rasterizer beside layer 2 (92 % of the M10K blocks)
-// the paths from the port's busy and read data into the compositor's
-// fetcher no longer met clk_mem.
+// registers: in a device this full (89 % of the M10K blocks) the paths
+// from the port's busy and read data into the compositor's fetcher are
+// too long for clk_mem.
 //
 //   * commands (a read, or a beat of a write burst) go through a FIFO of
 //     two: the masters' busy is a register, set when the FIFO will be full,

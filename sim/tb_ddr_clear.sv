@@ -35,7 +35,7 @@
 // bitstream's power-up values are checked on the synthesis report
 // (tools/check-kept.sh): Quartus, with the project's
 // ALLOW_POWER_UP_DONT_CARE, ignores those of "output reg x = 0" port
-// declarations, which removed the whole clear from the 2026-11-28 build.
+// declarations, which removes the whole clear.
 //
 // Copyright (C) 2026 MiSTerStation contributors
 

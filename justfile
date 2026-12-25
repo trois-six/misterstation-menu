@@ -4,7 +4,7 @@
 # docs/ci.md.
 #
 # The core itself (Quartus) is never built here: it is compiled on the
-# owner's PC (README.md, "Building"); `just release-rbf` only checks and
+# maintainer's PC (README.md, "Building"); `just release-rbf` only checks and
 # packages that build.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
@@ -50,7 +50,7 @@ sim:
 sim-stress: sim
     MST_BUSY=40 MST_GAP=20 MST_LAT=200 make -C sim run
 
-[doc("Rasterizer testbench (ABI 1.7-draft, P0): the RTL against the C model, under port waits and primary masters (Verilator)")]
+[doc("Rasterizer testbench: the RTL against the C model, under port waits and primary masters (Verilator)")]
 raster:
     make -C sim raster
 

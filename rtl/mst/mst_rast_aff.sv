@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // MiSTerStation menu core: the rasterizer's turned triangles (the AFFINE
-// op, phase P3 of MiSTerStation's docs/research/mister-fpga-rasterizer.md;
-// docs/rasterizer.md). For one AFFINE quad in one band, handed over by the
+// op, docs/rasterizer.md). For one AFFINE quad in one band, handed over by the
 // sequencer once the pixel pipeline's queue is empty:
 //
 //   * the quad's row table entries of the band's rows (32 bytes a row: the

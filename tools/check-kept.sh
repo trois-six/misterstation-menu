@@ -2,17 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # MiSTerStation menu core: checks on the synthesis report that Quartus
-# kept the memory clears and the arbiter's grant to them, and (ABI 1.5)
-# the second port's arbiter (ALSA's reads) and the background's fetcher,
-# and (ABI 1.8, the rasterizer) its port arbiters' grants (ABI 2.0 has no
-# sprite layer: 1.6's checks of its fetcher and arbiters are gone). The
-# simulations
-# cannot see this: Verilator applies every register's initial value, while
-# Quartus, with the project's ALLOW_POWER_UP_DONT_CARE, may choose another
-# power-up value where it ignores one (it ignores those of
-# "output reg x = 0" port declarations). A done flag powering up at 1 made
-# the 2026-11-28 build drop the whole DDR3 clear: "done" from the start,
-# 0 clocks, nothing written.
+# kept the memory clears and the arbiter's grant to them, the second
+# port's arbiter (ALSA's reads), the background's fetcher and the
+# rasterizer's port arbiters' grants. The simulations cannot see this:
+# Verilator applies every register's initial value, while Quartus, with
+# the project's ALLOW_POWER_UP_DONT_CARE, may choose another power-up
+# value where it ignores one (it ignores those of "output reg x = 0" port
+# declarations). A done flag powering up at 1 removes the whole DDR3
+# clear: "done" from the start, 0 clocks, nothing written.
 #
 #   tools/check-kept.sh [map report]    (default output_files/menu.map.rpt)
 #

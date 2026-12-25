@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // MiSTerStation menu core: one of the rasterizer's two texture row
-// fetchers (ABI 1.7-draft, P0), a 64-bit Avalon read master on one port
+// fetchers, a 64-bit Avalon read master on one port
 // (behind mst_rast_arb).
 //
 // A request is a texture row: the row cache's slot it goes to, its first

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // MiSTerStation menu core: a DDR port shared by its primary masters (A:
-// the compositor's chain, unchanged) and the rasterizer (B), which only
-// takes what A leaves (ABI 1.7-draft, the rasterizer's prototype P0).
-// One instance on each of the core's two ports, between the existing
+// the compositor's chain) and the rasterizer (B), which only takes what A
+// leaves. One instance on each of the core's two ports, between the other
 // arbiters and the port: on ram1 after mst_ddr_arb (the compositor and the
-// DDR3 clear), on ram2 after mst_ram2_arb (ALSA and the background).
+// DDR3 clear), on ram2 after mst_ram2_arb (ALSA and the picture layers).
+// A third one, without pacing, shares ram2 between the rasterizer's own
+// two readers (mst_raster).
 //
 //   * B's command goes on the port only when A presents nothing, outside
 //     A's write bursts, and the pacer is 0. The pacer is loaded at every
@@ -13,17 +14,17 @@
 //     the last beat of B's write burst with 0.25 clocks a beat: B never
 //     follows a burst sooner than the 853 MB/s cap of the core's fetchers
 //     allows (PACE = 0 removes it, for measurements);
-//   * B's own rate cap (b_pace, the control block's flags[15:8], ABI
-//     1.8-draft): with b_pace = n != 0, each of B's bursts (a read's
+//   * B's own rate cap (b_pace, the control block's flags[15:8]):
+//     with b_pace = n != 0, each of B's bursts (a read's
 //     command, a write's first beat) adds its beats to a debt paid back
 //     4 / n a clock; B is granted only once it is paid: on this port B
 //     moves at most 4 / n beats a clock on average (4,267 / n MB/s; n <= 5
 //     adds nothing to the pacer's cap), A unchanged. MiSTerStation sets it
 //     while a full-size page is scanned out;
-//   * 2.2: B gets no new command while b_stop is set (the port's
-//     scanout less than 2 lines ahead of the display, mst_compositor's
-//     tight1 / tight2): each of A's commands waiting behind one of B's
-//     bursts had made a fetcher fall behind and a line come late;
+//   * B gets no new command while b_stop is set (the port's scanout less
+//     than 2 lines ahead of the display, mst_compositor's tight1 /
+//     tight2): with each of A's commands waiting behind one of B's bursts,
+//     a fetcher short of lines would fall behind and a line come late;
 //   * the routing FIFO's 16 entries: B is granted only while its bursts
 //     in flight leave room for one more and A_MAX of A's (on ram2 the
 //     rasterizer's fetcher 2 and its AFFINE tiles keep up to 12 in flight,
@@ -38,8 +39,9 @@
 //     is accepted in that cycle.
 //
 // Read data comes back in order: a FIFO of the accepted read bursts (owner
-// and beats) routes each beat, a clock later, with the data (dout). A's masters see their own beats only
-// (mst_ddr_arb and mst_ram2_arb count them), exactly as without B.
+// and beats) routes each beat, a clock later, with the data (dout). A's
+// masters see their own beats only (mst_ddr_arb and mst_ram2_arb count
+// them), exactly as without B.
 //
 // Without B's requests nothing changes for A: its commands pass through
 // and every read beat is A's.
@@ -58,7 +60,7 @@ module mst_rast_arb #(
 (
 	input             clk,
 
-	// master A: the port's existing masters
+	// master A: the port's primary masters
 	input      [28:0] a_addr,
 	input       [7:0] a_burst,
 	input             a_rd,
@@ -79,7 +81,7 @@ module mst_rast_arb #(
 	output reg        b_dout_ready = 0,
 	output reg [63:0] dout = 0,     // the read data, for both, a clock after the port's
 	input       [7:0] b_pace,       // B's rate cap: 0 none, n: 4 / n beats a clock (static over a frame)
-	input             b_stop,       // 2.2: no new command for B (the scanout is short of lines)
+	input             b_stop,       // no new command for B (the scanout is short of lines)
 
 	// the port
 	output     [28:0] ddr_addr,

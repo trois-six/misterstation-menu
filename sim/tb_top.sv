@@ -29,12 +29,12 @@ module tb_top
 
 	input             clr_hold,
 	input             sdram_done,
-	input             rast_busy,    // 2.2: the rasterizer's activity, for the underrun events
+	input             rast_busy,    // the rasterizer's activity, for the underrun events
 	output            clr_done,
 	output     [31:0] clr_cycles,
 	output            cmp_req,     // the compositor presents a command
 	output            cmp_busy,    // and waits
-	output            tight1,      // 2.2: the scanout short of lines on each port
+	output            tight1,      // the scanout short of lines on each port
 	output            tight2,
 
 	output     [28:0] ddr_addr,

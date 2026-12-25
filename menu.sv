@@ -205,8 +205,8 @@ mst_ddr_arb ddr_arb
 	.ddr_din(p1_din), .ddr_be(p1_be), .ddr_busy(p1_busy), .ddr_dout_ready(p1_dout_ready)
 );
 
-// The second port (ram2, ABI 1.5): ALSA's reads first, the compositor's
-// background layer with the rest. sys gives the port the core's memory
+// The second port (ram2): ALSA's reads first, the compositor's picture
+// layers (the background, layer 2) with the rest. sys gives the port the core's memory
 // clock (DDRAM_CLK).
 
 wire [28:0] bg_addr;
@@ -225,12 +225,12 @@ mst_ram2_arb ram2_arb
 	.ddr_dout(x2_dout), .ddr_dout_ready(p2_dout_ready)
 );
 
-// The rasterizer (ABI 1.7-draft, P0: docs/rasterizer.md) takes what the
+// The rasterizer (docs/rasterizer.md) takes what the
 // port's masters above leave on each port (mst_rast_arb): they see their
 // own read data only, exactly as without it.
 
 wire  [7:0] r_pace;               // the rasterizer's rate cap on both ports
-wire        c_tight1, c_tight2;     // 2.2: a port's scanout is short of lines (the rasterizer waits)
+wire        c_tight1, c_tight2;     // a port's scanout is short of lines (the rasterizer waits)
 
 mst_rast_arb rast_arb1
 (
