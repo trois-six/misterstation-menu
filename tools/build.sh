@@ -23,8 +23,10 @@ cd "$(dirname "$0")/.."
 
 bin=${QUARTUS_ROOTDIR:+$QUARTUS_ROOTDIR/bin/}
 qsf=$(mktemp)
-cp menu.qsf "$qsf"
-trap 'cp "$qsf" menu.qsf; rm -f "$qsf"' EXIT
+# -p: a restored file keeps its date, or `just release-rbf` would find the
+# bitstream older than its sources
+cp -p menu.qsf "$qsf"
+trap 'cp -p "$qsf" menu.qsf; rm -f "$qsf"' EXIT
 if [ -n "${QUARTUS_THREADS:-}" ]; then
 	sed -i "s/NUM_PARALLEL_PROCESSORS ALL/NUM_PARALLEL_PROCESSORS $QUARTUS_THREADS/" menu.qsf
 fi
@@ -32,7 +34,7 @@ fi
 "${bin}quartus_sh" --flow compile menu
 # back to menu.qsf as committed before the analysis: quartus_sta 17.0.2
 # crashes at its exit (segment violation) with NUM_PARALLEL_PROCESSORS 4
-cp "$qsf" menu.qsf
+cp -p "$qsf" menu.qsf
 "${bin}quartus_sta" -t tools/sta-hdmi.tcl | grep '^HDMI clock' > output_files/hdmi.txt
 
 {

@@ -97,4 +97,4 @@ release-rbf:
 # release workflow takes the latest release's core.
 [doc("Draft GitHub release `tag` with the packaged core (after release-rbf)")]
 publish-rbf tag: release-rbf
-    gh release create {{tag}} --draft --title "{{tag}}" --notes "Menu core built on $(date -u +%F) from $(git rev-parse --short HEAD)." dist/misterstation-menu.rbf dist/misterstation-menu.rbf.sha256
+    gh release create {{tag}} --draft --title "{{tag}}" --target "$(git rev-parse HEAD)" --notes "Menu core of MiSTerStation, built from $(git rev-parse --short HEAD)." dist/misterstation-menu.rbf dist/misterstation-menu.rbf.sha256
