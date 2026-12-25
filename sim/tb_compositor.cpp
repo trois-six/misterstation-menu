@@ -10,17 +10,12 @@
 // reference model (model/mst_ref.c), which must match exactly. It also
 // checks the status block the core writes back.
 //
-// The background layer is read through a second port (ABI 1.5, ram2), with
+// The background layer is read through a second port (ram2), with
 // its own random waits, latency and gaps, which the core shares with ALSA:
 // an ALSA model in the audio clock (24.576 MHz) reads 8-byte words from a
 // ring all along, as sys/alsa.sv does (an address and a toggle, the data
 // with a ready pulse back); every word must be the memory's, and come back
 // within 10 us.
-//
-// The core is 2.0: no sprite layer (1.6 - 1.7's). The tables of the sprite
-// scenarios still point to sprite blocks, which it must ignore: the model
-// draws them without sprites (mst_ref_set_sprites(0)), and the bench counts
-// the read bursts that fall in the sprites' sources, per port: none.
 //
 // The DDR3 clear is held (the core's reset) until the 1080p scenario with
 // a 1:1 ARGB UI and a 720p video, the heaviest, then runs under it and the
@@ -52,7 +47,7 @@ extern "C" {
 
 static const uint32_t MEM_BASE = 0x20000000u;
 static const uint32_t MEM_SIZE = 0x04000000u;   // 0x20000000 - 0x23FFFFFF
-// 1.4: the last 16 MiB of the cores' DDR3, where layers may lie too
+// the last 16 MiB of the cores' DDR3, where layers may lie too
 static const uint32_t HI_BASE = 0x3F000000u;
 static const uint32_t HI_SIZE = 0x01000000u;
 
@@ -97,8 +92,8 @@ static const uint32_t ALSA_RING = MST_TEST_ADDR + 0x300000u;
 static const uint32_t ALSA_RING_SIZE = 0x10000u;
 
 // the state bits a scenario checks: all but the clears' (11, 12), which run
-// on their own
-static const uint32_t ST_MASK = 0x7FFu | MST_ST_REJ_SPRLIST | MST_ST_REJ_SPRITE | MST_ST_REJ_LAYER2;
+// on their own; the reserved ones (13, 14) must stay 0
+static const uint32_t ST_MASK = 0xFFFFu & ~(MST_ST_DDR_CLEARED | MST_ST_SDR_CLEARED);
 
 // the scaler's picture (the core's noise in the real thing)
 static void scaler_px(uint32_t x, uint32_t y, uint8_t rgb[3])
@@ -110,9 +105,6 @@ static void scaler_px(uint32_t x, uint32_t y, uint8_t rgb[3])
 static void model_scaler(void *, uint32_t x, uint32_t y, uint8_t rgb[3]) { scaler_px(x, y, rgb); }
 
 struct Read { uint32_t addr; int beats; uint64_t ready_at; };
-
-// a sprite source: its first byte, bytes, row stride
-struct SprSrc { uint32_t base, size, stride; };
 
 // the DDR3 clear's range, in 8-byte words
 static const uint32_t CLR_WORDS = MST_CLEAR_SIZE / 8;
@@ -131,10 +123,6 @@ struct Bench {
 	std::deque<Read> reads2;
 	int inflight2 = 0, max_inflight2 = 0;
 	uint64_t beats2 = 0, frame_beats2 = 0;
-	// the sprites' reads: beats per port, in the last frame, bursts across
-	// two rows (merged)
-	std::vector<SprSrc> spr_src;
-	uint64_t spr_beats[2] = { 0, 0 }, frame_spr[2] = { 0, 0 }, spr_bursts[2] = { 0, 0 }, spr_cross = 0;
 	// ALSA
 	uint64_t acyc = 0, t_aud = 0;
 	bool alsa_wait = false;
@@ -160,7 +148,7 @@ struct Bench {
 	uint64_t clr_beats = 0, clr_twice = 0, clr_bad = 0, wr_out = 0;
 	uint32_t wr_left = 0, wr_addr = 0;    // the write burst under way
 	uint64_t cmp_wait = 0, cmp_wait_max = 0, cmp_wait_beats = 0, cmp_wait_beats_max = 0;
-	// 2.2: clocks with each port's scanout short of lines, since the last check
+	// clocks with each port's scanout short of lines, since the last check
 	uint64_t tight[2] = { 0, 0 }, tight_from = 0;
 
 	Bench() : dut(new Vtb_top) {
@@ -217,16 +205,6 @@ struct Bench {
 		}
 		wr_addr += 8;
 		wr_left--;
-	}
-
-	void spr_read(int port, uint32_t a, uint32_t beats) {
-		for (const SprSrc &r : spr_src)
-			if (a >= r.base && a - r.base < r.size) {
-				spr_beats[port] += beats;
-				spr_bursts[port]++;
-				if ((a - r.base) % r.stride + 8 * beats > r.stride) spr_cross++;
-				return;
-			}
 	}
 
 	uint64_t clr_covered() const {
@@ -305,7 +283,6 @@ struct Bench {
 			if (bump_seq && a == MST_DESC_ADDR + 8 && dut->ddr_burst == 1)
 				mem.wr32(MST_DESC_ADDR + MST_OFF_SEQ, mem.rd32(MST_DESC_ADDR + MST_OFF_SEQ) + 2);
 			reads.push_back({ a, dut->ddr_burst, t });
-			spr_read(0, a, dut->ddr_burst);
 			inflight += dut->ddr_burst;
 			if (inflight > max_inflight) max_inflight = inflight;
 		}
@@ -320,7 +297,6 @@ struct Bench {
 				reads_out++;
 			}
 			reads2.push_back({ a, dut->ddr2_burst, t });
-			spr_read(1, a, dut->ddr2_burst);
 			inflight2 += dut->ddr2_burst;
 			if (inflight2 > max_inflight2) max_inflight2 = inflight2;
 		}
@@ -401,12 +377,9 @@ struct Bench {
 				frames_done++;
 				frame_beats = beats;
 				frame_beats2 = beats2;
-				frame_spr[0] = spr_beats[0];
-				frame_spr[1] = spr_beats[1];
 			}
 			beats = 0;
 			beats2 = 0;
-			spr_beats[0] = spr_beats[1] = 0;
 			in_frame = true;
 			cap_x = cap_y = 0;
 			out_w = 0;
@@ -480,7 +453,7 @@ static void write_desc(const mst_desc &d)
 	uint8_t raw[MST_DESC_SIZE], l2[MST_L2_SIZE];
 	mst_desc_pack(&d, raw);
 	for (uint32_t i = 0; i < MST_DESC_SIZE; i++) mem.wr(MST_DESC_ADDR + i, raw[i]);
-	// 1.7: layer 2's descriptor, read by the core only with MST_FLAG_LAYER2
+	// layer 2's descriptor, read by the core only with MST_FLAG_LAYER2
 	mst_layer2_pack(&d, l2);
 	for (uint32_t i = 0; i < MST_L2_SIZE; i++) mem.wr(MST_L2_ADDR + i, l2[i]);
 }
@@ -546,7 +519,7 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		printf("[%s] FAIL status checksum 00000000\n", name);
 		bad++;
 	}
-	if (mem.rd32(st + MST_S_MAGIC) != MST_STAT_MAGIC || mem.rd32(st + MST_S_VERSION) != MST_CORE_VERSION) {
+	if (mem.rd32(st + MST_S_MAGIC) != MST_STAT_MAGIC || mem.rd32(st + MST_S_VERSION) != MST_VERSION) {
 		printf("[%s] FAIL status magic/version\n", name);
 		bad++;
 	}
@@ -569,12 +542,6 @@ static mst_config check(Bench &b, const char *name, const mst_lfb &lfb, int fb_s
 		bad++;
 	}
 	g_u0 = -1;
-	// (2.0: a table's sprite block is ignored, its sources never read)
-	if (b.spr_bursts[0] || b.spr_bursts[1]) {
-		printf("[%s] FAIL the sprites' sources read: %llu + %llu bursts\n", name,
-		       (unsigned long long)b.spr_bursts[0], (unsigned long long)b.spr_bursts[1]);
-		bad++;
-	}
 	double span = (double)(b.mcyc - b.tight_from + 1);
 	printf("[%s] %s: %ux%u, %d mismatches, checksum %08x, frame %u, underruns %u, state %02x, DDR reads %.0f + %.0f MB/s at 60 Hz, "
 	       "short of lines %.2f %% + %.2f %%\n",
@@ -635,7 +602,7 @@ static int check_late(Bench &b, const char *name, const mst_lfb &lfb, uint32_t h
 	return late[1];
 }
 
-// 2.2: the underrun events since the counts eu0 and ec0, after a port
+// the underrun events since the counts eu0 and ec0, after a port
 // refusing commands for 7,000 clocks at a time: the last four (at most)
 // are runs of late lines of the layers they show, inside the frame, one
 // port's wait as long as a stall, `rast` as the bench drove it; with no
@@ -680,8 +647,6 @@ int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
 	setvbuf(stdout, nullptr, _IOLBF, 0);
-	// the 2.0 core: no sprite layer, the tables' sprite blocks ignored
-	mst_ref_set_sprites(0);
 	Bench b;
 
 	const uint32_t LFB = 0x22001000u;
@@ -723,7 +688,6 @@ int main(int argc, char **argv)
 		d.lfb_guard = 640 | 360u << 16;
 		d.ui.enable = 1; d.ui.follow_lfb = 1; d.ui.fmt = MST_FMT_ARGB8888; d.ui.opacity = 200;
 		// background: RGB565 480x270, x4, at the end of the cores' DDR3
-		// (1.4)
 		const uint32_t hi_bg = 0x40000000u - 480 * 270 * 2;
 		d.bg.enable = 1; d.bg.fmt = MST_FMT_RGB565; d.bg.opacity = 255;
 		d.bg.base = hi_bg; d.bg.stride = 480 * 2; d.bg.src_w = 480; d.bg.src_h = 270;
@@ -864,7 +828,7 @@ int main(int argc, char **argv)
 			total_fail++;
 		}
 
-		// 8b - 8e (1.5). A background of the full width under the 1:1 1080p
+		// 8b - 8l. A background of the full width under the 1:1 1080p
 		//     UI, read through the second port: XRGB8888 1921x1081 in the
 		//     cores' DDR3, bilinear, at a sub-pixel camera position (the
 		//     page of a slide), under the UI and the 720p video (port 1:
@@ -930,8 +894,7 @@ int main(int argc, char **argv)
 				prev = check(b, c.name, lfb, 1, hw, hh, &prev);
 			}
 
-			// the nearest background of 1.4 and earlier on the same page
-			// (BILINEAR clear): pixels as before 1.5
+			// the same page with BILINEAR clear: nearest
 			d.seq += 2;
 			d.bg.fmt = MST_FMT_XRGB8888; d.bg.bilinear = 0;
 			d.bg.base = pg; d.bg.stride = 1921 * 4; d.bg.src_w = 1921; d.bg.src_h = 1081;
@@ -941,7 +904,7 @@ int main(int argc, char **argv)
 			run_frames(b, 2);
 			prev = check(b, "1080p ui + 1080p xrgb nearest background", lfb, 1, hw, hh, &prev);
 
-			// 8m - 8p (1.7). Layer 2, the background's twin right over it:
+			// 8m - 8p. Layer 2, the background's twin right over it:
 			//     a cross-fade of two 1280x720 XRGB8888 pictures stretched
 			//     1.5x (a system carousel's backgrounds), the outgoing one
 			//     in the background fading out, the incoming one in layer 2
@@ -964,7 +927,7 @@ int main(int argc, char **argv)
 				d.layer2.dst_x = 24; d.layer2.dst_w = 1896;
 				write_desc(d);
 				run_frames(b, 2);
-				prev = check(b, "1.7 cross-fade: 1280x720 background + layer 2, 1:1 ui", lfb, 1, hw, hh, &prev);
+				prev = check(b, "cross-fade: 1280x720 background + layer 2, 1:1 ui", lfb, 1, hw, hh, &prev);
 
 				// the same with the 720p video over both (port 1 about 10.7 KB a line)
 				d.seq += 2;
@@ -972,7 +935,7 @@ int main(int argc, char **argv)
 				d.layer2.dst_x = 7; d.layer2.dst_w = 1913; d.layer2.offs_x += 0x5000;
 				write_desc(d);
 				run_frames(b, 2);
-				prev = check(b, "1.7 cross-fade under the 720p video and the ui", lfb, 1, hw, hh, &prev);
+				prev = check(b, "cross-fade under the 720p video and the ui", lfb, 1, hw, hh, &prev);
 
 				// the next step: the pictures swap layers, layer 2 swapped
 				// R/B, premultiplied, sliding out of the left edge (clipped
@@ -984,7 +947,7 @@ int main(int argc, char **argv)
 				d.layer2.dst_x = 0; d.layer2.dst_w = 1900; d.layer2.offs_x = pic.offs_x + 20 * (int32_t)pic.step_x;
 				write_desc(d);
 				run_frames(b, 2);
-				prev = check(b, "1.7 swapped pictures, premultiplied layer 2 off the left edge, video above", lfb, 1,
+				prev = check(b, "swapped pictures, premultiplied layer 2 off the left edge, video above", lfb, 1,
 				             hw, hh, &prev);
 
 				// layer 2 outside the regions: left out, state bit 15
@@ -994,20 +957,19 @@ int main(int argc, char **argv)
 				d.layer2.base = 0x21000000u;
 				write_desc(d);
 				run_frames(b, 2);
-				prev = check(b, "1.7 layer 2 outside the regions", lfb, 1, hw, hh, &prev);
+				prev = check(b, "layer 2 outside the regions", lfb, 1, hw, hh, &prev);
 				if (!(prev.state & MST_ST_REJ_LAYER2)) {
 					printf("[layer 2] FAIL no state bit 15\n");
 					total_fail++;
 				}
 
-				// without the flag a valid layer 2 at 0x200 is ignored (a
-				// writer of 1.6)
+				// without the flag a valid layer 2 at 0x200 is ignored
 				d.seq += 2;
 				d.layer2.base = pb;
 				d.flags &= ~MST_FLAG_LAYER2;
 				write_desc(d);
 				run_frames(b, 2);
-				prev = check(b, "1.7 layer 2 without its flag: ignored", lfb, 1, hw, hh, &prev);
+				prev = check(b, "layer 2 without its flag: ignored", lfb, 1, hw, hh, &prev);
 
 				// back to the page of 8b for what follows
 				d.seq += 2;
@@ -1017,199 +979,14 @@ int main(int argc, char **argv)
 				write_desc(d);
 			}
 
-			// 8f - 8l (1.6). The sprite layer's tables, under the DDR3 clear,
-			//     with the page on port 2 and the UI on port 1 as above: the
-			//     2.0 core ignores their sprite blocks (no sprite drawn, no
-			//     source read, state bits 13 and 14 clear)
-			{
-				const uint32_t blk = HI_BASE + 0x800000u;     // the sprite block
-				const uint32_t src = HI_BASE + 0x810000u;     // sources
-				auto spr_put = [&](int i, const mst_sprite &sp) {
-					uint8_t raw[MST_SPR_SIZE];
-					mst_sprite_pack(&sp, raw);
-					for (uint32_t k = 0; k < MST_SPR_SIZE; k++) mem.wr(blk + i * MST_SPR_SIZE + k, raw[k]);
-				};
-				auto spr_reg = [&](const mst_sprite &sp) {
-					b.spr_src.push_back({ sp.base, sp.src_h * sp.stride, sp.stride });
-				};
-				auto premul = [&](uint32_t a, uint32_t n) {   // n ARGB8888 pixels
-					for (uint32_t i = 0; i < n; i++) {
-						uint8_t al = mem.rd(a + 4 * i + 3);
-						for (int c = 0; c < 3; c++) mem.wr(a + 4 * i + c, (uint8_t)(mem.rd(a + 4 * i + c) % (al + 1)));
-					}
-				};
-				// four palettes, the last premultiplied
-				fill_random(blk + MST_SPR_PAL_OFF, MST_SPR_PAL_MAX * MST_SPR_PAL_SIZE);
-				premul(blk + MST_SPR_PAL_OFF + 3 * MST_SPR_PAL_SIZE, 256);
-
-				// 8f. A carousel: the bilinear page at a sub-pixel position,
-				//     the 720p video and the 1:1 UI, five logos of 480x167
-				//     scaled 0.6 to 1.2 at sub-pixel positions, palettized
-				//     (straight and premultiplied) and one ARGB4444, their
-				//     rows end to end (stride = row: merged bursts)
-				static const struct { uint32_t x, w, h; uint32_t step; int32_t ox, oy; unsigned fmt, pal, op; } lg[5] = {
-					{ 10, 400, 139, 0x13333, 0, 0x2000, MST_FMT_PAL8, 0, 255 },
-					{ 420, 480, 166, 0x10000, 0x4000, 0x8000, MST_FMT_PPAL8, 3, 200 },
-					{ 905, 576, 200, 0xD555, -0x2000, 0x3000, MST_FMT_PAL8, 1, 128 },
-					{ 1490, 300, 104, 0x1999A, 0x1000, 0, MST_FMT_ARGB4444, 0, 255 },
-					{ 1795, 200, 167, 0x10000, 0, 0x7000, MST_FMT_PAL8, 2, 90 },
-				};
-				b.spr_src.clear();
-				for (int i = 0; i < 5; i++) {
-					mst_sprite sp;
-					memset(&sp, 0, sizeof(sp));
-					sp.enable = 1; sp.fmt = lg[i].fmt; sp.pal = lg[i].pal; sp.opacity = lg[i].op; sp.bilinear = 1;
-					sp.src_w = 480; sp.src_h = 167; sp.stride = 480 * mst_sprite_bpp(sp.fmt);
-					sp.base = src + i * 0x30000u;
-					sp.dst_x = lg[i].x; sp.dst_y = 400; sp.dst_w = lg[i].w; sp.dst_h = lg[i].h;
-					sp.step_x = sp.step_y = lg[i].step; sp.offs_x = lg[i].ox; sp.offs_y = lg[i].oy;
-					fill_random(sp.base, sp.src_h * sp.stride);
-					spr_put(i, sp);
-					spr_reg(sp);
-				}
-				d.seq += 2;
-				d.bg.bilinear = 1; d.bg.offs_x = 0x3A10; d.bg.offs_y = 0x8E00;
-				v.enable = 1;
-				d.spr_list = blk; d.spr_count = 5; d.spr_npal = 4;
-				write_desc(d);
-				run_frames(b, 2);
-				prev = check(b, "carousel: page + 720p video + ui + 5 sprites", lfb, 1, hw, hh, &prev);
-				if (b.spr_bursts[0] || b.spr_bursts[1]) {
-					printf("[carousel] FAIL the 2.0 core read the sprites' sources\n");
-					total_fail++;
-				}
-
-				// 8g. Bandwidth: 8 ARGB4444 sprites on every line, 500 pixels
-				//     shrunk to 238 (1,000 bytes a row each: 8 KB a line on top
-				//     of the page's 7.7 KB and the UI's 7.7 KB)
-				{
-					const uint32_t hsrc = BUF0 + 0x200000u;
-					fill_random(hsrc, 500 * 1081 * 2);
-					b.spr_src.clear();
-					for (int i = 0; i < 8; i++) {
-						mst_sprite sp;
-						memset(&sp, 0, sizeof(sp));
-						sp.enable = 1; sp.fmt = MST_FMT_ARGB4444; sp.opacity = 255; sp.bilinear = 1; sp.swap_rb = i & 1;
-						sp.base = hsrc; sp.stride = 1000; sp.src_w = 500; sp.src_h = 1081;
-						sp.dst_x = 240 * i; sp.dst_y = 0; sp.dst_w = 238; sp.dst_h = 1080;
-						mst_scale_centered(500, 238, &sp.step_x, &sp.offs_x);
-						sp.step_y = 0x10000; sp.offs_y = 0x5000;
-						spr_put(i, sp);
-					}
-					b.spr_src.push_back({ hsrc, 1081 * 1000, 1000 });
-					d.seq += 2;
-					v.enable = 0;
-					d.spr_count = 8;
-					write_desc(d);
-					run_frames(b, 2);
-					prev = check(b, "8 sprites a line over the page and the ui", lfb, 1, hw, hh, &prev);
-				}
-
-				// 8h. Every format, nearest and bilinear, swapped, odd bases and
-				//     strides, scaled up and down, offsets off the source; ten
-				//     sprites on one band (the ninth and tenth left out); a
-				//     sprite cutting another, two starting together; three
-				//     left out (below the regions, a row of 1,200 bytes, its
-				//     palette not loaded): state bit 14
-				b.spr_src.clear();
-				{
-					int n = 0;
-					for (int i = 0; i < 10; i++) {
-						mst_sprite sp;
-						memset(&sp, 0, sizeof(sp));
-						sp.enable = 1; sp.fmt = (unsigned)(i % 8); sp.pal = (unsigned)(i % 3); sp.swap_rb = i % 3 == 0;
-						sp.bilinear = i & 1; sp.opacity = 255 - 17 * i;
-						uint32_t bpp = mst_sprite_bpp(sp.fmt);
-						sp.src_w = 96; sp.src_h = 64;
-						// bases off the 8-byte words, strides not multiples of 8
-						sp.base = src + 0x100000u + i * 0x8000u + (bpp == 4 ? 4 : bpp == 2 ? 2 : 3);
-						sp.stride = bpp == 4 ? 96 * 4 + 12 : bpp == 2 ? 96 * 2 + 6 : 96 + 5;
-						sp.dst_x = 10 + 160 * i; sp.dst_y = 100 + 3 * i; sp.dst_w = 150; sp.dst_h = 200 - 5 * i;
-						if (i % 3 == 0) { mst_scale_centered(96, 150, &sp.step_x, &sp.offs_x); mst_scale_centered(64, 200, &sp.step_y, &sp.offs_y); }
-						else if (i % 3 == 1) { sp.step_x = 0xB000; sp.step_y = 0x5000; sp.offs_x = -0x18000; sp.offs_y = 0x12345; }
-						else { sp.step_x = 0x14000; sp.step_y = 0x9000; sp.offs_x = 0x7FFF; sp.offs_y = -0x4000; }
-						fill_random(sp.base, sp.src_h * sp.stride);
-						if (sp.fmt == MST_FMT_PARGB8888)
-							for (uint32_t r = 0; r < sp.src_h; r++) premul(sp.base + r * sp.stride, sp.src_w);
-						spr_put(n++, sp);
-						spr_reg(sp);
-					}
-					// overlapping: A from 100 to 500, B from 300 (cuts A) to 400,
-					// C from 300 too (starts a pixel after B, cuts it), to 330
-					static const uint32_t ov[3][2] = { { 100, 400 }, { 300, 100 }, { 300, 30 } };
-					for (int i = 0; i < 3; i++) {
-						mst_sprite sp;
-						memset(&sp, 0, sizeof(sp));
-						sp.enable = 1; sp.fmt = MST_FMT_ARGB8888; sp.opacity = 230; sp.bilinear = i == 1;
-						sp.base = src + 0x200000u + i * 0x10000u; sp.stride = 256 * 4; sp.src_w = 256; sp.src_h = 50;
-						sp.dst_x = ov[i][0]; sp.dst_y = 500; sp.dst_w = ov[i][1]; sp.dst_h = 100;
-						sp.step_x = 0x8000; sp.step_y = 0x8000; sp.offs_x = 0x4000; sp.offs_y = 0x4000;
-						fill_random(sp.base, sp.src_h * sp.stride);
-						spr_put(n++, sp);
-						spr_reg(sp);
-					}
-					// left out
-					for (int i = 0; i < 3; i++) {
-						mst_sprite sp;
-						memset(&sp, 0, sizeof(sp));
-						sp.enable = 1; sp.opacity = 255; sp.src_w = 100; sp.src_h = 20;
-						sp.dst_x = 300 * i; sp.dst_y = 800; sp.dst_w = 100; sp.dst_h = 20; sp.step_x = sp.step_y = 0x10000;
-						if (i == 0) { sp.fmt = MST_FMT_RGB565; sp.base = MST_BUF0_ADDR - 0x1000; sp.stride = 200; }
-						if (i == 1) { sp.fmt = MST_FMT_ARGB4444; sp.src_w = 600; sp.base = src + 0x300000u; sp.stride = 1200; }
-						if (i == 2) { sp.fmt = MST_FMT_PAL8; sp.pal = 3; sp.base = src + 0x300000u; sp.stride = 100; }
-						spr_put(n++, sp);
-					}
-					d.seq += 2;
-					d.bg.enable = 0;
-					d.spr_count = (unsigned)n; d.spr_npal = 3;
-					write_desc(d);
-					run_frames(b, 2);
-					prev = check(b, "sprite formats, overlaps, ten on a band, three left out", lfb, 1, hw, hh, &prev);
-
-					// 8i. The same under the UI under the video (VIDEO_ABOVE_UI):
-					//     background, sprites, UI, video
-					d.seq += 2;
-					d.flags = MST_FLAG_ENABLE | MST_FLAG_VIDEO_ABOVE_UI;
-					d.bg.enable = 1;
-					v.enable = 1; v.opacity = 140;
-					write_desc(d);
-					run_frames(b, 2);
-					prev = check(b, "sprites with VIDEO_ABOVE_UI", lfb, 1, hw, hh, &prev);
-					v.opacity = 255;
-					d.flags = MST_FLAG_ENABLE;
-				}
-
-				// 8j. Eight bilinear RGB565 sprites shrunk 3x vertically: each
-				//     line needs 16 new rows (the cache holds 32)
-				b.spr_src.clear();
-				for (int i = 0; i < 8; i++) {
-					mst_sprite sp;
-					memset(&sp, 0, sizeof(sp));
-					sp.enable = 1; sp.fmt = MST_FMT_RGB565; sp.opacity = 255; sp.bilinear = 1;
-					sp.base = src + 0x400000u + i * 0x60000u; sp.stride = 400; sp.src_w = 200; sp.src_h = 900;
-					sp.dst_x = 240 * i; sp.dst_y = 200; sp.dst_w = 200; sp.dst_h = 300;
-					sp.step_x = 0x10000; mst_scale_centered(900, 300, &sp.step_y, &sp.offs_y);
-					fill_random(sp.base, sp.src_h * sp.stride);
-					spr_put(i, sp);
-					spr_reg(sp);
-				}
-				d.seq += 2;
-				d.bg.enable = 0; v.enable = 0;
-				d.spr_count = 8; d.spr_npal = 0;
-				write_desc(d);
-				run_frames(b, 2);
-				prev = check(b, "8 sprites shrunk 3x vertically", lfb, 1, hw, hh, &prev);
-
-				// 8k. A block past the regions' end: no sprites, state bit 13
-				d.seq += 2;
-				d.spr_list = MST_LAYER_END - MST_SPR_PAL_OFF - 2 * MST_SPR_PAL_SIZE; d.spr_npal = 3;
-				write_desc(d);
-				run_frames(b, 2);
-				prev = check(b, "sprite block past the regions", lfb, 1, hw, hh, &prev);
-
-				b.spr_src.clear();
-				d.spr_list = 0; d.spr_count = 0; d.spr_npal = 0;
-			}
+			// 8q. Garbage in the table's reserved words (0x018, 0x01C): the
+			//     same picture, state bits 13 and 14 clear
+			d.seq += 2;
+			d.bg.bilinear = 1;
+			write_desc(d);
+			for (uint32_t o = 0x018; o < 0x020; o += 4) mem.wr32(MST_DESC_ADDR + o, rnd() | 0x01000001u);
+			run_frames(b, 2);
+			prev = check(b, "garbage in the reserved words", lfb, 1, hw, hh, &prev);
 
 			d.bg.enable = 0;
 			v.enable = 1;
@@ -1235,7 +1012,7 @@ int main(int argc, char **argv)
 		prev = check(b, "1080p, 960x540 ui x2 + 640x360 video", lfb, 1, hw, hh, &prev);
 
 		// 10. the same UI alone: every line and column twice, the frame
-		//     ABI 1.0's rotate-xor checksum gave as 00000000 on the board
+		//     a rotate-xor checksum sums to 00000000 (the CRC does not)
 		d.seq = 14;
 		v.enable = 0;
 		write_desc(d);
@@ -1308,7 +1085,7 @@ int main(int argc, char **argv)
 		b.dut->rast_busy = 0;
 		check_events(b, "late video lines: events", eu0, ec0, true, false);
 
-		// 18b (2.2). One such stall a frame, the rasterizer idle: an
+		// 18b. One such stall a frame, the rasterizer idle: an
 		//     event or two of late lines, the counter's lines
 		b.stall_every = 2000000; b.stall_len = 7000;
 		b.frames(1);

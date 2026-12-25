@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// MiSTerStation menu core: the background layer's line fetcher, on its own
-// DDR port (ABI 1.5: the f2sdram port ram2, which the core shares with
-// ALSA through mst_ram2_arb).
+// MiSTerStation menu core: a picture layer's line fetcher (one for the
+// background, one for layer 2), on the second DDR port (the f2sdram port
+// ram2, shared by both through mst_l2_arb and with ALSA through
+// mst_ram2_arb).
 //
 // It works as the compositor's main fetcher (mst_compositor, "Line
 // fetching") does for the UI and the video, for one layer: four line
@@ -28,7 +29,7 @@
 // after line_adv, as the compositor's own layers' state): whether the
 // line is inside the layer and the layer enabled (need), whether the
 // line's source lines have landed (rdy), their slots, the pixel offset of
-// each line's start in its first word, and fy. 2.2: tight, while it
+// each line's start in its first word, and fy; and tight, while it
 // fetches less than 2 output lines ahead of the display (the
 // rasterizer's commands on the port wait, mst_rast_arb's b_stop).
 //
@@ -58,7 +59,7 @@ module mst_bg_fetch #(
 	input             start,        // the frame's configuration is applied
 	input             abort,        // vertical sync: stop fetching
 	output            idle,         // nothing in flight, not fetching
-	output reg        tight = 0,    // 2.2: fetching, less than 2 lines ahead of the display
+	output reg        tight = 0,    // fetching, less than 2 lines ahead of the display
 	input      [11:0] Ld,           // the displayed line (the compositor's)
 	input             line_adv,     // Ld advances at this clock
 
@@ -76,7 +77,7 @@ module mst_bg_fetch #(
 	output      [7:0] ddr_burst,
 	output            ddr_rd,
 	input             ddr_busy,
-	input             pace_ok,      // 1.6: the port's sprite bursts are paid for (mst_spr_arb)
+	input             pace_ok,      // the other fetcher's last burst is paid for (mst_l2_arb)
 	input      [63:0] ddr_dout,
 	input             ddr_dout_ready,
 
@@ -217,7 +218,7 @@ always @(posedge clk) begin
 	f_behind <= P < Ld && Ld <= H;
 	f_more   <= P < H;
 	f_room   <= {1'b0, P} < {1'b0, Ld} + 13'd4;
-	// 2.2: the layer's lines are about to come late: the rasterizer's
+	// the layer's lines are about to come late: the rasterizer's
 	// commands wait (mst_rast_arb's b_stop)
 	tight    <= st != F_STOP && en && P < H && Ld < H && {1'b0, P} < {1'b0, Ld} + 13'd2;
 	p_top    <= clamp0(fa, src_h);

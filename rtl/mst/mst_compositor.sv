@@ -8,24 +8,21 @@
 //
 //   base       ascal's picture (the menu's noise, when Main's framebuffer
 //              is off), or a solid colour
-//   background RGB layer, nearest-neighbour or (ABI 1.5) bilinear scaling
-//              (layer 1), read through the core's second DDR port
-//   layer 2    (ABI 1.7) the background's twin, right over it (its
-//              descriptor at DESC_ADDR + 0x200), read through the second
-//              port behind the background
+//   background RGB layer, nearest-neighbour or bilinear scaling (layer 1),
+//              read through the core's second DDR port
+//   layer 2    the background's twin, right over it (its descriptor at
+//              DESC_ADDR + 0x200), read through the second port behind the
+//              background
 //   video      planar YUV 4:2:0, bilinear scaling, RGB matrix
-//   (sprites   ABI 1.6 - 1.7's sprite layer, removed in 2.0: the
-//              rasterizer draws what it showed; the table's sprite words
-//              are ignored)
 //   UI         RGB layer, nearest-neighbour scaling (layer 0), by default
 //              Main's Linux framebuffer, per-pixel alpha
 //
 // (video and UI swap places with the VIDEO_ABOVE_UI flag: background,
 // layer 2, UI, video), each with an opacity, in HDMI pixels. The layers
 // are described by a 256-byte descriptor table in DDR at DESC_ADDR, read
-// once per frame after the vertical sync (sequence lock); the core writes a 112-byte status block at
-// DESC_ADDR + 0x100 (2.2: with the last four underrun events). See
-// docs/compositor-abi.md.
+// once per frame after the vertical sync (sequence lock); the core writes
+// a 112-byte status block, with the last four underrun events, at
+// DESC_ADDR + 0x100. See docs/compositor-abi.md.
 //
 // Without a valid, enabled descriptor (or while Main does not show the
 // Linux framebuffer) the output is the official menu's: Main's
@@ -34,14 +31,13 @@
 //
 // Two clocks: clk (memory side: descriptor, status, line fetching, a
 // 64-bit Avalon master on the core's port for the table, the status, the
-// UI and the video, a read master on the second port for the background,
-// mst_bg_fetch, each port's masters behind mst_spr_arb, whose second
-// master, 1.6's sprite fetcher, is idle in 2.0) and clk_px (HDMI pixel side: layers and
-// blending). Line slots are dual-clock RAMs; the pixel side reports the
-// end of each line and the vertical sync with toggles, the memory side
-// sends each line's state (slots, offsets, fractions, readiness) as a
-// bundle with a toggle; the configuration changes only in the vertical
-// blank.
+// UI and the video, a read master on the second port for the background
+// and layer 2, two mst_bg_fetch behind mst_l2_arb) and clk_px (HDMI pixel
+// side: layers and blending). Line slots are dual-clock RAMs; the pixel
+// side reports the end of each line and the vertical sync with toggles,
+// the memory side sends each line's state (slots, offsets, fractions,
+// readiness) as a bundle with a toggle; the configuration changes only in
+// the vertical blank.
 //
 // Copyright (C) 2026 MiSTerStation contributors
 
@@ -71,13 +67,12 @@ module mst_compositor #(
 	input       [1:0] clr_done,
 	input      [31:0] clr_cycles,
 
-	// 2.2: the rasterizer draws a frame (clk), for the underrun events;
+	// the rasterizer draws a frame (clk), for the underrun events;
 	// the fetchers of a port are less than 2 lines ahead of the display:
 	// the rasterizer's new commands on that port wait (mst_rast_arb)
 	input             rast_busy,
 	output reg        tight1 = 0,
 	output            tight2,
-
 
 	// DDR (64-bit Avalon master, in words of 8 bytes)
 	output     [28:0] ddr_addr,
@@ -90,9 +85,8 @@ module mst_compositor #(
 	input      [63:0] ddr_dout,
 	input             ddr_dout_ready,
 
-	// the second DDR port (64-bit Avalon read master, ABI 1.5): the
-	// background layer (and the sprites, 1.6), through mst_ram2_arb
-	// (shared with ALSA)
+	// the second DDR port (64-bit Avalon read master): the background and
+	// layer 2, through mst_ram2_arb (shared with ALSA)
 	output     [28:0] ddr2_addr,
 	output      [7:0] ddr2_burst,
 	output            ddr2_rd,
@@ -118,25 +112,25 @@ module mst_compositor #(
 localparam [31:0] MAGIC      = 32'h4354534D; // "MSTC"
 localparam [31:0] ST_MAGIC   = 32'h5354534D; // "MSTS"
 localparam [15:0] VER_MAJOR  = 16'd1;
-localparam [31:0] VERSION    = 32'h00020002;   // 1.2: layers outside the regions rejected; 1.3: clear status; 1.4: the cores' DDR3 for layers; 1.5: bilinear background on a second port; 1.6: sprite layer; 1.7: layer 2; 2.0: the sprite layer removed (the rasterizer draws what it showed; the table's sprite words are ignored); 2.1: the rasterizer's turned triangles (AFFINE); 2.2: the underrun events
-localparam [32:0] LAYER_MIN  = 33'h021801000;  // layers lie in 0x21801000 - 0x3FFFFFFF (1.4; 0x23FFFFFF before)
+localparam [31:0] VERSION    = 32'h00010000;   // the ABI's version, 1.0 (MST_VERSION)
+localparam [32:0] LAYER_MIN  = 33'h021801000;  // layers lie in 0x21801000 - 0x3FFFFFFF
 localparam [32:0] LAYER_END  = 33'h040000000;
 localparam [28:0] DESC_W     = DESC_ADDR[31:3];
 localparam [28:0] STAT_W     = DESC_W + 29'd32;   // DESC_ADDR + 0x100
-localparam [28:0] L2_W       = DESC_W + 29'd64;   // DESC_ADDR + 0x200: layer 2's descriptor (1.7)
+localparam [28:0] L2_W       = DESC_W + 29'd64;   // DESC_ADDR + 0x200: layer 2's descriptor
 localparam        BURST      = 64;
-localparam        PIPE       = 41;                // stage of the video output
+localparam        PIPE       = 36;                // stage of the video output
 
 reg               desc_mode = 0;                  // the table's configuration is in use
 
-// the main master (table, status, palette, UI and video lines), through
-// mst_spr_arb to the port
+// the main master (table, status, palette, UI and video lines)
 reg  [28:0] m_addr = 0;
 reg   [7:0] m_burst = 0;
 reg         m_rd = 0;
 reg         m_we = 0;
 reg  [63:0] m_din = 0;
-wire        m_busy, m_dout_ready, m_pace_ok;
+wire        m_busy       = ddr_busy;
+wire        m_dout_ready = ddr_dout_ready;
 
 ////////////////////////////  pixel side: timing  ////////////////////////////
 
@@ -246,15 +240,15 @@ reg        cf_noise  = 1;
 reg [23:0] cf_bg     = 0;
 reg        cf_vabove = 0;
 
-// RGB layers: 0 = UI, 1 = background, 2 = layer 2 (1.7)
+// RGB layers: 0 = UI, 1 = background, 2 = layer 2
 reg        cl_en[0:2];
 reg  [2:0] cl_fmt[0:2];
 reg        cl_swap[0:2];
 reg        cl_follow[0:1];
 reg        cl_pal = 0;     // the UI shows Main's 8 bpp framebuffer through its palette
-reg        cl_bil = 0;     // the background is bilinear (1.5)
-reg        cl_bil2 = 0;    // layer 2 is bilinear (1.7)
-reg        cf_l2 = 0;      // the table's layer 2 is valid (header flag bit 2, 1.7)
+reg        cl_bil = 0;     // the background is bilinear
+reg        cl_bil2 = 0;    // layer 2 is bilinear
+reg        cf_l2 = 0;      // the table's layer 2 is valid (header flag bit 2)
 reg  [7:0] cl_op[0:2];
 reg [31:0] cl_base[0:2];
 reg [15:0] cl_stride[0:2];
@@ -383,9 +377,9 @@ reg  [2:0] ff_w = 0, ff_r = 0;
 reg  [3:0] ff_n = 0;
 
 // Line slots: four per slot group (UI, luma, chroma with U and V together;
-// the background's are mst_bg_fetch's, group 3 is unused). A slot holds one source line (its tag), fetched once even
-// when several output lines use it (upscaling). Lines are looked up by
-// their tag. A missing line goes into a free slot: one that no output line
+// the picture layers' are mst_bg_fetch's, group 3 is unused). A slot
+// holds one source line (its tag), fetched once even when several output
+// lines use it (upscaling). Lines are looked up by their tag. A missing line goes into a free slot: one that no output line
 // from the displayed line Ld onwards needs any more (sl_u, the last output
 // line that needed the slot, is below Ld). The displayed line holds at most
 // two slots of a group and the fetcher's lines ahead the others, so any
@@ -467,7 +461,7 @@ wire [1:0] bg_st, bg_sb;
 wire [2:0] bg_pt, bg_pb;
 wire [7:0] bg_fy;
 
-// layer 2's (1.7): a second mst_bg_fetch
+// layer 2's: a second mst_bg_fetch
 wire       rdy_bg2, bg2_need;
 wire [1:0] bg2_st, bg2_sb;
 wire [2:0] bg2_pt, bg2_pb;
@@ -502,7 +496,7 @@ reg [31:0] frame_cnt = 0;
 reg [31:0] applied_seq = 0;
 reg [31:0] underruns = 0;
 
-// 2.2: underrun events. A run of lines shown before their data arrived
+// underrun events. A run of lines shown before their data arrived
 // (consecutive late lines of a frame) is one event: its first line, its
 // length, the layers it needed and the ones that were late (bits 0-3: UI,
 // background, layer 2, video), the frame, the line being fetched and the
@@ -541,7 +535,7 @@ reg  [1:0] b_su = 0, b_sbt = 0, b_sbb = 0, b_yst = 0, b_ysb = 0, b_cst = 0, b_cs
 reg  [2:0] b_pui = 0, b_pbt = 0, b_pbb = 0;
 reg [17:0] b_pv = 0;
 reg  [7:0] b_fy = 0, b_cfy = 0, b_bfy = 0;
-reg        b_ok_bg2 = 0, b_bg2 = 0;     // 1.7: layer 2
+reg        b_ok_bg2 = 0, b_bg2 = 0;     // layer 2
 reg  [1:0] b_sbt2 = 0, b_sbb2 = 0;
 reg  [2:0] b_pbt2 = 0, b_pbb2 = 0;
 reg  [7:0] b_bfy2 = 0;
@@ -618,8 +612,8 @@ reg [10:0] j_left;
 reg  [9:0] j_word;
 
 // job parameters for job j of line P:
-//   0 UI line, 1 nothing (1.5: the background is mst_bg_fetch's), 2 / 3 luma top / bottom line,
-//   4 / 5 U / V top chroma line, 6 / 7 U / V bottom chroma line.
+//   0 UI line, 1 nothing (the picture layers are mst_bg_fetch's),
+//   2 / 3 luma top / bottom line, 4 / 5 U / V top chroma line, 6 / 7 U / V bottom chroma line.
 // A line already in a slot (or on its way) is not fetched again, but the
 // slot is kept for line P (jp_mark); a new one goes into a free slot of
 // its group, or waits until one is free. V goes into the slot U took.
@@ -636,8 +630,7 @@ reg  [1:0] jp_grp;
 reg  [1:0] jp_slot;
 
 // line P's source lines, registered (P and the DDAs change in S_FNEXT,
-// one S_FWAIT clock before S_FSEL). The background is fetched by
-// mst_bg_fetch on the second port (1.5): job 1 has nothing to do here.
+// one S_FWAIT clock before S_FSEL)
 reg        vin_p, uin_p, pr_ui, pr_v;
 reg [11:0] pa, pb, pca, pcb, pl_ui;
 // S_FWAIT's decisions, registered: behind the display, a line left, room
@@ -891,7 +884,7 @@ always @(posedge clk) begin : ctl
 				st <= S_DESC0B;
 			end
 
-		// 1.7: layer 2's descriptor, 8 words at 0x200, into words 32 - 39,
+		// layer 2's descriptor, 8 words at 0x200, into words 32 - 39,
 		// before the second read of seq (the sequence lock covers it)
 		S_DESC0B:
 			if(!m_rd) begin
@@ -982,8 +975,7 @@ always @(posedge clk) begin : ctl
 						st_bits[0]  <= 1;
 						desc_mode   <= 1;
 						applied_seq <= w1[31:0];
-						// (2.0: the sprite block's words 0x018 and 0x01C,
-						// 1.6's sprite layer, are ignored)
+						// (words 0x018 and 0x01C are reserved: ignored)
 						cf_vabove   <= w1[33];
 						cf_l2       <= w1[34];
 						cf_bg       <= hd_bg;
@@ -1063,7 +1055,7 @@ always @(posedge clk) begin : ctl
 					cv_yoff <= lo[23:16];
 				end
 
-				// 1.7: layer 2 at word 32 (0x200), with the header's flag
+				// layer 2 at word 32 (0x200), with the header's flag
 				6'd33: begin
 					cl_en[2]      <= lo[0] && cf_l2;
 					cl_bil2       <= lo[9];
@@ -1264,13 +1256,13 @@ always @(posedge clk) begin : ctl
 				st        <= S_STAT;
 			end
 
-		// status block: five single-beat writes
+		// status block: 14 single-beat writes
 		S_STAT:
 			if(!m_we) begin
 				// the checksum of the frame that just ended: at low pixel
 				// clocks it arrives after the other words are written
 				if(stat_i != 4'd4 || ck_new || &ck_to) m_we <= 1;
-				// 2.2: the events (words 6 - 13) before their count (5)
+				// the events (words 6 - 13) before their count (5)
 				m_addr  <= STAT_W + (stat_i == 4'd5 ? 4'd13 : stat_i == 4'd13 ? 4'd5 : stat_i);
 				m_burst <= 8'd1;
 				case(stat_i)
@@ -1411,7 +1403,7 @@ always @(posedge clk) begin : ctl
 					if(j_dest != 3'd3) sl_v[{j_grp, j_slot}] <= 1;
 					st <= S_FNEXT;
 				end
-				else if(ff_n < INFLIGHT[3:0] && !thr && m_pace_ok) begin
+				else if(ff_n < INFLIGHT[3:0] && !thr) begin
 					m_addr  <= j_addr;
 					m_burst <= (j_left > BURST) ? BURST[7:0] : j_left[7:0];
 					m_rd    <= 1;
@@ -1464,7 +1456,7 @@ always @(posedge clk) begin : ctl
 	//////// readiness have settled after line_done, line 0 once ready
 	//////// after the frame's configuration was applied (or on time-out)
 	und <= 0;
-	// 2.2: each port's wait for data
+	// each port's wait for data
 	pend1 <= pend1 + ((ddr_rd && !ddr_busy) ? {4'd0, ddr_burst} : 12'd0) - (ddr_dout_ready ? 12'd1 : 12'd0);
 	pend2 <= pend2 + ((ddr2_rd && !ddr2_busy) ? {4'd0, ddr2_burst} : 12'd0) - (ddr2_dout_ready ? 12'd1 : 12'd0);
 	if(ddr_dout_ready || !(pend1 || (ddr_rd && ddr_busy))) wait1 <= 0;
@@ -1535,7 +1527,7 @@ always @(posedge clk) begin : ctl
 		b_cfy    <= da_vc[15:8];
 	end
 
-	//////// 2.2: an event ends at the next line on time or the next
+	//////// an event ends at the next line on time or the next
 	//////// frame's first line (a late one opens another)
 	if(ev_open && (st == S_APPLY || (pub_go && (line_rdy || ev_frame != frame_cnt)))) begin
 		ev_a[ev_cnt[1:0]] <= {ev_frame, ev_need, ev_miss, ev_len, ev_line};
@@ -1649,51 +1641,31 @@ mst_rgb_layer #(.PAL(1)) layer_ui
 	.o_r(ui_r), .o_g(ui_g), .o_b(ui_b), .o_a(ui_a)
 );
 
-// the ports: each one's primary master alone (2.0: 1.6's sprite fetcher,
-// which took what they left through mst_spr_arb, is gone)
-wire [28:0] b2_addr;
-wire  [7:0] b2_burst;
-wire        b2_rd, b2_busy, b2_dr;
-
+// the core's port: the main master
 assign ddr_addr     = m_addr;
 assign ddr_burst    = m_burst;
 assign ddr_rd       = m_rd;
 assign ddr_we       = m_we;
 assign ddr_din      = m_din;
 assign ddr_be       = 8'hFF;
-assign m_busy       = ddr_busy;
-assign m_dout_ready = ddr_dout_ready;
-assign m_pace_ok    = 1'b1;
 
 assign tight2       = bg_tight || bg2_tight;
 
-assign ddr2_addr    = b2_addr;
-assign ddr2_burst   = b2_burst;
-assign ddr2_rd      = b2_rd;
-assign b2_busy      = ddr2_busy;
-assign b2_dr        = ddr2_dout_ready;
-
-// 1.7: the background's fetcher first and layer 2's with what it leaves,
-// one pace for both, together the second port's master
+// the second port: the background's fetcher first, layer 2's with what it
+// leaves, one pace for both
 wire [28:0] f1_addr, f2_addr;
 wire  [7:0] f1_burst, f2_burst;
 wire        f1_rd, f2_rd, f1_busy, f2_busy, f1_dr, f2_dr, f1_pace_ok;
-wire        f2_free_unused, f2_gnt_unused, ab_we_unused;
-wire [63:0] ab_din_unused;
-wire  [7:0] ab_be_unused;
 
-mst_spr_arb arb_bg
+mst_l2_arb arb_bg
 (
 	.clk(clk),
-	.a_addr(f1_addr), .a_burst(f1_burst), .a_rd(f1_rd), .a_we(1'b0), .a_din(64'd0), .a_be(8'hFF),
-	.a_busy(f1_busy), .a_dout_ready(f1_dr), .a_pace_ok(f1_pace_ok), .pace_in(1'b1),
+	.a_addr(f1_addr), .a_burst(f1_burst), .a_rd(f1_rd), .a_busy(f1_busy), .a_dout_ready(f1_dr), .a_pace_ok(f1_pace_ok),
 	.b_addr(f2_addr), .b_burst(f2_burst), .b_rd(f2_rd), .b_busy(f2_busy), .b_dout_ready(f2_dr),
-	.b_free(f2_free_unused), .b_gnt(f2_gnt_unused),
-	.ddr_addr(b2_addr), .ddr_burst(b2_burst), .ddr_rd(b2_rd), .ddr_we(ab_we_unused), .ddr_din(ab_din_unused),
-	.ddr_be(ab_be_unused), .ddr_busy(b2_busy), .ddr_dout_ready(b2_dr)
+	.ddr_addr(ddr2_addr), .ddr_burst(ddr2_burst), .ddr_rd(ddr2_rd), .ddr_busy(ddr2_busy), .ddr_dout_ready(ddr2_dout_ready)
 );
 
-// the background: its fetcher on the second port, its pixel path (1.5)
+// the background: its fetcher on the second port, its pixel path
 wire        bg_idle;
 wire        bg_we;
 wire  [1:0] bg_wslot;
@@ -1716,7 +1688,7 @@ mst_bg_fetch #(.INFLIGHT(INFLIGHT)) bg_fetch
 	.wr_en(bg_we), .wr_slot(bg_wslot), .wr_word(bg_wword), .wr_data(bg_wdata)
 );
 
-// layer 2 (1.7): the background's fetcher and pixel path again
+// layer 2: the background's fetcher and pixel path again
 wire        bg2_idle;
 wire        bg2_we;
 wire  [1:0] bg2_wslot;
@@ -1738,11 +1710,6 @@ mst_bg_fetch #(.INFLIGHT(INFLIGHT)) bg2_fetch
 	.ddr_dout(ddr2_dout), .ddr_dout_ready(f2_dr),
 	.wr_en(bg2_we), .wr_slot(bg2_wslot), .wr_word(bg2_wword), .wr_data(bg2_wdata)
 );
-
-// 2.0: no sprite layer (1.6 - 1.7's mst_spr_fetch and mst_spr_layer): the
-// sprites' blend sees no pixel
-wire [7:0] sp_r = 8'd0, sp_g = 8'd0, sp_b = 8'd0, sp_a = 8'd0, sp_op = 8'd0;
-wire       sp_pm = 1'b0;
 
 mst_bg_layer layer_bg
 (
@@ -1791,29 +1758,25 @@ mst_yuv_layer layer_v
 ////////////////////////////  blending  ////////////////////////////
 
 // align: the UI comes out at stage 7, the background, layer 2 and the
-// video at stage 15, the sprites at stage 17 (1.6), ascal's pixel is at
-// stage 0; blending starts at stage 15 (5 stages per blend):
+// video at stage 15, ascal's pixel is at stage 0; blending starts at
+// stage 15 (5 stages per blend):
 //   15 - 20 background over the base
-//   20 - 25 layer 2 (1.7)
-//   25 - 30 video, or with VIDEO_ABOVE_UI the sprites
-//   30 - 35 the sprites, or the UI
-//   35 - 40 the UI, or the video
+//   20 - 25 layer 2
+//   25 - 30 the video, or with VIDEO_ABOVE_UI the UI
+//   30 - 35 the UI, or the video
 // (registers, not RAM-based shift registers: a RAM's clock-to-output
 // would start the blends' paths)
-(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [31:0] ui_d[0:27];  // ui_d[i] = stage 8 + i
-(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [24:0] v_d[0:19];   // v_d[i]  = stage 16 + i
-(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [40:0] s_d[0:12];   // s_d[i]  = stage 18 + i
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [31:0] ui_d[0:22];  // ui_d[i] = stage 8 + i
+(* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [24:0] v_d[0:14];   // v_d[i]  = stage 16 + i
 (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [23:0] rgb_d[0:14]; // rgb_d[i] = stage 1 + i
 (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [31:0] l2_d[0:4];   // l2_d[i] = stage 16 + i
 
 always @(posedge clk_px) begin : align
 	integer i;
 	ui_d[0] <= {ui_a, ui_r, ui_g, ui_b};
-	for(i = 1; i < 28; i = i + 1) ui_d[i] <= ui_d[i-1];
+	for(i = 1; i < 23; i = i + 1) ui_d[i] <= ui_d[i-1];
 	v_d[0] <= {v_in, v_r, v_g, v_b};
-	for(i = 1; i < 20; i = i + 1) v_d[i] <= v_d[i-1];
-	s_d[0] <= {sp_pm, sp_op, sp_a, sp_r, sp_g, sp_b};
-	for(i = 1; i < 13; i = i + 1) s_d[i] <= s_d[i-1];
+	for(i = 1; i < 15; i = i + 1) v_d[i] <= v_d[i-1];
 	l2_d[0] <= {bg2_a, bg2_r, bg2_g, bg2_b};
 	for(i = 1; i < 5; i = i + 1) l2_d[i] <= l2_d[i-1];
 	rgb_d[0] <= rgb0;
@@ -1834,7 +1797,7 @@ mst_blend blend_bg
 	.o_r(m1_r), .o_g(m1_g), .o_b(m1_b)
 );
 
-// stage 20: layer 2 (1.7)
+// stage 20: layer 2
 wire [31:0] l220 = l2_d[4];
 
 wire [7:0] m1b_r, m1b_g, m1b_b;   // stage 25
@@ -1847,12 +1810,12 @@ mst_blend blend_bg2
 	.o_r(m1b_r), .o_g(m1b_g), .o_b(m1b_b)
 );
 
-// stage 25: the video, or the sprites
-wire [24:0] v25  = v_d[9];
-wire [40:0] s25  = s_d[7];
-wire [31:0] x25  = cf_vabove ? s25[31:0] : {{8{v25[24]}}, v25[23:0]};
-wire  [7:0] x25_op = cf_vabove ? s25[39:32] : cv_op;
-wire        x25_pm = cf_vabove && s25[40];
+// stage 25: the video, or the UI
+wire [31:0] ui25   = ui_d[17];
+wire [24:0] v25    = v_d[9];
+wire [31:0] x25    = cf_vabove ? ui25 : {{8{v25[24]}}, v25[23:0]};
+wire  [7:0] x25_op = cf_vabove ? cl_op[0] : cv_op;
+wire        x25_pm = cf_vabove && cl_fmt[0] == 3'd2;
 
 wire [7:0] m2_r, m2_g, m2_b;   // stage 30
 mst_blend blend_x
@@ -1864,12 +1827,12 @@ mst_blend blend_x
 	.o_r(m2_r), .o_g(m2_g), .o_b(m2_b)
 );
 
-// stage 30: the sprites, or the UI
-wire [31:0] ui30 = ui_d[22];
-wire [40:0] s30  = s_d[12];
-wire [31:0] y30  = cf_vabove ? ui30 : s30[31:0];
-wire  [7:0] y30_op = cf_vabove ? cl_op[0] : s30[39:32];
-wire        y30_pm = cf_vabove ? cl_fmt[0] == 3'd2 : s30[40];
+// stage 30: the UI, or the video
+wire [31:0] ui30   = ui_d[22];
+wire [24:0] v30    = v_d[14];
+wire [31:0] y30    = cf_vabove ? {{8{v30[24]}}, v30[23:0]} : ui30;
+wire  [7:0] y30_op = cf_vabove ? cv_op : cl_op[0];
+wire        y30_pm = !cf_vabove && cl_fmt[0] == 3'd2;
 
 wire [7:0] m3_r, m3_g, m3_b;   // stage 35
 mst_blend blend_y
@@ -1881,24 +1844,7 @@ mst_blend blend_y
 	.o_r(m3_r), .o_g(m3_g), .o_b(m3_b)
 );
 
-// stage 35: the UI, or the video
-wire [31:0] ui35 = ui_d[27];
-wire [24:0] v35  = v_d[19];
-wire [31:0] z35  = cf_vabove ? {{8{v35[24]}}, v35[23:0]} : ui35;
-wire  [7:0] z35_op = cf_vabove ? cv_op : cl_op[0];
-wire        z35_pm = !cf_vabove && cl_fmt[0] == 3'd2;
-
-wire [7:0] m4_r, m4_g, m4_b;   // stage 40
-mst_blend blend_z
-(
-	.clk(clk_px),
-	.s_r(z35[23:16]), .s_g(z35[15:8]), .s_b(z35[7:0]), .s_a(z35[31:24]),
-	.op(z35_op), .premul(z35_pm),
-	.d_r(m3_r), .d_g(m3_g), .d_b(m3_b),
-	.o_r(m4_r), .o_g(m4_g), .o_b(m4_b)
-);
-
-// sync: stage 0 -> stage 41
+// sync: stage 0 -> stage PIPE
 (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [3:0] sync_d[0:PIPE-1];
 always @(posedge clk_px) begin : syncd
 	integer i;
@@ -1906,11 +1852,11 @@ always @(posedge clk_px) begin : syncd
 	for(i = 1; i < PIPE; i = i + 1) sync_d[i] <= sync_d[i-1];
 end
 
-wire [3:0] sync40 = sync_d[PIPE-2];   // stage PIPE - 1
+wire [3:0] sync_l = sync_d[PIPE-2];   // stage PIPE - 1
 
 always @(posedge clk_px) begin
-	{o_de, o_hs, o_vs, o_brd} <= sync40;
-	o_rgb <= {m4_r, m4_g, m4_b};
+	{o_de, o_hs, o_vs, o_brd} <= sync_l;
+	o_rgb <= {m3_r, m3_g, m3_b};
 end
 
 // checksum of each composed frame (before the OSD), for tests on the board:

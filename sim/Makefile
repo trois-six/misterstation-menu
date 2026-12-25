@@ -11,7 +11,7 @@
 #                        with holds), and the SDRAM's size probe and clear
 #                        on the official controller (rtl/sdram.sv) against
 #                        a model of the module
-#   make -C sim raster   the rasterizer (ABI 1.7-draft, P0) behind its port
+#   make -C sim raster   the rasterizer behind its port
 #                        arbiters, every pixel against the model
 #                        (tb_raster_top.sv, tb_raster.cpp; Verilator);
 #                        MST_FAST=1 for the throughput scenes on a DDR
@@ -35,7 +35,7 @@ MODEL     := ../model
 SRCS := $(RTL)/mst_compositor.sv $(RTL)/mst_rgb_layer.sv $(RTL)/mst_yuv_layer.sv \
         $(RTL)/mst_bilin_plane.sv $(RTL)/mst_blend.sv $(RTL)/mst_div.sv $(RTL)/mst_ram.sv \
         $(RTL)/mst_bg_fetch.sv $(RTL)/mst_bg_layer.sv $(RTL)/mst_sampler.sv \
-        $(RTL)/mst_spr_arb.sv
+        $(RTL)/mst_l2_arb.sv
 TB_SRCS := tb_top.sv $(RTL)/mst_ddr_arb.sv $(RTL)/mst_ddr_clear.sv $(RTL)/mst_ram2_arb.sv $(SRCS)
 
 VFLAGS := --cc --exe --build -O3 --x-assign fast --x-initial fast \
@@ -73,8 +73,7 @@ $(BUILD)/raster/Vtb_raster_top: tb_raster_top.sv $(RTOP) tb_raster.cpp $(MODEL)/
 		-o Vtb_raster_top
 
 # UNUSEDSIGNAL stays off: what it reports are unused bit slices (the low
-# bits of the 16.16 accumulators, sums wider than their result) and the
-# background layer's palette port (PAL = 0).
+# bits of the 16.16 accumulators, sums wider than their result).
 lint: | check-tool
 	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL \
 		-Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-PROCASSINIT --top-module mst_compositor $(SRCS)

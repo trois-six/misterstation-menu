@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// MiSTerStation menu core: background layer pixel path, nearest or (ABI
-// 1.5) bilinear.
+// MiSTerStation menu core: a picture layer's pixel path (the background,
+// layer 2), nearest or bilinear.
 //
 // Holds four line slots of up to 1024 64-bit words each (2048 32-bit or
-// 4096 16-bit pixels), written by the background's fetcher
+// 4096 16-bit pixels), written by the layer's fetcher
 // (mst_bg_fetch), as the video's planes hold theirs (mst_bilin_plane):
 // even words in bank E and odd words in bank O, so that the horizontal
 // neighbours i and i + 1 are read in the same clock (they are in the
@@ -18,8 +18,7 @@
 //
 // the four pixels decoded (formats as mst_rgb_layer: 0 XRGB8888,
 // 1 ARGB8888, 2 ARGB8888 premultiplied, 3 RGB565, 4 ARGB1555; swap
-// exchanges red and blue), then each channel, alpha too (mst_sampler, which
-// the sprite layer's row cache feeds too, ABI 1.6):
+// exchanges red and blue), then each channel, alpha too (mst_sampler):
 //
 //   ht  = A * 256 + (B - A) * fx      (top line, i0 and i1)
 //   hb  = C * 256 + (D - C) * fx      (bottom line)
@@ -27,8 +26,8 @@
 //
 // With fx = fy = 0 (nearest: the fetcher gives fy = 0 and the bottom
 // line's slot = the top one's) out = A exactly: i0 is the nearest index of
-// mst_rgb_layer, so the nearest layer of ABI 1.4 and earlier is drawn
-// bit for bit. Output latency: 15 clocks after the pixel's stage 0 (the
+// mst_rgb_layer, so the nearest layer is drawn as the UI's, bit for bit.
+// Output latency: 15 clocks after the pixel's stage 0 (the
 // video's), 0 outside the layer.
 //
 // Copyright (C) 2026 MiSTerStation contributors
@@ -216,14 +215,12 @@ always @(posedge clk) begin
 	in6 <= in5;
 end
 
-// stages 7 - 15: decoded and interpolated (mst_sampler, without the
-// sprite formats: 5 - 7 decode to 0, as they always did here)
-mst_sampler #(.SPR(0)) sampler
+// stages 7 - 15: decoded and interpolated (mst_sampler)
+mst_sampler sampler
 (
 	.clk(clk),
-	.wclk(wclk), .pwe(1'b0), .pwaddr(9'd0), .pwdata(64'd0),
 	.ta(pa6), .tb(pb6), .tc(pc6), .td(pd6),
-	.fx(fx6), .fy(fy), .fmt(fmt), .swap(swap), .pal(2'd0), .in(in6),
+	.fx(fx6), .fy(fy), .fmt(fmt), .swap(swap), .in(in6),
 	.o_r(o_r), .o_g(o_g), .o_b(o_b), .o_a(o_a)
 );
 
