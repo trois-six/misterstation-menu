@@ -314,26 +314,42 @@ static int pan(unsigned seconds)
 
 /* local copies of the DDR regions the model reads */
 struct region { uint32_t addr, size; uint8_t *data; };
-static struct region regions[4];
+static struct region regions[10];   /* 4 fixed, then the shown layers' */
 
 static void snap(int i, uint32_t addr, uint32_t size)
 {
-	uint8_t *m = map(addr, size);
+	uint32_t off = addr & 4095;   /* mmap wants a page's address */
+	uint8_t *m = map(addr - off, size + off);
 	regions[i].addr = addr;
 	regions[i].size = size;
 	regions[i].data = malloc(size);
 	if (!regions[i].data) { fprintf(stderr, "out of memory (%u bytes)\n", size); exit(1); }
-	memcpy(regions[i].data, m, size);
-	munmap(m, size);
+	memcpy(regions[i].data, m + off, size);
+	munmap(m, size + off);
 }
 
 static uint8_t model_rd(void *ctx, uint32_t a)
 {
 	(void)ctx;
-	for (int i = 0; i < 4; i++)
+	for (unsigned i = 0; i < sizeof(regions) / sizeof(regions[0]); i++)
 		if (regions[i].data && a >= regions[i].addr && a - regions[i].addr < regions[i].size)
 			return regions[i].data[a - regions[i].addr];
 	return 0;
+}
+
+/* the memory of every layer the table shows, wherever MiSTerStation put it */
+static void snap_layers(const struct mst_config *c)
+{
+	const struct mst_video_layer *v = &c->video;
+	int n = 4;
+	for (int i = 0; i < 3; i++)
+		if (c->layer[i].enable)
+			snap(n++, c->layer[i].base, c->layer[i].stride * c->layer[i].src_h);
+	if (v->enable) {
+		snap(n++, v->base_y, v->stride_y * v->src_h);
+		snap(n++, v->base_u, v->stride_c * ((v->src_h + 1) / 2));
+		snap(n++, v->base_v, v->stride_c * ((v->src_h + 1) / 2));
+	}
 }
 
 static int sysfs_mode(uint32_t *w, uint32_t *h, uint32_t *stride)
@@ -397,6 +413,7 @@ static int verify(void)
 		printf("verify: the base is the scaler's picture (Main's framebuffer off): not checkable\n");
 		return 2;
 	}
+	snap_layers(&cfg);
 	if (cfg.layer[0].enable && cfg.layer[0].opacity)
 		printf("verify: the UI layer is visible; MiSTerStation must not draw meanwhile\n");
 	ref = malloc((size_t)f.out_w * f.out_h * 3);
