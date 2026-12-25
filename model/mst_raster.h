@@ -5,11 +5,11 @@
  *
  * The rasterizer draws a list of axis-aligned quads (solid or textured,
  * nearest or bilinear, tinted, blended source-over or copied) and turned
- * textured triangles into a
- * rectangle of a page in DDR, band by band in an on-chip band buffer, each
- * output pixel written to DDR once. MiSTerStation (or the board tool)
- * writes the list, then a new sequence number into the control block; the
- * core draws and writes a status block. See docs/rasterizer.md.
+ * textured triangles into a rectangle of a page in DDR, band by band in an
+ * on-chip band buffer, each output pixel written to DDR once.
+ * MiSTerStation (or the board tool) writes the list, then a new sequence
+ * number into the control block; the core draws and writes a status block.
+ * See docs/rasterizer.md.
  *
  * The per-pixel arithmetic is the software renderer's
  * (src/core/renderer/software.rs in MiSTerStation): mul255, llvmpipe's

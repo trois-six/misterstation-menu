@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  *
  * MiSTerStation menu core: board tool of the rasterizer
- * (docs/rasterizer.md). Writes one of the model's synthetic
- * scenes (textures, command list) through /dev/mem, has the core draw it
- * into the 960x540 test page, times it, and checks the CRC the core
+ * (docs/rasterizer.md). Writes one of the model's synthetic scenes
+ * (textures, command list) through /dev/mem, has the core draw it into the
+ * 960x540 test page, times it, and checks the CRC the core
  * computes against the model's (model/mst_raster.c, run on the ARM over a
  * copy of the scene in RAM).
  *
@@ -46,8 +46,8 @@
  * runs uploads through /dev/mem beside the core (MST_UP_CHUNK bytes, then
  * MST_UP_GAP microseconds; past the scene's textures) instead of memcpy.
  *
- * The page lies in the tools' region (MST_TEST_ADDR), the list at the
- * start of BUF0, the textures in the cores' DDR3 (0x38000000): stop
+ * The page and the list lie in the tools' region (MST_TEST_ADDR), the
+ * textures in the cores' DDR3 (0x38000000): stop
  * MiSTerStation first (misterstation.sh --stop), it writes the descriptor.
  *
  * Copyright (C) 2026 MiSTerStation contributors
