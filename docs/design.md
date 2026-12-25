@@ -5,8 +5,8 @@ description: "How the MiSTerStation menu core composes Main's framebuffer, a vid
 tags: [architecture, compositor, mister, fpga, sys_top, ascal, bandwidth, de10-nano, layer2]
 status: draft
 sources:
-  - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa83dc15b9545b58021f62738f0d69bba71ab187", title: "Menu_MiSTer at fa83dc1 (menu.sv, rtl/console_out.sv, sys/)" }
-  - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/e901a9fa6548f4eb024619357b89d48be94fd9f8", title: "Template_MiSTer at e901a9f (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
+  - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer/tree/fa0127c77c2ddb80e3aaf77fb73fb2c725f2e879", title: "Menu_MiSTer at fa0127c (menu.sv, rtl/console_out.sv, sys/)" }
+  - { id: template, resource: "https://github.com/MiSTer-devel/Template_MiSTer/tree/d6324f239f43d3b357ddcd82326e10533e32af6e", title: "Template_MiSTer at d6324f2 (sys/sys_top.v, sys/ascal.vhd, sys/sysmem.sv)" }
   - { id: main, resource: "https://github.com/MiSTer-devel/Main_MiSTer/tree/7912f7693a2328ef5b53ac83be74d5c99b932a47", title: "Main_MiSTer at 7912f76 (video.cpp video_fb_enable, fb_cmd; scaler.cpp screenshots)" }
   - { id: kernel-fb, resource: "https://github.com/MiSTer-devel/Linux-Kernel_MiSTer/blob/MiSTer-v6.18/drivers/video/fbdev/MiSTer_fb.c", title: "MiSTer_fb kernel framebuffer driver" }
   - { id: abi, resource: compositor-abi.md, title: "Compositor descriptor ABI" }
@@ -50,12 +50,9 @@ arrived.
 
 ## The base
 
-The fork starts from Menu_MiSTer `fa83dc1`, the sources of the official
-`menu_20261010.rbf`, and keeps its copy of `sys/`[^menu]. Template_MiSTer's
-`sys` at `e901a9f` differs from it in `hps_io.sv`, `sys_top.v` (registered
-analog audio outputs), `yc_out.sv`, `mcp23009.sv` and `sys_analog.tcl`;
-`ascal.vhd`, `sysmem.sv` and the framebuffer logic are
-identical[^template].
+The fork follows Menu_MiSTer `fa0127c`, the sources of the official
+`menu_20261203.rbf`, and keeps its copy of `sys/`[^menu]. Template_MiSTer's
+`sys` at `d6324f2` is the same[^template].
 
 ## What Main sees
 
@@ -98,12 +95,11 @@ in `menu.qsf`; without it `sys` is the Template's.
 
 | Clock | Frequency | Runs |
 |---|---|---|
-| `clk_sys` | 100 MHz | `hps_io`, the SDRAM size probe and clear, LEDs |
-| `CLK_VIDEO` | 100 MHz | the menu's noise generator |
+| `clk_sys` | 100 MHz | `hps_io`, the SDRAM size probe and clear, LEDs; as `CLK_VIDEO`, the menu's noise generator |
 | `clk_mem` | 133.33 MHz | the memory side: both DDR ports, the line fetchers, the DDR3 clear, the rasterizer |
 | HDMI clock | the HDMI mode's (148.5 MHz at 1080p60) | the pixel side: the layers' pixel paths and the blends |
 
-`clk_mem` is a third output of the menu's PLL. The composition is in HDMI
+`clk_mem` is a second output of the menu's PLL. The composition is in HDMI
 pixels, at any mode up to the line memories' limits. What crosses between
 the memory and pixel sides goes through dual-clock RAMs (the lines) or as
 a bundle held stable behind a toggle (each line's state).
@@ -437,8 +433,8 @@ two meet it and two miss it, by 0.29 and 0.55 ns, on unrelated paths.
 After a change that misses by little, try other seeds before touching the
 design.
 
-[^menu]: Menu_MiSTer at fa83dc1
-[^template]: Template_MiSTer at e901a9f
+[^menu]: Menu_MiSTer at fa0127c
+[^template]: Template_MiSTer at d6324f2
 [^main]: Main_MiSTer at 7912f76
 [^kernel-fb]: MiSTer_fb kernel framebuffer driver
 [^abi]: Compositor descriptor ABI

@@ -47,7 +47,7 @@ core: this one has no analog output of its own.
 |---|---|
 | `menu.sv` | the core (`emu`): Menu_MiSTer's menu with the compositor |
 | `rtl/mst/` | the compositor, the rasterizer, the memory clears |
-| `sys/` | the Template's framework (Menu_MiSTer's copy, `fa83dc1`), with the `MISTER_COMPOSITOR` change |
+| `sys/` | the Template's framework (Menu_MiSTer's copy, `fa0127c`), with the `MISTER_COMPOSITOR` change |
 | `model/` | bit-exact C reference model and ABI header, shared with MiSTerStation |
 | `sim/` | Verilator testbench comparing the RTL with the model (under the DDR3 clear), the rasterizer's bench, the DDR arbiter's, the memory clears' (DDR3, SDRAM probe and clear), the scaler's DDR load bench (GHDL) |
 | `.github/workflows/upstream.yml`, `tools/upstream-sync.sh` | weekly check for a new Menu_MiSTer release: an issue, and a pull request when it merges cleanly ([docs/upstream.md](docs/upstream.md)) |

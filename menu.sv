@@ -53,18 +53,18 @@ assign LED_POWER[1]= 1;
 assign BUTTONS = 0;
 
 reg  [26:0] act_cnt;
-always @(posedge clk_sys) act_cnt <= act_cnt + 1'd1;
+always @(posedge clk_sys) act_cnt <= act_cnt + 1'd1; 
 assign LED_USER    = FB ? led[0] : act_cnt[26]  ? act_cnt[25:18]  > act_cnt[7:0]  : act_cnt[25:18]  <= act_cnt[7:0];
 
 wire [26:0] act_cnt2 = {~act_cnt[26],act_cnt[25:0]};
 assign LED_POWER[0]= FB ? led[2] : act_cnt2[26] ? act_cnt2[25:18] > act_cnt2[7:0] : act_cnt2[25:18] <= act_cnt2[7:0];
 
 
-`include "build_id.v"
+`include "build_id.v" 
 localparam CONF_STR = {
 	"MENU;UART31250,MIDI;",
 	"-  ;",
-	"V,v",`BUILD_DATE
+	"V,v",`BUILD_DATE 
 };
 
 wire forced_scandoubler;
@@ -80,7 +80,7 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 );
 
 ////////////////////   CLOCKS   ///////////////////
-// clk_sys and CLK_VIDEO 100 MHz as in the official menu; clk_mem
+// clk_sys (and CLK_VIDEO, the same clock) 100 MHz as in the official menu; clk_mem
 // 133.33 MHz: the compositor's memory side and the DDRAM port.
 wire locked, clk_sys, clk_mem;
 pll pll
@@ -88,10 +88,11 @@ pll pll
 	.refclk(CLK_50M),
 	.rst(0),
 	.outclk_0(clk_sys),
-	.outclk_1(CLK_VIDEO),
-	.outclk_2(clk_mem),
+	.outclk_1(clk_mem),
 	.locked(locked)
 );
+
+assign CLK_VIDEO = clk_sys;
 
 /////////////////////   SDRAM   ///////////////////
 //
@@ -295,7 +296,7 @@ mst_raster raster
 	.active(r_active), .pace(r_pace)
 );
 
-////////////////////////////  MT32pi  //////////////////////////////////
+////////////////////////////  MT32pi  ////////////////////////////////// 
 
 //
 // Pin | USB Name | Signal
@@ -392,7 +393,7 @@ always @(posedge CLK_AUDIO) begin : i2s_proc
 		if (i2s_ws) mt32_i2s_l <= i2s_buf;
 		else        mt32_i2s_r <= i2s_buf;
 	end
-
+	
 	if (RESET) begin
 		i2s_buf    <= 0;
 		mt32_i2s_l <= 0;

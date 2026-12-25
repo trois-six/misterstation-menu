@@ -1,6 +1,6 @@
 # MiSTerStation menu core: clock-domain crossings.
 #
-# The core's PLL gives clk_sys and CLK_VIDEO (100 MHz, as in the official
+# The core's PLL gives clk_sys (100 MHz, also CLK_VIDEO, as in the official
 # menu) and clk_mem (133.33 MHz, the compositor's memory side and the
 # DDRAM port). The compositor's pixel side runs on the HDMI clock, which
 # the framework already keeps apart from the core's clocks.
@@ -18,10 +18,9 @@
 # stable from their toggle on. sys_top.sdc already puts the audio PLL's
 # clock in a group exclusive of the core's PLL's, so none of it is timed.
 
-# (CLK_VIDEO is clk_sys: Quartus merges the PLL's two 100 MHz outputs into
-# one counter, [0].)
+# The PLL's outputs: [0] is clk_sys, [1] is clk_mem.
 set_clock_groups -asynchronous \
-   -group [get_clocks {*|pll|pll_inst|altera_pll_i|*[2].*|divclk}] \
+   -group [get_clocks {*|pll|pll_inst|altera_pll_i|*[1].*|divclk}] \
    -group [get_clocks {*|pll|pll_inst|altera_pll_i|*[0].*|divclk}]
 
 set_false_path -to [get_registers {*|mst_compositor:*|lfb_meta[*]}]
