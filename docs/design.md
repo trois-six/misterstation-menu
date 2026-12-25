@@ -408,7 +408,7 @@ Resources (seed 2):
 
 | | Whole core | Compositor | Rasterizer |
 |---|---|---|---|
-| ALMs | 19,120 of 41,910 (46 %) | 8,734 | 6,602 |
+| ALMs | 18,868 of 41,910 (45 %) | 8,709 | 6,435 |
 | M10K blocks | 492 of 553 (89 %) | 180 | 254 |
 | DSP blocks | 93 of 112 (83 %) | 59 | 1 |
 
@@ -420,16 +420,14 @@ Every clock is met in the slow 100 C corner:
 
 | Clock | Worst setup slack |
 |---|---|
-| `clk_mem`, 133.33 MHz | +0.254 ns |
-| `CLK_VIDEO`, 100 MHz | +0.257 ns |
-| HDMI, 148.5 MHz | +0.421 ns (the compositor's own paths +0.759 ns) |
-| `clk_sys`, 100 MHz | +1.375 ns |
-| worst hold | +0.216 ns |
-| HDMI at 185.2 / 209.3 MHz (not met) | -0.912 / -1.534 ns (the compositor's -0.576 / -1.198 ns) |
+| `clk_mem`, 133.33 MHz | +0.035 ns |
+| `clk_sys`, 100 MHz | +0.339 ns |
+| HDMI, 148.5 MHz | +0.463 ns (the compositor's own paths +0.719 ns) |
+| worst hold | +0.191 ns |
+| HDMI at 185.2 / 209.3 MHz (not met) | -0.870 / -1.492 ns (the compositor's -0.616 / -1.238 ns) |
 
 `clk_mem` is the tight clock, and the fitter's placement moves it by
-several tenths of a nanosecond from a seed to the next: of seeds 1 to 4,
-two meet it and two miss it, by 0.29 and 0.55 ns, on unrelated paths.
+several tenths of a nanosecond from a seed to the next, on unrelated paths.
 After a change that misses by little, try other seeds before touching the
 design.
 
