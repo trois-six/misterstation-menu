@@ -14,9 +14,8 @@ with the official core), but its background generator is replaced by a
   RGB and scaled bilinearly into any rectangle;
 * an optional background image layer (nearest or bilinear, on a DDR
   port of its own) and a background colour;
-* a sprite layer: up to 64 sprites a frame and 8 a line, each scaled
-  (nearest or bilinear) with its opacity, in 16-bit or palettized formats
-  too, read through whichever DDR port has room;
+* a rasterizer: textured quads and triangles drawn into the UI's pages
+  with the DDR bandwidth the scanout leaves;
 * an opacity per layer, all described by a small table in DDR that
   MiSTerStation writes and the core reads once per frame.
 
@@ -26,44 +25,22 @@ layers are read from DDR by the core itself.
 
 ## Status
 
-* Step 2 of MiSTerStation's FPGA plan, working on the DE10-Nano. The
-  second design passed its board test on 2026-11-15: no lines, the UI
-  identical to the official menu's at 1920x1080 and 960x540, the CRC-32
-  frame checksum matching the model, no underrun, no audio drop.
-* MiSTerStation's side (step 3, its compositor backend) was tested on
-  the board with this core. MiSTerStation now loads the core by itself
-  from `/media/fat/misterstation/misterstation-menu.rbf` when the
-  official menu runs (not tested on the board yet), and renders at
-  1920x1080 by default while the core runs.
+Working on the DE10-Nano: the core that MiSTerStation's releases ship
+(core 2.2) runs the board's test scenes with every frame's CRC-32 equal
+to the model's and no underrun (2026-12-10,
+[the rasterizer](docs/rasterizer.md), section 11).
+
+* **The layers**: the UI, two pictures, a video and an opacity for each,
+  read from the DDR3 at scanout ([design notes](docs/design.md)). The
+  sprite layer of ABI 1.6 left with core 2.0.
+* **The rasterizer** (ABI 2.0): textured quads and triangles drawn into
+  the UI's pages, next to the scanout ([its notes](docs/rasterizer.md)).
+* **The memory clears** at the core's load: what the official menu
+  clears, once and at full speed.
+* No CRT output yet: on an analog 15 kHz screen, MiSTerStation uses the
+  official menu core.
 * A weekly workflow follows Menu_MiSTer's releases
   ([docs/upstream.md](docs/upstream.md)).
-* The fixes of the 2026-11-16 review (ABI 1.2: any vertical shrink, one
-  readiness per layer, layers kept inside their regions, Main's 8 bpp
-  framebuffers, the official menu's DDR clearing, Main's framebuffer
-  read back as on the official menu, the HDMI timing at Main's 185 and
-  209 MHz modes) are built and pass the model tests and simulations,
-  but are **not tested on the board yet** (design notes, section 12).
-* The memory clears at the core's load (ABI 1.3, 2026-11-28): what the
-  official menu clears (the SDRAM add-on's first 32 MiB, the DDR3 from
-  `0x24000000` to `0x3FFFFFFF`), once, at full speed, whatever Main
-  shows, instead of the official menu's slow clear that stops while the
-  framebuffer is shown: about 0.55 s for the DDR3, 1.7 s for the SDRAM.
-  The first build failed on the board (synthesis had removed the DDR3
-  clear); the fixed build passes the simulations and the synthesis
-  check but is **not tested on the board yet** (design notes,
-  section 13).
-
-* Stage B's first part (ABI 1.5, 2026-11-29): the background layer read
-  through a second DDR port (`ram2`, shared with ALSA, whose reads go
-  first) so that a full-width XRGB8888 page fits under a 1:1 1080p UI
-  and a video, and its bilinear sampling (sub-pixel camera positions);
-  bit-exact with the model in the simulations, **not tested on the
-  board yet** (design notes, section 14).
-* Stage C (ABI 1.6, 2026-12-01): the sprite layer, the bilinear sampler
-  shared by the background and the sprites' row cache, the sprites read
-  through both ports with the bandwidth their primary masters leave,
-  merged bursts; bit-exact with the model in the simulations, **not
-  tested on the board yet** (design notes, section 15).
 
 See [docs/](docs/index.md): the [descriptor ABI](docs/compositor-abi.md)
 and the [design notes](docs/design.md).
