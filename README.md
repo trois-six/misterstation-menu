@@ -56,7 +56,7 @@ and the [design notes](docs/design.md).
 | `sim/` | Verilator testbench comparing the RTL with the model (under the DDR3 clear), the DDR arbiter bench, the memory clears' benches (DDR3, SDRAM probe and clear), the scaler's DDR load bench (GHDL) |
 | `.github/workflows/upstream.yml`, `tools/upstream-sync.sh` | weekly check for a new Menu_MiSTer release: an issue, and a pull request when it merges cleanly ([docs/upstream.md](docs/upstream.md)) |
 | `justfile`, `.github/workflows/ci.yml`, `scripts/check-docs.py` | the checks (`just ci`: model, lint, testbenches, tools, documentation), run on pull requests, and the release of a core compiled on the PC ([docs/ci.md](docs/ci.md)) |
-| `tools/` | board tools: `mstctl` (test layers, a camera page, a carousel of sprites, status, check of the composed frame against the model), `devmem_bw` (DDR copy bandwidth); `make -C tools`. `build.sh` (Quartus build and timing summary), `sta-hdmi.tcl` (HDMI timing at Main's mode clocks) |
+| `tools/` | board tools: `mstctl` (test layers, a camera page, status, check of the composed frame against the model), `devmem_bw` (DDR copy bandwidth); `make -C tools`. `build.sh` (Quartus build and timing summary), `sta-hdmi.tcl` (HDMI timing at Main's mode clocks) |
 
 ## Building
 
