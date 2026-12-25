@@ -12,8 +12,9 @@ with the official core), but its background generator is replaced by a
   per-pixel alpha;
 * a video layer: planar YUV 4:2:0 (what FFmpeg decodes to), converted to
   RGB and scaled bilinearly into any rectangle;
-* an optional background image layer (nearest or bilinear, on a DDR
-  port of its own) and a background colour;
+* two picture layers under them (a background and a second picture for
+  cross-fades and slides, nearest or bilinear, on a DDR port of their
+  own) and a background colour;
 * a rasterizer: textured quads and triangles drawn into the UI's pages
   with the DDR bandwidth the scanout leaves;
 * an opacity per layer, all described by a small table in DDR that
@@ -23,40 +24,35 @@ The core composes at the HDMI output, after the Template's scaler, in
 HDMI pixels: the scaler keeps showing the menu's small video, and the
 layers are read from DDR by the core itself.
 
-## Status
+It also clears the memory the official menu clears (the SDRAM add-on and
+the cores' DDR3), once and at full speed when it is loaded.
 
-Working on the DE10-Nano: the core that MiSTerStation's releases ship
-(core 2.2) runs the board's test scenes with every frame's CRC-32 equal
-to the model's and no underrun (2026-12-10,
-[the rasterizer](docs/rasterizer.md), section 11).
+On an analog 15 kHz screen (CRT), MiSTerStation uses the official menu
+core: this one has no analog output of its own.
 
-* **The layers**: the UI, two pictures, a video and an opacity for each,
-  read from the DDR3 at scanout ([design notes](docs/design.md)). The
-  sprite layer of ABI 1.6 left with core 2.0.
-* **The rasterizer** (ABI 2.0): textured quads and triangles drawn into
-  the UI's pages, next to the scanout ([its notes](docs/rasterizer.md)).
-* **The memory clears** at the core's load: what the official menu
-  clears, once and at full speed.
-* No CRT output yet: on an analog 15 kHz screen, MiSTerStation uses the
-  official menu core.
-* A weekly workflow follows Menu_MiSTer's releases
-  ([docs/upstream.md](docs/upstream.md)).
+## Documentation
 
-See [docs/](docs/index.md): the [descriptor ABI](docs/compositor-abi.md)
-and the [design notes](docs/design.md).
+* [The design](docs/design.md): the layers, the clocks, the DDR ports,
+  the design rules and limits, the build.
+* [The descriptor ABI](docs/compositor-abi.md): the table that drives the
+  layers, the status block, the pixel formulas.
+* [The rasterizer](docs/rasterizer.md): its command list, how it draws,
+  its speed.
+* [Following Menu_MiSTer's releases](docs/upstream.md) and [checks, CI and
+  releases](docs/ci.md).
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `menu.sv` | the core (`emu`): Menu_MiSTer's menu with the compositor |
-| `rtl/mst/` | the compositor |
+| `rtl/mst/` | the compositor, the rasterizer, the memory clears |
 | `sys/` | the Template's framework (Menu_MiSTer's copy, `fa83dc1`), with the `MISTER_COMPOSITOR` change |
 | `model/` | bit-exact C reference model and ABI header, shared with MiSTerStation |
-| `sim/` | Verilator testbench comparing the RTL with the model (under the DDR3 clear), the DDR arbiter bench, the memory clears' benches (DDR3, SDRAM probe and clear), the scaler's DDR load bench (GHDL) |
+| `sim/` | Verilator testbench comparing the RTL with the model (under the DDR3 clear), the rasterizer's bench, the DDR arbiter's, the memory clears' (DDR3, SDRAM probe and clear), the scaler's DDR load bench (GHDL) |
 | `.github/workflows/upstream.yml`, `tools/upstream-sync.sh` | weekly check for a new Menu_MiSTer release: an issue, and a pull request when it merges cleanly ([docs/upstream.md](docs/upstream.md)) |
 | `justfile`, `.github/workflows/ci.yml`, `scripts/check-docs.py` | the checks (`just ci`: model, lint, testbenches, tools, documentation), run on pull requests, and the release of a core compiled on the PC ([docs/ci.md](docs/ci.md)) |
-| `tools/` | board tools: `mstctl` (test layers, a camera page, status, check of the composed frame against the model), `devmem_bw` (DDR copy bandwidth); `make -C tools`. `build.sh` (Quartus build and timing summary), `sta-hdmi.tcl` (HDMI timing at Main's mode clocks) |
+| `tools/` | board tools: `mstctl` (test layers, a camera page, status, check of the composed frame against the model), `mstraster` (the rasterizer's scenes, checked and timed), `devmem_bw` (DDR copy bandwidth); `make -C tools`. `build.sh` (Quartus build and timing summary), `sta-hdmi.tcl` (HDMI timing at Main's mode clocks) |
 
 ## Building
 

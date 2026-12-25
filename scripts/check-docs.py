@@ -3,11 +3,13 @@
 Knowledge Format v0.2 as MiSTerStation's does (its tests/okf_docs.rs is
 the reference):
 
-* every concept document (docs/*.md but index.md and log.md) starts with
-  a YAML frontmatter block holding a non-empty `type`;
+* every concept document (docs/*.md but index.md) starts with a YAML
+  frontmatter block holding a non-empty `type`;
 * docs/index.md carries only `okf_version` and lists every concept
-  document; docs/log.md starts with `# Directory Update Log`;
-* every relative link of docs/*.md and README.md resolves.
+  document;
+* every relative link of docs/*.md and README.md resolves;
+* no history, which git keeps: no log.md, no `generated` or `verified`
+  field, no YYYY-MM-DD date.
 
 Standard library only. Exits 1 with one line per problem.
 """
@@ -18,6 +20,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = os.path.join(ROOT, "docs")
+DATE = re.compile(r"\b(?:19|20)\d\d-\d\d-\d\d")
 LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 
@@ -40,10 +43,16 @@ def links(path, text, problems):
             problems.append(f"{os.path.relpath(path, ROOT)}: broken link {target}")
 
 
+def dates(path, text, problems):
+    for n, line in enumerate(text.splitlines(), 1):
+        for date in DATE.findall(line):
+            problems.append(f"{os.path.relpath(path, ROOT)}:{n}: date {date}")
+
+
 def main():
     problems = []
     names = sorted(n for n in os.listdir(DOCS) if n.endswith(".md"))
-    concepts = [n for n in names if n not in ("index.md", "log.md")]
+    concepts = [n for n in names if n != "index.md"]
     for name in names:
         path = os.path.join(DOCS, name)
         with open(path, encoding="utf-8") as f:
@@ -57,17 +66,21 @@ def main():
                 if f"]({c})" not in text:
                     problems.append(f"docs/index.md: {c} is not listed")
         elif name == "log.md":
-            if fm is not None or not text.startswith("# Directory Update Log\n"):
-                problems.append("docs/log.md: no frontmatter, starts with '# Directory Update Log'")
+            problems.append("docs/log.md: no log, git has the history")
         else:
             if fm is None:
                 problems.append(f"docs/{name}: no frontmatter")
             elif not re.search(r"^type:[ \t]*\S", fm, flags=re.M):
                 problems.append(f"docs/{name}: no `type` in the frontmatter")
+            for field in re.findall(r"^(generated|verified):", fm or "", flags=re.M):
+                problems.append(f"docs/{name}: `{field}` in the frontmatter")
         links(path, text, problems)
+        dates(path, text, problems)
     readme = os.path.join(ROOT, "README.md")
     with open(readme, encoding="utf-8") as f:
-        links(readme, f.read(), problems)
+        text = f.read()
+    links(readme, text, problems)
+    dates(readme, text, problems)
     for p in problems:
         print(p)
     print(f"docs: {len(names)} documents, {len(problems)} problems")

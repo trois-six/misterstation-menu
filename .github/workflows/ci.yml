@@ -2,7 +2,7 @@
 # Verilator lint, the DDR arbiter and compositor testbenches (the
 # compositor also with the DDR under stress), the board tools' ARMv7
 # build, and the documentation. No Quartus: the core is compiled on the
-# owner's PC and released with `just publish-rbf` (docs/ci.md).
+# maintainer's PC and released with `just publish-rbf` (docs/ci.md).
 #
 # A pull request that changes only docs/ or markdown files runs the
 # documentation check alone. Budget (GitHub Free, 2,000 minutes a month

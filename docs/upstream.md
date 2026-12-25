@@ -4,7 +4,6 @@ title: Following Menu_MiSTer's releases
 description: "How the fork follows Menu_MiSTer: its history continues upstream's, a weekly workflow opens an issue per upstream release and a pull request when it merges without conflicts, the token it needs, and what to check before merging."
 tags: [upstream, menu_mister, github-actions, playbook]
 status: draft
-generated: { by: claude-code/claude-opus-5-5, at: 2026-11-16T13:04:33Z }
 sources:
   - { id: menu, resource: "https://github.com/MiSTer-devel/Menu_MiSTer", title: "Menu_MiSTer (master, releases/menu_*.rbf)" }
   - { id: gh-token, resource: "https://docs.github.com/en/actions/security-for-github-actions/security-guides/automatic-token-authentication", title: "GitHub Actions: GITHUB_TOKEN events do not trigger workflows" }
@@ -84,15 +83,16 @@ Without the secret the workflow fails with a message naming it.
 
 ## Before merging an upstream pull request
 
-GitHub's runners cannot build the core (Quartus), so the pull request is
-checked here:
+GitHub's runners do not build the core (Quartus), so the pull request is
+checked by hand:
 
 1. build the core (Quartus, about 8 minutes) and check the timing report
    (all clocks met);
 2. `make -C model test` and the simulations (`sim/`);
 3. on the board: the core with `ENABLE` cleared shows exactly what the
-   official `menu.rbf` of that release shows; the compositor tests of
-   the [design notes](design.md) (lines, underruns, audio).
+   official `menu.rbf` of that release shows; `mstctl setup` and
+   `mstctl verify` match, with no underrun ([design](design.md),
+   "Verification"); audio plays without a drop.
 
 [^menu]: Menu_MiSTer (master, releases/menu_*.rbf)
 [^gh-token]: GitHub Actions: GITHUB_TOKEN events do not trigger workflows
